@@ -11228,7 +11228,7 @@
   {
     "name": "route_diff_pair",
     "title": "Route Differential Pair",
-    "description": "Route a declared differential pair (net_p/net_n) coupled and length-matched, using the pair's diff-pair net-class gap and width. Routes straight (best on a clear channel); verify with run_drc / critique_route afterwards.",
+    "description": "Route a declared differential pair (net_p/net_n) coupled and length-matched, using the pair's diff-pair net-class gap and width. Obstacle-aware: the straight coupled route is kept only when it is clearance-legal against the board's other copper; otherwise the pair is routed by the board router (clearance oracle, layer changes) around obstacles. Never commits shorting copper: `mode` says which path was taken and `drc_delta` what the call changed.",
     "inputSchema": {
       "type": "object",
       "properties": {

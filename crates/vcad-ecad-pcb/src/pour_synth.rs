@@ -260,6 +260,13 @@ fn copper_layers(pcb: &Pcb) -> Vec<PcbLayer> {
         .map(|l| l.layer)
         .filter(|l| l.is_copper())
         .collect();
+    // Physical order, not declaration order: a stackup authored as
+    // `[FCu, BCu, In1Cu, ..]` made FCu→BCu look *adjacent*, so every via
+    // was committed on its two end layers only and inner-layer traces
+    // were laid straight through through-via barrels (limbic: 8270 shorts).
+    let mut v = v;
+    v.sort_by_key(|l| l.copper_position().unwrap_or(u8::MAX));
+    v.dedup();
     if v.is_empty() {
         vec![PcbLayer::FCu, PcbLayer::BCu]
     } else {

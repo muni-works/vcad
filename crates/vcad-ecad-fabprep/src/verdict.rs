@@ -109,13 +109,16 @@ pub fn route_remaining(pcb: &mut Pcb, opts: VerdictOptions) -> VerdictSummary {
     }
 
     let mut session = RouteSession::from_pcb(pcb);
-    let layers: Vec<_> = pcb
+    // Physical (top → bottom) order: via spans are index ranges over this.
+    let mut layers: Vec<_> = pcb
         .stackup
         .layers
         .iter()
         .map(|l| l.layer)
         .filter(|l| l.is_copper())
         .collect();
+    layers.sort_by_key(|l| l.copper_position().unwrap_or(u8::MAX));
+    layers.dedup();
     let width = pcb.rules.default_rules.trace_width;
     // Per-net class widths: an SI-class net must be routed AND committed at its
     // class width, because the DRC's MinTraceWidth rule is per-net. A joint

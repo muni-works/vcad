@@ -3871,6 +3871,13 @@ pub(super) fn copper_layers(pcb: &Pcb) -> Vec<PcbLayer> {
         .map(|l| l.layer)
         .filter(|l| l.is_copper())
         .collect();
+    // Physical order, not declaration order: a stackup authored as
+    // `[FCu, BCu, In1Cu, ..]` made FCu→BCu look *adjacent*, so every via
+    // was committed on its two end layers only and inner-layer traces
+    // were laid straight through through-via barrels (limbic: 8270 shorts).
+    let mut v = v;
+    v.sort_by_key(|l| l.copper_position().unwrap_or(u8::MAX));
+    v.dedup();
     if v.is_empty() {
         vec![PcbLayer::FCu, PcbLayer::BCu]
     } else {
@@ -6262,6 +6269,30 @@ mod tests {
             })
             .collect();
         assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    #[test]
+    fn copper_layers_are_physical_order_whatever_the_declaration() {
+        // limbic: set_stackup appended the inner layers after the default
+        // [FCu, BCu], so the router saw FCu/BCu as ADJACENT — every through
+        // via was committed on its two end layers only and inner traces ran
+        // straight through the barrels (8270 DRC shorts).
+        use PcbLayer::*;
+        let mut pcb = board_4layer();
+        let order = [FCu, BCu, In1Cu, In2Cu];
+        pcb.stackup
+            .layers
+            .sort_by_key(|l| order.iter().position(|&o| o == l.layer));
+        assert_eq!(pcb.stackup.layers[1].layer, BCu, "declared out of order");
+        let cu = copper_layers(&pcb);
+        assert_eq!(cu, vec![FCu, In1Cu, In2Cu, BCu]);
+        // A through via spans every inner layer; a FCu→In1Cu stitch is a
+        // one-dielectric hop, not a slice through BCu.
+        assert_eq!(span_union(&cu, (FCu, BCu), (FCu, BCu)), (FCu, BCu));
+        assert_eq!(
+            stitch_spans(&cu, FCu, &[In1Cu], false)[0],
+            &[FCu, In1Cu][..]
+        );
     }
 
     /// Stitch spans: the short hop to the nearest plane, and the through span,

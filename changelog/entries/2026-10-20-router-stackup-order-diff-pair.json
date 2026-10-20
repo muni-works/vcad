@@ -1,0 +1,10 @@
+{
+  "id": "2026-10-20-router-stackup-order-diff-pair",
+  "version": "0.10.0",
+  "date": "2026-10-20",
+  "category": "fix",
+  "title": "Router honors physical layer order; diff pairs avoid copper",
+  "summary": "Boards whose stackup listed BCu before inner layers routed inner traces through via barrels (thousands of shorts). route_diff_pair no longer lays pairs straight through other nets' copper.",
+  "features": ["pcb", "autorouter", "diff-pair", "stackup"],
+  "mcpTools": ["route_nets", "route_diff_pair", "set_stackup"]
+}

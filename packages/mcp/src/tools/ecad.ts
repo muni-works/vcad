@@ -4469,17 +4469,16 @@ export async function routeDiffPair(args: Record<string, unknown>) {
     };
   }
 
-  const res = await kernelRouteDiffPair(pcb, netP, netN);
-  if (!res.success || !res.p || !res.n) {
+  const padCount = (net: string) =>
+    pcb.footprints.reduce((k, fp) => k + fp.pads.filter((p) => p.net === net).length, 0);
+  if (padCount(netP) < 2 || padCount(netN) < 2) {
     return {
       content: [
         {
           type: "text" as const,
           text: JSON.stringify({
             success: false,
-            reason:
-              "could not resolve the pair — each of net_p/net_n needs exactly two pads, " +
-              "or the kernel is unavailable",
+            reason: "each of net_p/net_n needs at least two pads",
           }),
         },
       ],
@@ -4493,28 +4492,119 @@ export async function routeDiffPair(args: Record<string, unknown>) {
       (pcb.rules.netClassAssignments?.[c.name] ?? []).includes(netP),
   );
   const width = cls?.diffPairWidth ?? cls?.traceWidth ?? pcb.rules.defaultRules.traceWidth;
+  const pair = new Set([netP, netN]);
 
+  // Re-routing replaces the pair's prior autorouted copper (manual copper stays).
+  const snapshot = { traces: [...pcb.traces], vias: [...pcb.vias] };
+  pcb.traces = pcb.traces.filter((t) => !pair.has(t.net) || t.source === "manual");
+  pcb.vias = pcb.vias.filter((v) => !pair.has(v.net) || v.source === "manual");
+  const ripped = { traces: [...pcb.traces], vias: [...pcb.vias] };
+  const drcCap = await beginDrcDelta(pcb, "full");
+
+  // 1) The coupled, length-matched straight pair - kept only when it is
+  //    legal against the board's other copper. It used to be committed
+  //    unconditionally, laying the pair straight through everything in its
+  //    way (limbic: shorts across every net it crossed).
+  let mode: "coupled" | "routed" | "failed" = "failed";
   let added = 0;
-  for (const leg of [res.p, res.n]) {
-    for (const [s, e] of leg.segments) {
+  let viasAdded = 0;
+  const unrouted: string[] = [];
+  const res = await kernelRouteDiffPair(pcb, netP, netN);
+  if (res.success && res.p && res.n) {
+    const probe = await beginDrcDelta(pcb, "full");
+    let n = 0;
+    for (const leg of [res.p, res.n]) {
+      for (const [s, e] of leg.segments) {
+        pcb.traces.push({
+          start: { x: s.x, y: s.y },
+          end: { x: e.x, y: e.y },
+          width,
+          layer: "FCu",
+          net: leg.net,
+          // Router output: rippable by a route_nets re-route of these nets.
+          source: "autoroute",
+        });
+        n++;
+      }
+    }
+    const d = await probe.finish();
+    if (d.by_category.shorts === 0 && d.by_category.clearance === 0 && !d.unverifiable) {
+      mode = "coupled";
+      added = n;
+    } else {
+      pcb.traces = [...ripped.traces];
+      pcb.vias = [...ripped.vias];
+    }
+  }
+
+  // 2) Obstacle-aware: the board router over the session clearance oracle,
+  //    scoped to the two nets (pair coupling where the router's pair stage
+  //    recognizes them, layer changes with probed vias otherwise).
+  if (mode === "failed") {
+    const r = await routeAll(pcb, width, [netP, netN], 1);
+    for (const t of r.traces) {
+      if (!pair.has(t.net)) continue;
       pcb.traces.push({
-        start: { x: s.x, y: s.y },
-        end: { x: e.x, y: e.y },
-        width,
-        layer: "FCu",
-        net: leg.net,
-        // Router output: rippable by a route_nets re-route of these nets.
+        start: { x: t.start.x, y: t.start.y },
+        end: { x: t.end.x, y: t.end.y },
+        width: t.width,
+        layer: t.layer as PcbLayer,
+        net: t.net,
         source: "autoroute",
       });
       added++;
     }
+    for (const v of r.vias) {
+      if (!pair.has(v.net)) continue;
+      pcb.vias.push({
+        position: { x: v.position.x, y: v.position.y },
+        diameter: v.diameter || pcb.rules.defaultRules.viaDiameter,
+        drill: v.drill || pcb.rules.defaultRules.viaDrill,
+        startLayer: v.start_layer ?? "FCu",
+        endLayer: v.end_layer ?? "BCu",
+        net: v.net,
+        source: "autoroute",
+        ...(v.via_type ? { viaType: v.via_type } : {}),
+      });
+      viasAdded++;
+    }
+    unrouted.push(...r.unrouted_nets.filter((n) => pair.has(n)));
+    if (added > 0) mode = "routed";
+  }
+
+  if (mode === "failed") {
+    // Nothing legal: leave the board exactly as it was before the call.
+    pcb.traces = snapshot.traces;
+    pcb.vias = snapshot.vias;
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: JSON.stringify({
+            success: false,
+            reason:
+              "no clearance-legal route for the pair: the straight coupled route crosses other copper and the obstacle-aware router found no path; free a channel or route on another layer",
+            unrouted_nets: unrouted.length > 0 ? unrouted : [netP, netN],
+            ...docResultPayload(ctx),
+          }),
+        },
+      ],
+    };
   }
 
   return {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify({ success: true, traces_added: added, ...docResultPayload(ctx) }),
+        text: JSON.stringify({
+          success: unrouted.length === 0,
+          mode,
+          traces_added: added,
+          ...(viasAdded > 0 ? { vias_added: viasAdded } : {}),
+          ...(unrouted.length > 0 ? { unrouted_nets: unrouted } : {}),
+          drc_delta: await drcCap.finish(),
+          ...docResultPayload(ctx),
+        }),
       },
     ],
   };
@@ -9335,6 +9425,17 @@ export async function setStackup(args: Record<string, unknown>) {
     }
     if (ov.material != null) entry.material = String(ov.material);
   }
+  // Keep the stackup in physical order (FCu, In1Cu.., BCu). Appending a new
+  // inner layer after the default [FCu, BCu] stored the stack out of order,
+  // and every consumer that reads list order as depth (via spans, dielectric
+  // "below" semantics) then saw FCu and BCu as adjacent.
+  const copperDepth = (l: string): number => {
+    if (l === "FCu") return 0;
+    if (l === "BCu") return 1000;
+    const m = /^In(\d+)Cu$/.exec(l);
+    return m ? Number(m[1]) : 2000;
+  };
+  stackup.sort((a, b) => copperDepth(a.layer) - copperDepth(b.layer));
 
   return {
     content: [
@@ -15136,8 +15237,11 @@ export const toolDefs: ToolDef[] = [
     pack: null,
     description:
       "Route a declared differential pair (net_p/net_n) coupled and length-matched, " +
-      "using the pair's diff-pair net-class gap and width. Routes straight (best on a " +
-      "clear channel); verify with run_drc / critique_route afterwards.",
+      "using the pair's diff-pair net-class gap and width. Obstacle-aware: the straight " +
+      "coupled route is kept only when it is clearance-legal against the board's other " +
+      "copper; otherwise the pair is routed by the board router (clearance oracle, layer " +
+      "changes) around obstacles. Never commits shorting copper: `mode` says which path " +
+      "was taken and `drc_delta` what the call changed.",
     inputSchema: routeDiffPairSchema,
     handler: (a) => routeDiffPair(a) as ToolResult | Promise<ToolResult>,
     behavior: behavior({ writesDoc: true, geometry: true }),

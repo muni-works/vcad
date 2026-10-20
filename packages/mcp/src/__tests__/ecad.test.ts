@@ -3586,6 +3586,20 @@ describe("add_trace / add_via / set_stackup", () => {
     expect(in1!.copperThickness).toBe(0.017); // round3(0.5 × 0.0348)
     expect(in1!.material).toBe("FR4");
   });
+
+  it("set_stackup keeps the stack in physical order when inner layers are added", async () => {
+    // limbic: the inner layers were appended after the default [FCu, BCu];
+    // the router read list order as depth and saw FCu/BCu as adjacent.
+    const id = await board();
+    out(
+      await setStackup({
+        document_id: id,
+        layers: ["FCu", "In1Cu", "In2Cu", "In3Cu", "In4Cu", "BCu"].map((layer) => ({ layer, copper_oz: 2 })),
+      }),
+    );
+    const b = getPcbBoard(getSession(id));
+    expect(b.stackup.layers.map((l) => l.layer)).toEqual(["FCu", "In1Cu", "In2Cu", "In3Cu", "In4Cu", "BCu"]);
+  });
 });
 
 describe("add_coil lead-out and multilayer", () => {
