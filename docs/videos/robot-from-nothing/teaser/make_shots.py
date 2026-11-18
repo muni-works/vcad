@@ -5,7 +5,7 @@
 
 writes:
   rose-anim.vcad      rose-mini with an authored `explode` offset per instance
-                      (out from the robot's centre, per link) for the Explode track
+                      (per link: out from the centre, up from the feet) for the Explode track
   shot_assemble.json  timeline: parts appear link by link, feet up, while the
                       assembly collapses from an exploded view; slow turntable
   shot_cut.json       timeline: arms and head drop out, leaving rml-12
@@ -36,21 +36,27 @@ anim = copy.deepcopy(doc)
 bs = [l['aabb_mm'] for l in links.values()]
 rc = [(min(b[0][k] for b in bs) + max(b[1][k] for b in bs)) / 2 for k in range(3)]
 EXPLODE = 0.6  # offset = 0.6 x (link centre - robot centre), mm, at track value 1
+# Vertically, spread UP from the feet rather than out from the middle: the
+# photoreal floor sits at the lowest posed point over the whole shot, so any
+# part exploded below z=0 would leave the finished robot floating above it.
+cz = {n: (links[n]['aabb_mm'][0][2] + links[n]['aabb_mm'][1][2]) / 2 for n in links}
+z_base = min(cz.values())
 by_inst = {}
 for name in links:
     lo, hi = links[name]['aabb_mm']
     c = [(lo[k] + hi[k]) / 2 for k in range(3)]
+    off = [EXPLODE * (c[0] - rc[0]), EXPLODE * (c[1] - rc[1]), EXPLODE * (cz[name] - z_base)]
     for inst in link_instances(name):
-        by_inst[inst] = {a: EXPLODE * (c[k] - rc[k]) for k, a in enumerate('xyz')}
+        by_inst[inst] = dict(zip('xyz', off))
 for i in anim['instances']:
     if i['id'] in by_inst:
         i['explode'] = by_inst[i['id']]
 json.dump(anim, open(f'{out}/rose-anim.vcad', 'w'))
 
-DUR_A = 20.0
+DUR_A = 10.0
 order = sorted(links, key=lambda n: links[n]['aabb_mm'][0][2])  # by lowest point
 seen, tracks = set(), []
-t0, t1 = 0.6, 13.0
+t0, t1 = 0.4, 6.5
 for k, name in enumerate(order):
     base = t0 + (t1 - t0) * k / max(1, len(order) - 1)
     for j, inst in enumerate(i for i in link_instances(name) if i not in seen):
@@ -62,9 +68,9 @@ for inst in leftover:  # parts the inventory doesn't list arrive with the last l
     tracks.append({'target': {'type': 'Visibility', 'instanceId': inst},
                    'keys': [{'t': 0, 'value': 0}, {'t': t1, 'value': 1, 'ease': 'step'}]})
 tracks.append({'target': {'type': 'Explode'},
-               'keys': [{'t': 0, 'value': 1.0}, {'t': 15.0, 'value': 0.0, 'ease': 'ease-in-out'}]})
+               'keys': [{'t': 0, 'value': 1.0}, {'t': 8.0, 'value': 0.0, 'ease': 'ease-in-out'}]})
 json.dump({'durationS': DUR_A, 'fps': 30, 'tracks': tracks,
-           'camera': [{'startS': 0, 'endS': DUR_A, 'kind': {'type': 'Turntable', 'degrees': 150, 'elevationDeg': 18}}]},
+           'camera': [{'startS': 0, 'endS': DUR_A, 'kind': {'type': 'Turntable', 'degrees': 90, 'elevationDeg': 14}}]},
           open(f'{out}/shot_assemble.json', 'w'))
 
 # ---- shot 2: cut to the legs ----------------------------------------------
