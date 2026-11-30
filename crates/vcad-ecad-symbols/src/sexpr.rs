@@ -11,7 +11,7 @@ use nom::{
     combinator::{map, value},
     multi::many0,
     sequence::terminated,
-    IResult,
+    IResult, Parser,
 };
 
 /// A KiCad S-expression node.
@@ -76,7 +76,7 @@ impl<'a> SExpr<'a> {
 /// Skip whitespace and line comments (lines starting with `#` in some KiCad files,
 /// though the main format uses no comments -- we handle it defensively).
 fn ws(input: &str) -> IResult<&str, ()> {
-    value((), multispace0)(input)
+    value((), multispace0).parse(input)
 }
 
 /// Parse an unquoted atom: a run of non-whitespace, non-paren characters.
@@ -84,12 +84,13 @@ fn atom(input: &str) -> IResult<&str, SExpr<'_>> {
     map(
         take_while1(|c: char| !c.is_whitespace() && c != '(' && c != ')' && c != '"'),
         SExpr::Atom,
-    )(input)
+    )
+    .parse(input)
 }
 
 /// Parse a double-quoted string, handling escaped characters.
 fn quoted_string(input: &str) -> IResult<&str, SExpr<'_>> {
-    let (input, _) = char('"')(input)?;
+    let (input, _) = char('"').parse(input)?;
     let mut result = String::new();
     let mut remaining = input;
     loop {
@@ -125,16 +126,16 @@ fn quoted_string(input: &str) -> IResult<&str, SExpr<'_>> {
 
 /// Parse a parenthesised list: `( ... )`.
 fn list(input: &str) -> IResult<&str, SExpr<'_>> {
-    let (input, _) = char('(')(input)?;
+    let (input, _) = char('(').parse(input)?;
     let (input, _) = ws(input)?;
-    let (input, children) = many0(terminated(sexpr_node, ws))(input)?;
-    let (input, _) = char(')')(input)?;
+    let (input, children) = many0(terminated(sexpr_node, ws)).parse(input)?;
+    let (input, _) = char(')').parse(input)?;
     Ok((input, SExpr::List(children)))
 }
 
 /// Parse a single S-expression node: atom, quoted string, or list.
 fn sexpr_node(input: &str) -> IResult<&str, SExpr<'_>> {
-    alt((list, quoted_string, atom))(input)
+    alt((list, quoted_string, atom)).parse(input)
 }
 
 /// Deepest list nesting accepted. Real KiCad files nest < 30 deep; the
