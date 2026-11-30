@@ -324,8 +324,9 @@ struct StepWriter<'a> {
     point_map: HashMap<VertexId, u64>,
     /// Maps vcad VertexId to STEP vertex ID.
     vertex_map: HashMap<VertexId, u64>,
-    /// Maps vcad EdgeId to STEP edge ID.
-    edge_map: HashMap<EdgeId, u64>,
+    /// Maps vcad EdgeId to STEP edge ID and whether the STEP edge runs in
+    /// the direction of the edge's canonical half-edge.
+    edge_map: HashMap<EdgeId, (u64, bool)>,
     /// Maps vcad HalfEdgeId to STEP oriented edge ID.
     oriented_edge_map: HashMap<HalfEdgeId, u64>,
     /// Maps vcad surface index to STEP surface ID.
@@ -338,8 +339,37 @@ struct StepWriter<'a> {
     face_map: HashMap<FaceId, u64>,
     /// Analytic edge reconstruction plan (chord chains → LINE/CIRCLE edges).
     plan: EdgeMergePlan,
-    /// STEP edge IDs for each chain's segments, in chain-forward order.
-    chain_step: Vec<Vec<u64>>,
+    /// STEP edge IDs for each chain's segments, in chain-forward order,
+    /// with whether each STEP edge runs chain-forward.
+    chain_step: Vec<Vec<(u64, bool)>>,
+    /// Every EDGE_CURVE emitted so far, keyed by its (sorted) STEP vertex
+    /// pair, so a boundary written from both sides shares one edge.
+    curve_cache: HashMap<(u64, u64), Vec<CachedCurve>>,
+    /// Vertices where three or more faces meet. A boundary between two
+    /// faces ends at such a vertex, so orphan runs are split there: both
+    /// sides of a twinless boundary then cut it at the same vertices.
+    junctions: std::collections::HashSet<VertexId>,
+    /// Whether the edge being emitted may be shared through `curve_cache`.
+    /// Off for edges whose two sides are already twinned half-edges: those
+    /// are complete, and sharing them could only over-use them.
+    share_curves: bool,
+}
+
+/// An emitted EDGE_CURVE, for reuse by the other side of its boundary.
+struct CachedCurve {
+    id: u64,
+    start_vertex: u64,
+    end_vertex: u64,
+    geom: CachedGeom,
+}
+
+enum CachedGeom {
+    Line,
+    Arc {
+        center: Point3,
+        radius: f64,
+        normal: Dir3,
+    },
 }
 
 impl<'a> StepWriter<'a> {
@@ -358,6 +388,9 @@ impl<'a> StepWriter<'a> {
             face_map: HashMap::new(),
             plan: EdgeMergePlan::default(),
             chain_step: Vec::new(),
+            curve_cache: HashMap::new(),
+            junctions: Default::default(),
+            share_curves: true,
         }
     }
 
@@ -375,6 +408,7 @@ impl<'a> StepWriter<'a> {
         // Reconstruct analytic edges (chord chains → LINE/CIRCLE) up front so
         // write_edges/write_loops can consult the plan.
         self.plan = plan_edge_merges(self.solid);
+        self.junctions = junction_vertices(self.solid);
         // Write all geometry and topology
         self.write_points()?;
         self.write_surfaces()?;
@@ -681,8 +715,9 @@ impl<'a> StepWriter<'a> {
             let he = self.solid.topology.edges[edge_id].half_edge;
             let start_vid = self.solid.topology.half_edges[he].origin;
             let end_vid = self.solid.topology.half_edge_dest(he);
-            let step_edge_id = self.write_line_edge_curve(start_vid, end_vid);
-            self.edge_map.insert(edge_id, step_edge_id);
+            self.share_curves = self.solid.topology.half_edges[he].twin.is_none();
+            let step_edge = self.write_line_edge_curve(start_vid, end_vid);
+            self.edge_map.insert(edge_id, step_edge);
         }
 
         // Emit one LINE or CIRCLE edge per reconstructed chain segment.
@@ -692,6 +727,10 @@ impl<'a> StepWriter<'a> {
             // Synthesized split vertices (closed single-edge circles) are
             // minted once per chain and shared between its segments.
             let mut synth_vertex_ids: Vec<Option<u64>> = vec![None; chain.synth_points.len()];
+            self.share_curves = chain.edges.iter().any(|e| {
+                let he = self.solid.topology.edges[*e].half_edge;
+                self.solid.topology.half_edges[he].twin.is_none()
+            });
             for seg in &chain.segments {
                 let (start_vertex, start_pt) =
                     self.resolve_seg_end(seg.start, chain, &mut synth_vertex_ids);
@@ -723,6 +762,7 @@ impl<'a> StepWriter<'a> {
             self.chain_step.push(seg_ids);
         }
         self.plan = plan;
+        self.share_curves = true;
 
         Ok(())
     }
@@ -752,14 +792,96 @@ impl<'a> StepWriter<'a> {
         }
     }
 
-    /// Emit a straight EDGE_CURVE between two STEP vertices at given points.
+    /// Look up an already-emitted EDGE_CURVE with the same vertices and
+    /// geometry. Returns its id and whether it runs `start_vertex` →
+    /// `end_vertex` (`false`: the request is its reverse).
+    ///
+    /// Twinless (orphan) half-edges leave both loops of a boundary to emit
+    /// their own edge; without this the two copies are each used once and
+    /// the shell is open (#880).
+    ///
+    /// A boundary has exactly two sides, so a hit is removed from the cache:
+    /// no EDGE_CURVE is handed out a third time.
+    fn take_cached_curve(
+        &mut self,
+        start_vertex: u64,
+        end_vertex: u64,
+        arc: Option<(Point3, f64, Dir3)>,
+    ) -> Option<(u64, bool)> {
+        if !self.share_curves {
+            return None;
+        }
+        let key = (start_vertex.min(end_vertex), start_vertex.max(end_vertex));
+        let closed = start_vertex == end_vertex;
+        let entries = self.curve_cache.get_mut(&key)?;
+        let (idx, hit) = entries.iter().enumerate().find_map(|(i, c)| {
+            let same_dir = c.start_vertex == start_vertex;
+            match (&c.geom, arc) {
+                (CachedGeom::Line, None) if !closed => Some((c.id, same_dir)),
+                (
+                    CachedGeom::Arc {
+                        center,
+                        radius,
+                        normal,
+                    },
+                    Some((ac, ar, an)),
+                ) => {
+                    let tol = fit_tol(ar);
+                    if (center - ac).norm() > tol || (radius - ar).abs() > tol {
+                        return None;
+                    }
+                    let d = normal.as_ref().dot(an.as_ref());
+                    // An arc a→b about n is the arc b→a about -n; the arc a→b
+                    // about -n is the complementary arc, a different edge.
+                    if closed {
+                        if d > 0.999 {
+                            Some((c.id, true))
+                        } else if d < -0.999 {
+                            Some((c.id, false))
+                        } else {
+                            None
+                        }
+                    } else if same_dir && d > 0.999 {
+                        Some((c.id, true))
+                    } else if !same_dir && d < -0.999 {
+                        Some((c.id, false))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+            .map(|hit| (i, hit))
+        })?;
+        entries.swap_remove(idx);
+        Some(hit)
+    }
+
+    fn cache_curve(&mut self, id: u64, start_vertex: u64, end_vertex: u64, geom: CachedGeom) {
+        if !self.share_curves {
+            return;
+        }
+        let key = (start_vertex.min(end_vertex), start_vertex.max(end_vertex));
+        self.curve_cache.entry(key).or_default().push(CachedCurve {
+            id,
+            start_vertex,
+            end_vertex,
+            geom,
+        });
+    }
+
+    /// Emit (or reuse) a straight EDGE_CURVE between two STEP vertices at
+    /// given points. Returns the edge id and whether it runs start → end.
     fn write_line_edge_between(
         &mut self,
         start_vertex: u64,
         end_vertex: u64,
         start_point: Point3,
         end_point: Point3,
-    ) -> u64 {
+    ) -> (u64, bool) {
+        if let Some(hit) = self.take_cached_curve(start_vertex, end_vertex, None) {
+            return hit;
+        }
         let dir_vec = end_point - start_point;
         let magnitude = dir_vec.norm();
         let dir = if magnitude > 1e-15 {
@@ -789,12 +911,17 @@ impl<'a> StepWriter<'a> {
         let step_edge_id = self.alloc_id();
         let entity = write_edge_curve("", start_vertex, end_vertex, line_id, true);
         self.emit(step_edge_id, &entity);
-        step_edge_id
+        if start_vertex != end_vertex {
+            self.cache_curve(step_edge_id, start_vertex, end_vertex, CachedGeom::Line);
+        }
+        (step_edge_id, true)
     }
 
-    /// Emit an EDGE_CURVE over a CIRCLE from `start` counterclockwise about
-    /// `normal` to the end vertex. The circle's ref direction is placed at the
-    /// start point, so the edge parameterization begins at the start vertex.
+    /// Emit (or reuse) an EDGE_CURVE over a CIRCLE from `start`
+    /// counterclockwise about `normal` to the end vertex. The circle's ref
+    /// direction is placed at the start point, so the edge parameterization
+    /// begins at the start vertex. Returns the edge id and whether it runs
+    /// start → end.
     fn write_arc_edge_curve(
         &mut self,
         start_vertex: u64,
@@ -803,7 +930,12 @@ impl<'a> StepWriter<'a> {
         center: Point3,
         radius: f64,
         normal: Dir3,
-    ) -> u64 {
+    ) -> (u64, bool) {
+        if let Some(hit) =
+            self.take_cached_curve(start_vertex, end_vertex, Some((center, radius, normal)))
+        {
+            return hit;
+        }
         let ref_dir = Dir3::new_normalize(start_point - center);
         let placement = AxisPlacement {
             location: center,
@@ -823,7 +955,17 @@ impl<'a> StepWriter<'a> {
         let step_edge_id = self.alloc_id();
         let entity = write_edge_curve("", start_vertex, end_vertex, circle_id, true);
         self.emit(step_edge_id, &entity);
-        step_edge_id
+        self.cache_curve(
+            step_edge_id,
+            start_vertex,
+            end_vertex,
+            CachedGeom::Arc {
+                center,
+                radius,
+                normal,
+            },
+        );
+        (step_edge_id, true)
     }
 
     /// Emit a straight EDGE_CURVE between two vcad vertices and return its ID.
@@ -834,7 +976,7 @@ impl<'a> StepWriter<'a> {
     /// The geometry is approximated as a line segment regardless of the
     /// underlying surface's curvature; this matches `write_edges`'s existing
     /// limitation and keeps the writer's contract simple.
-    fn write_line_edge_curve(&mut self, start_vid: VertexId, end_vid: VertexId) -> u64 {
+    fn write_line_edge_curve(&mut self, start_vid: VertexId, end_vid: VertexId) -> (u64, bool) {
         let start_vertex = self.vertex_map[&start_vid];
         let end_vertex = self.vertex_map[&end_vid];
         let start_point = self.solid.topology.vertices[start_vid].point;
@@ -843,8 +985,18 @@ impl<'a> StepWriter<'a> {
     }
 
     fn write_loops(&mut self) -> Result<(), StepError> {
-        // Collect loops first so we can borrow self mutably inside.
-        let loop_ids: Vec<LoopId> = self.solid.topology.loops.keys().collect();
+        // Collect loops first so we can borrow self mutably inside. Loops
+        // that are a bare full circle (a hole's whole boundary, free to start
+        // anywhere) go last: by then the face on the other side, whose loop
+        // is anchored at a seam vertex, has emitted the circle as one closed
+        // edge, and the free loop reuses it instead of splitting its own.
+        let (mut loop_ids, free_circles): (Vec<LoopId>, Vec<LoopId>) = self
+            .solid
+            .topology
+            .loops
+            .keys()
+            .partition(|l| self.free_circle_loop(*l).is_none());
+        loop_ids.extend(free_circles);
         let plan = std::mem::take(&mut self.plan);
 
         let chain_of = |he_id: HalfEdgeId, topo: &vcad_kernel_topo::Topology| -> Option<usize> {
@@ -856,6 +1008,21 @@ impl<'a> StepWriter<'a> {
         for loop_id in loop_ids {
             let he_ids: Vec<HalfEdgeId> = self.solid.topology.loop_half_edges(loop_id).collect();
             let n = he_ids.len();
+
+            if let Some((center, radius, normal)) = self.free_circle_loop(loop_id) {
+                if let Some(cycle) = self.take_circle_cycle(center, radius, normal) {
+                    let mut oes = Vec::with_capacity(cycle.len());
+                    for (sid, sense) in cycle {
+                        let oe_id = self.alloc_id();
+                        self.emit(oe_id, &write_oriented_edge("", sid, sense));
+                        oes.push(oe_id);
+                    }
+                    let el_id = self.alloc_id();
+                    self.emit(el_id, &write_edge_loop("", &oes));
+                    self.loop_map.insert(loop_id, el_id);
+                    continue;
+                }
+            }
 
             // Degenerate "slit" loop on a cylindrical face: exactly two
             // half-edges that are twins of one axis-parallel seam edge. The
@@ -901,15 +1068,15 @@ impl<'a> StepWriter<'a> {
                     let forward = self.chain_run_is_forward(chain, &rotated[i..], run_len);
                     let seg_ids = self.chain_step[ci].clone();
                     if forward {
-                        for sid in seg_ids {
+                        for (sid, sense) in seg_ids {
                             let oe_id = self.alloc_id();
-                            self.emit(oe_id, &write_oriented_edge("", sid, true));
+                            self.emit(oe_id, &write_oriented_edge("", sid, sense));
                             oriented_edge_ids.push(oe_id);
                         }
                     } else {
-                        for sid in seg_ids.into_iter().rev() {
+                        for (sid, sense) in seg_ids.into_iter().rev() {
                             let oe_id = self.alloc_id();
-                            self.emit(oe_id, &write_oriented_edge("", sid, false));
+                            self.emit(oe_id, &write_oriented_edge("", sid, !sense));
                             oriented_edge_ids.push(oe_id);
                         }
                     }
@@ -933,9 +1100,9 @@ impl<'a> StepWriter<'a> {
                     }
                     let run = &rotated[i..i + run_len];
                     let edge_ids = self.write_orphan_run(run, run_len == n);
-                    for sid in edge_ids {
+                    for (sid, sense) in edge_ids {
                         let oe_id = self.alloc_id();
-                        self.emit(oe_id, &write_oriented_edge("", sid, true));
+                        self.emit(oe_id, &write_oriented_edge("", sid, sense));
                         oriented_edge_ids.push(oe_id);
                     }
                     i += run_len;
@@ -944,8 +1111,8 @@ impl<'a> StepWriter<'a> {
 
                 let he = &self.solid.topology.half_edges[he_id];
                 let edge_id = he.edge.expect("checked above");
-                let step_edge_id = self.edge_map[&edge_id];
-                let orientation = self.solid.topology.edges[edge_id].half_edge == he_id;
+                let (step_edge_id, sense) = self.edge_map[&edge_id];
+                let orientation = (self.solid.topology.edges[edge_id].half_edge == he_id) == sense;
 
                 let oe_id = self.alloc_id();
                 let entity = write_oriented_edge("", step_edge_id, orientation);
@@ -964,6 +1131,99 @@ impl<'a> StepWriter<'a> {
 
         self.plan = plan;
         Ok(())
+    }
+
+    /// If `loop_id` is entirely twinless half-edges tracing one full circle
+    /// with no corners, the circle (traversal normal included).
+    fn free_circle_loop(&self, loop_id: LoopId) -> Option<(Point3, f64, Dir3)> {
+        let topo = &self.solid.topology;
+        let mut points = Vec::new();
+        for he in topo.loop_half_edges(loop_id) {
+            let h = &topo.half_edges[he];
+            if h.edge.is_some() {
+                return None;
+            }
+            points.push(topo.vertices[h.origin].point);
+        }
+        let n = points.len();
+        if n < 3
+            || (0..n).any(|i| is_sharp(points[(i + n - 1) % n], points[i], points[(i + 1) % n]))
+        {
+            return None;
+        }
+        match classify_chain(&points, true)? {
+            ChainGeom::Arc {
+                center,
+                radius,
+                normal,
+            } => Some((center, radius, normal)),
+            ChainGeom::Line => None,
+        }
+    }
+
+    /// The already-emitted arcs on the given circle, if together they form
+    /// exactly one full cycle, in traversal order CCW about `normal`, each
+    /// with whether its EDGE_CURVE runs that way.
+    ///
+    /// A free circle loop (a hole's cap) is written after the faces on the
+    /// other side of its boundary, which are anchored at seam vertices or cut
+    /// into strips; reusing their arcs keeps the boundary one set of edges.
+    fn take_circle_cycle(
+        &mut self,
+        center: Point3,
+        radius: f64,
+        normal: Dir3,
+    ) -> Option<Vec<(u64, bool)>> {
+        let tol = fit_tol(radius);
+        // Traversal-direction start vertex -> (edge, sense, end vertex).
+        let mut next: HashMap<u64, (u64, bool, u64)> = HashMap::new();
+        for c in self.curve_cache.values().flatten() {
+            let CachedGeom::Arc {
+                center: cc,
+                radius: cr,
+                normal: cn,
+            } = &c.geom
+            else {
+                continue;
+            };
+            if (cc - center).norm() > tol || (cr - radius).abs() > tol {
+                continue;
+            }
+            let d = cn.as_ref().dot(normal.as_ref());
+            let step = if d > 0.999 {
+                (c.start_vertex, (c.id, true, c.end_vertex))
+            } else if d < -0.999 {
+                (c.end_vertex, (c.id, false, c.start_vertex))
+            } else {
+                continue; // coplanar-centred arc on a tilted circle
+            };
+            if next.insert(step.0, step.1).is_some() {
+                return None; // two arcs leave one vertex: ambiguous
+            }
+        }
+        let (&first, _) = next.iter().min_by_key(|(v, _)| **v)?;
+        let mut cycle = Vec::new();
+        let mut v = first;
+        loop {
+            let (id, sense, end) = *next.get(&v)?;
+            cycle.push((id, sense));
+            v = end;
+            if v == first {
+                break;
+            }
+            if cycle.len() > next.len() {
+                return None;
+            }
+        }
+        // Every arc on this circle must be in the one cycle; leftovers mean
+        // the circle is not simply this hole's boundary.
+        if cycle.len() != next.len() {
+            return None;
+        }
+        for entries in self.curve_cache.values_mut() {
+            entries.retain(|c| !cycle.iter().any(|(id, _)| *id == c.id));
+        }
+        Some(cycle)
     }
 
     /// Whether a loop's run of half-edges traverses the chain in its forward
@@ -994,20 +1254,15 @@ impl<'a> StepWriter<'a> {
     /// Emit STEP edges for a maximal run of orphan half-edges, reconstructing
     /// the run as one LINE or CIRCLE when the whole run verifies as such
     /// (falling back to per-half-edge line segments otherwise). Returns the
-    /// STEP edge IDs in traversal order; all are traversal-forward.
+    /// STEP edge IDs in traversal order, each with whether it runs
+    /// traversal-forward.
     ///
     /// Orphan half-edges have no twins, so the two loops sharing a boundary
-    /// each emit their own edges (as they always have); classification is
-    /// purely point-based and the closed-circle split vertices are canonical,
-    /// so both sides reconstruct identical geometry for importers to sew.
-    fn write_orphan_run(&mut self, run: &[HalfEdgeId], closed: bool) -> Vec<u64> {
-        // Chords along a tessellated smooth curve turn by a small angle per
-        // step; corners (tangent discontinuities) turn sharply. Splitting at
-        // sharp turns is symmetric under traversal reversal, keeping the two
-        // sides of a boundary consistent. cos(40°): full circles tessellated
-        // with ≥ 9 segments survive as one piece.
-        const COS_SHARP: f64 = 0.766;
-
+    /// each reach this independently; classification is purely point-based
+    /// and the closed-circle split vertices are canonical, so both sides
+    /// reconstruct identical geometry, and the curve cache then hands the
+    /// second side the first side's EDGE_CURVE (reversed) instead of a copy.
+    fn write_orphan_run(&mut self, run: &[HalfEdgeId], closed: bool) -> Vec<(u64, bool)> {
         let vids: Vec<VertexId> = {
             let topo = &self.solid.topology;
             let mut v: Vec<VertexId> = run.iter().map(|he| topo.half_edges[*he].origin).collect();
@@ -1022,23 +1277,19 @@ impl<'a> StepWriter<'a> {
             .collect();
         let n_v = vids.len();
 
-        let sharp = |prev: Point3, cur: Point3, next: Point3| -> bool {
-            let a = cur - prev;
-            let b = next - cur;
-            let (na, nb) = (a.norm(), b.norm());
-            na < 1e-12 || nb < 1e-12 || a.dot(b) / (na * nb) < COS_SHARP
-        };
+        let sharp = is_sharp;
 
         if closed {
             // A closed run is the entire loop (maximality), so cyclic
             // rotation of the emitted edges is harmless.
             let corners: Vec<usize> = (0..n_v)
                 .filter(|&i| {
-                    sharp(
-                        points[(i + n_v - 1) % n_v],
-                        points[i],
-                        points[(i + 1) % n_v],
-                    )
+                    self.junctions.contains(&vids[i])
+                        || sharp(
+                            points[(i + n_v - 1) % n_v],
+                            points[i],
+                            points[(i + 1) % n_v],
+                        )
                 })
                 .collect();
             if corners.is_empty() {
@@ -1082,7 +1333,7 @@ impl<'a> StepWriter<'a> {
         // Open run: pieces between the endpoints and any sharp corners.
         let mut bounds = vec![0usize];
         for i in 1..n_v - 1 {
-            if sharp(points[i - 1], points[i], points[i + 1]) {
+            if self.junctions.contains(&vids[i]) || sharp(points[i - 1], points[i], points[i + 1]) {
                 bounds.push(i);
             }
         }
@@ -1138,8 +1389,8 @@ impl<'a> StepWriter<'a> {
         };
 
         let edge_id = topo.half_edges[a].edge.expect("checked above");
-        let step_line_id = self.edge_map[&edge_id];
-        let canonical_is_a = self.solid.topology.edges[edge_id].half_edge == a;
+        let (step_line_id, line_sense) = self.edge_map[&edge_id];
+        let canonical_is_a = (self.solid.topology.edges[edge_id].half_edge == a) == line_sense;
 
         let mut oriented: Vec<u64> = Vec::new();
         // Emit: a, circle at dest(a), b, circle at dest(b).
@@ -1176,9 +1427,9 @@ impl<'a> StepWriter<'a> {
             let arc1 = self.write_arc_edge_curve(sv, anti_vertex_id, p_end, center, radius, normal);
             let arc2 =
                 self.write_arc_edge_curve(anti_vertex_id, sv, antipode, center, radius, normal);
-            for arc in [arc1, arc2] {
+            for (arc, sense) in [arc1, arc2] {
                 let oe_id = self.alloc_id();
-                self.emit(oe_id, &write_oriented_edge("", arc, true));
+                self.emit(oe_id, &write_oriented_edge("", arc, sense));
                 oriented.push(oe_id);
             }
         }
@@ -1195,7 +1446,22 @@ impl<'a> StepWriter<'a> {
         hes: &[HalfEdgeId],
         vids: &[VertexId],
         points: &[Point3],
-    ) -> Vec<u64> {
+    ) -> Vec<(u64, bool)> {
+        if hes.len() >= 3 && vids.first() == vids.last() {
+            // The run leaves a vertex and comes back to it (a full circle
+            // anchored at a seam): fit it as closed. As an open chain the
+            // last point's angle sits on the 0/2π branch cut and the
+            // monotonicity check rejects it by rounding luck.
+            if let Some(ChainGeom::Arc {
+                center,
+                radius,
+                normal,
+            }) = classify_chain(&points[..points.len() - 1], true)
+            {
+                let v = self.vertex_map[&vids[0]];
+                return vec![self.write_arc_edge_curve(v, v, points[0], center, radius, normal)];
+            }
+        }
         if hes.len() >= 2 {
             match classify_chain(points, false) {
                 Some(ChainGeom::Line) => {
@@ -1221,7 +1487,7 @@ impl<'a> StepWriter<'a> {
     }
 
     /// One line edge per orphan half-edge (the pre-reconstruction behavior).
-    fn write_orphan_fallback(&mut self, hes: &[HalfEdgeId]) -> Vec<u64> {
+    fn write_orphan_fallback(&mut self, hes: &[HalfEdgeId]) -> Vec<(u64, bool)> {
         hes.iter()
             .map(|he_id| {
                 let start_vid = self.solid.topology.half_edges[*he_id].origin;
@@ -1289,6 +1555,52 @@ impl<'a> StepWriter<'a> {
         self.emit(solid_id, &entity);
         Ok(solid_id)
     }
+}
+
+/// Vertices where a twinless boundary must be cut: those incident to three
+/// or more distinct faces (where the face across the boundary changes), and
+/// those at the end of a real (non-orphan) edge, such as a cylinder's seam.
+/// Interior chord vertices of a twinless boundary touch only orphan
+/// half-edges of its two faces, so both sides cut it at the same vertices.
+fn junction_vertices(solid: &BRepSolid) -> std::collections::HashSet<VertexId> {
+    let topo = &solid.topology;
+    let mut faces: HashMap<VertexId, Vec<FaceId>> = HashMap::new();
+    let mut out = std::collections::HashSet::new();
+    for (he_id, he) in &topo.half_edges {
+        let Some(face) = he.loop_id.and_then(|l| topo.loops[l].face) else {
+            continue;
+        };
+        if he.edge.is_some() {
+            out.insert(he.origin);
+            out.insert(topo.half_edge_dest(he_id));
+        }
+        let fs = faces.entry(he.origin).or_default();
+        if !fs.contains(&face) {
+            fs.push(face);
+        }
+    }
+    out.extend(
+        faces
+            .into_iter()
+            .filter(|(_, fs)| fs.len() >= 3)
+            .map(|(v, _)| v),
+    );
+    out
+}
+
+/// Whether the chord polyline turns sharply at `cur`.
+///
+/// Chords along a tessellated smooth curve turn by a small angle per step;
+/// corners (tangent discontinuities) turn sharply. Splitting at sharp turns
+/// is symmetric under traversal reversal, keeping the two sides of a
+/// boundary consistent. cos(40°): full circles tessellated with ≥ 9
+/// segments survive as one piece.
+fn is_sharp(prev: Point3, cur: Point3, next: Point3) -> bool {
+    const COS_SHARP: f64 = 0.766;
+    let a = cur - prev;
+    let b = next - cur;
+    let (na, nb) = (a.norm(), b.norm());
+    na < 1e-12 || nb < 1e-12 || a.dot(b) / (na * nb) < COS_SHARP
 }
 
 /// Simple date string without external chrono dependency.

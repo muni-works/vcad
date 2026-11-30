@@ -37,7 +37,7 @@ use std::time::Instant;
 use vcad_eval::{evaluate_document, EvalOptions};
 use vcad_kernel::{Solid, SolidFidelity};
 use vcad_kernel_geom::SurfaceKind;
-use vcad_kernel_step::{read_step_from_buffer, write_step_to_buffer};
+use vcad_kernel_step::{closed_shell_edge_use, read_step_from_buffer, write_step_to_buffer};
 use vcad_loon::eval_vcad;
 
 /// Fractional volume difference tolerated across a STEP round trip.
@@ -107,6 +107,7 @@ fn assert_analytic_roundtrip(name: &str, src: &str, max_faces: usize) {
     );
 
     let buffer = write_step_to_buffer(brep).expect("STEP write");
+    assert_watertight(name, &buffer);
     let solids = read_step_from_buffer(&buffer).expect("STEP read");
     assert_eq!(solids.len(), 1, "{name}: expected exactly one solid back");
 
@@ -117,6 +118,24 @@ fn assert_analytic_roundtrip(name: &str, src: &str, max_faces: usize) {
         drift <= VOLUME_TOLERANCE,
         "{name}: volume moved {:.4} % across the round trip ({before} -> {after})",
         drift * 100.0,
+    );
+}
+
+/// Every `EDGE_CURVE` of the written `CLOSED_SHELL` is used by exactly two
+/// `ORIENTED_EDGE`s (#880).
+///
+/// Boolean sewing leaves twinless half-edges along curved trims, and the
+/// writer used to emit an edge from each of the two loops sharing such a
+/// boundary — so the file declared a closed shell whose seams were all
+/// cracks (the rana can: 1 267 of 2 641 edges used once), importers saw
+/// loose sheets, and the volume check above could not tell.
+fn assert_watertight(name: &str, buffer: &[u8]) {
+    let report = closed_shell_edge_use(buffer).expect("STEP parses for edge audit");
+    assert_eq!(report.shells.len(), 1, "{name}: expected one closed shell");
+    assert!(
+        report.is_watertight(),
+        "{name}: STEP shell is open: {}",
+        report.shells[0]
     );
 }
 
