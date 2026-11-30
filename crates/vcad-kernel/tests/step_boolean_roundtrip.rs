@@ -90,3 +90,65 @@ fn filleted_boolean_roundtrips_or_refuses_cleanly() {
         assert!(cut.to_step_buffer().is_err());
     }
 }
+
+/// Every `EDGE_CURVE` of every written `CLOSED_SHELL` is used by exactly two
+/// `ORIENTED_EDGE`s, and the file re-imports at the same volume (#880).
+///
+/// Boolean sewing leaves twinless ("orphan") half-edges along curved trims.
+/// The writer used to emit an edge from each of the two loops sharing such a
+/// boundary — and, for a hole, split the circle differently on each side
+/// (two arcs on the cap, one closed arc or several strip arcs on the wall) —
+/// so the shell declared `CLOSED_SHELL` with every trim a crack.
+fn assert_watertight_roundtrip(name: &str, solid: &Solid) {
+    assert!(
+        solid.can_export_step(),
+        "{name}: boolean result must stay BRep"
+    );
+    let buffer = solid.to_step_buffer().expect("BRep exports to STEP");
+    let report =
+        vcad_kernel::vcad_kernel_step::closed_shell_edge_use(&buffer).expect("written STEP parses");
+    assert_eq!(report.shells.len(), 1, "{name}: one closed shell");
+    assert!(
+        report.is_watertight(),
+        "{name}: STEP shell is open: {}",
+        report.shells[0]
+    );
+
+    let back = Solid::from_step_buffer_all(&buffer).expect("vcad re-reads its own STEP");
+    assert_eq!(back.len(), 1, "{name}: one solid back");
+    let (v0, v1) = (solid.volume(), back[0].volume());
+    let rel = (v0 - v1).abs() / v0;
+    assert!(
+        rel < 0.01,
+        "{name}: round-trip volume drifted {:.3}% ({v0:.1} -> {v1:.1})",
+        rel * 100.0
+    );
+}
+
+#[test]
+fn boolean_results_export_watertight() {
+    let plate = Solid::cube(40.0, 40.0, 10.0);
+    let disc = Solid::cylinder(30.0, 10.0, 64);
+
+    // Hole cap is a free circle loop; the bore wall is anchored at its seam.
+    assert_watertight_roundtrip("annulus", &annulus());
+    assert_watertight_roundtrip(
+        "through hole",
+        &plate.difference(&Solid::cylinder(5.0, 12.0, 32).translate(20.0, 20.0, -1.0)),
+    );
+    assert_watertight_roundtrip(
+        "blind pocket",
+        &plate.difference(&Solid::cylinder(8.0, 12.0, 32).translate(20.0, 20.0, 5.0)),
+    );
+    // Straight orphan runs: both sides emitted the same LINE twice.
+    assert_watertight_roundtrip(
+        "box pocket in disc",
+        &disc.difference(&Solid::cube(10.0, 10.0, 12.0).translate(5.0, 5.0, 5.0)),
+    );
+    // Batched difference: one fused tool, holes and a counterbore.
+    let tools = Solid::cylinder(4.0, 12.0, 32)
+        .translate(10.0, 10.0, -1.0)
+        .union(&Solid::cylinder(4.0, 12.0, 32).translate(30.0, 30.0, -1.0))
+        .union(&Solid::cylinder(6.0, 12.0, 32).translate(20.0, 20.0, 4.0));
+    assert_watertight_roundtrip("batched cut", &plate.difference(&tools));
+}

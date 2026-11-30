@@ -1,0 +1,13 @@
+{
+  "id": "2026-11-29-step-surface-models",
+  "version": "0.11.0",
+  "date": "2026-11-29",
+  "category": "feat",
+  "title": "STEP import reads surface models (open shells)",
+  "summary": "STEP surface models (SHELL_BASED_SURFACE_MODEL of OPEN_SHELLs) import as open bodies that mesh and export; seamless cylinder bands with two outer bounds no longer vanish.",
+  "features": [
+    "step",
+    "import",
+    "kernel"
+  ]
+}

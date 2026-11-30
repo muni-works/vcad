@@ -282,8 +282,15 @@ fn intersect_cone(origin: vec3<f32>, dir: vec3<f32>, params: array<f32, 32>) -> 
     }
 
     let sqrt_disc = sqrt(disc);
-    var t1 = (-b - sqrt_disc) / (2.0 * a);
-    var t2 = (-b + sqrt_disc) / (2.0 * a);
+    let r1 = (-b - sqrt_disc) / (2.0 * a);
+    let r2 = (-b + sqrt_disc) / (2.0 * a);
+    // `a = (d·axis)² − cos²(half_angle)` is negative whenever the ray is
+    // steeper off the axis than the half-angle (nearly every side view), and
+    // then `r1` is the FAR root. Order the roots by t so the loop below
+    // really does try the nearer one first; otherwise the back wall wins and
+    // the cone shades black (#913). The CPU solver sorts its hits the same way.
+    let t1 = min(r1, r2);
+    let t2 = max(r1, r2);
 
     // Try both solutions, take the closer valid one
     for (var i = 0; i < 2; i++) {

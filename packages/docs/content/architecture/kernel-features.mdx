@@ -406,7 +406,7 @@ The halo is the one part that is a **post-process**: `--bloom [strength]` convol
 
 ## Interoperability
 
-- **STEP** — `vcad-kernel-step` reads and writes STEP AP214, the lingua franca of mechanical CAD. Drag a `.step` file into the app and it becomes an editable BRep.
+- **STEP** — `vcad-kernel-step` reads and writes STEP AP214, the lingua franca of mechanical CAD. Drag a `.step` file into the app and it becomes an editable BRep. Surface-only exports — a `SHELL_BASED_SURFACE_MODEL` of `OPEN_SHELL`s with no solid at all, as some vendors ship their models — import one open face-set body per shell: it meshes and exports to STL/GLB, and the import report flags it as open (`open_shell`), since it bounds no volume and cannot enter a boolean.
 - **URDF** — `vcad-kernel-urdf` imports robot descriptions (links, joints, inertials) as vcad assemblies ready for simulation.
 - **Feature recognition** — `vcad-kernel-features` reads a vendor STEP back into design intent: cylindrical faces become holes and bosses, equal-radius coaxial holes become bolt circles, and the report carries bolt-circle diameter, hole diameter, count, and each hole's angle **relative to its pattern**. Absolute angles depend on how the vendor happened to place the model, so the same part reads differently in two files; relative angles don't. Concentric patterns also get a clocking relation — the RobStride RS03's three output dowels come back as "bisects adjacent holes of the six-hole circle" rather than as three placement-dependent numbers. The envelope is measured from the largest **coaxial** cylinder, not the bounding box: an actuator with an asymmetric connector boss has a bbox far wider than its body, and the body OD is the number you need when cutting the bore for it.
 
