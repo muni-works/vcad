@@ -839,6 +839,55 @@ impl Loop {
             .collect()
     }
 
+    /// Number of evenly spaced radial lobes (teeth) around the centroid:
+    /// the count of alternating maxima/minima of `r` along the loop, with
+    /// hysteresis at 30 % of the radial span so tessellation wobble does
+    /// not count. Returns 0 when the maxima are not roughly periodic in
+    /// angle — a rounded rectangle has 4 lobes, never an N-tooth gear.
+    fn lobes(&self) -> usize {
+        let r = self.radii();
+        let n = r.len();
+        let lo = r.iter().cloned().fold(f64::INFINITY, f64::min);
+        let hi = r.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let h = 0.3 * (hi - lo);
+        if n < 3 || h < 1e-6 {
+            return 0;
+        }
+        let start = (0..n)
+            .min_by(|&a, &b| r[a].partial_cmp(&r[b]).unwrap())
+            .unwrap_or(0);
+        let polar = self.polar();
+        let mut peaks: Vec<f64> = Vec::new();
+        let (mut rising, mut ext, mut ext_i) = (true, r[start], start);
+        for k in 1..=n {
+            let i = (start + k) % n;
+            if rising {
+                if r[i] > ext {
+                    (ext, ext_i) = (r[i], i);
+                } else if r[i] < ext - h {
+                    peaks.push(polar[ext_i].0);
+                    (rising, ext, ext_i) = (false, r[i], i);
+                }
+            } else if r[i] < ext {
+                (ext, ext_i) = (r[i], i);
+            } else if r[i] > ext + h {
+                (rising, ext, ext_i) = (true, r[i], i);
+            }
+        }
+        let m = peaks.len();
+        if m < 2 {
+            return m;
+        }
+        let gaps: Vec<f64> = (0..m)
+            .map(|k| (peaks[(k + 1) % m] - peaks[k]).rem_euclid(2.0 * PI))
+            .collect();
+        let pitch = 2.0 * PI / m as f64;
+        if gaps.iter().any(|g| (g - pitch).abs() > 0.35 * pitch) {
+            return 0;
+        }
+        m
+    }
+
     /// Amplitude and phase of the `k`-th angular harmonic of `r(θ)`.
     fn harmonic(&self, k: usize) -> (f64, f64) {
         let polar = self.polar();
@@ -1207,6 +1256,11 @@ fn r2_reachability(ctx: &mut Ctx, rule: &Rule, mesh: &Mesh, grid: &Grid) {
     let two_sided = rule.flag("two_sided", true);
     let min_area = rule.num("min_area_mm2", 1.0);
     let eps = 1e-3;
+    // Meshes arrive as f32 (STL / kernel buffers): a wall that is vertical
+    // by construction carries |nz| up to ~1e-4 of ulp noise. Treat anything
+    // within this of horizontal-normal as vertical, so either sky column
+    // may reach it (a 0.06° overhang is not a machining undercut).
+    let vertical_nz = 1e-3;
 
     let mut flip: Vec<(f64, [f64; 3])> = Vec::new();
     let mut undercut: Vec<(f64, [f64; 3])> = Vec::new();
@@ -1220,8 +1274,8 @@ fn r2_reachability(ctx: &mut Ctx, rule: &Rule, mesh: &Mesh, grid: &Grid) {
             t.centroid[1] + t.n[1] * eps,
             t.centroid[2] + t.n[2] * eps,
         ];
-        let up_ok = t.n[2] > -1e-6 && grid.cast(mesh, o, true, i).is_none();
-        let down_ok = t.n[2] < 1e-6 && grid.cast(mesh, o, false, i).is_none();
+        let up_ok = t.n[2] > -vertical_nz && grid.cast(mesh, o, true, i).is_none();
+        let down_ok = t.n[2] < vertical_nz && grid.cast(mesh, o, false, i).is_none();
         if up_ok {
             top_area += t.area;
         } else if down_ok {
@@ -1793,6 +1847,14 @@ fn r7_threads_and_gears(ctx: &mut Ctx, rule: &Rule, sections: &[Section]) {
                     best_n = k;
                 }
             }
+            // A dominant N-th harmonic alone is not a gear: a rounded
+            // rectangle's vertices cluster at its four corners and alias
+            // into a strong 8th/12th harmonic. Require the profile to
+            // actually alternate tip/root N times, evenly around the axis.
+            if best_n > 0 && lp.lobes() != best_n {
+                best_n = 0;
+                best_amp = 0.0;
+            }
             let internal = lp.area < 0.0;
             let near = tracks.iter_mut().find(|t| {
                 t.internal == internal
@@ -2326,6 +2388,135 @@ mod tests {
             v.affordances[0].starts_with("buy or EDM"),
             "{:?}",
             v.affordances
+        );
+    }
+
+    /// Regression for #876: walls that are vertical by construction but
+    /// carry float32-ulp noise in their normal (|nz| ~ 1e-7..1.5e-4) must
+    /// not be reported as undercuts when their sky column is free.
+    #[test]
+    fn near_vertical_pocket_walls_pass_r2() {
+        for tilt in [1e-5, 3e-5, 4.5e-4] {
+            let mut tris = plate_with_pocket(6.0, rect(10.0, 8.0, 30.0, 22.0), 3.0);
+            // Nudge the top edge of the x = 10 pocket wall into the pocket:
+            // the wall overhangs by `tilt` over its 3 mm height, giving a
+            // slightly negative nz (≈ -tilt / 3).
+            for t in tris.iter_mut() {
+                for p in t.iter_mut() {
+                    if (p[0] - 10.0).abs() < 1e-9 && (p[2] - 6.0).abs() < 1e-9 {
+                        p[0] += tilt;
+                    }
+                }
+            }
+            let mesh = Mesh::new(&tris);
+            let min_nz = mesh
+                .tris
+                .iter()
+                .filter(|t| t.n[2].abs() < 0.5)
+                .map(|t| t.n[2])
+                .fold(0.0, f64::min);
+            assert!(min_nz < -1e-6, "repro must tilt a wall (nz {min_nz})");
+            let r = report(&tris);
+            let v = verdict(&r, "r2_reachability");
+            assert!(v.passed, "tilt {tilt}: {}", v.summary);
+            assert!(v.summary.contains("undercut 0 mm²"), "{}", v.summary);
+        }
+    }
+
+    /// Rounded-rectangle profile (CCW) with corner radius `rc`, `seg`
+    /// chords per corner.
+    fn rounded_rect(x0: f64, y0: f64, x1: f64, y1: f64, rc: f64, seg: usize) -> Vec<(f64, f64)> {
+        let centres = [
+            (x1 - rc, y0 + rc, -0.5 * PI),
+            (x1 - rc, y1 - rc, 0.0),
+            (x0 + rc, y1 - rc, 0.5 * PI),
+            (x0 + rc, y0 + rc, PI),
+        ];
+        let mut pts = Vec::new();
+        for (cx, cy, a0) in centres {
+            for k in 0..=seg {
+                let a = a0 + 0.5 * PI * k as f64 / seg as f64;
+                pts.push((cx + rc * a.cos(), cy + rc * a.sin()));
+            }
+        }
+        pts
+    }
+
+    /// Regression for #876: a plain R1 rectangular pocket (and a ring of
+    /// them, like Halbach magnet pockets) is not a gear.
+    #[test]
+    fn rectangular_pockets_are_not_gears_r7() {
+        for (w, h) in [(8.0, 8.0), (6.0, 4.0), (8.2, 5.0)] {
+            let (cx, cy) = (20.0, 15.0);
+            let pocket = rounded_rect(
+                cx - w / 2.0,
+                cy - h / 2.0,
+                cx + w / 2.0,
+                cy + h / 2.0,
+                1.0,
+                8,
+            );
+            let r = report(&plate_with_pocket(6.0, pocket, 3.0));
+            let v = verdict(&r, "r7_threads_and_gears");
+            assert!(v.passed, "{w}×{h} pocket: {} / {:?}", v.summary, r.issues);
+        }
+
+        // A rotor-like disc with a ring of 20 rounded rectangular pockets.
+        let outer = circle(0.0, 0.0, 30.0, 180);
+        let pockets: Vec<Vec<(f64, f64)>> = (0..20)
+            .map(|i| {
+                let a = 2.0 * PI * i as f64 / 20.0;
+                let (ca, sa) = (a.cos(), a.sin());
+                rev(rounded_rect(-2.5, -2.0, 2.5, 2.0, 1.0, 8)
+                    .into_iter()
+                    .map(|(u, v)| (22.0 + u, v))
+                    .map(|(u, v)| (u * ca - v * sa, u * sa + v * ca))
+                    .collect())
+            })
+            .collect();
+        let r = report(&extrude(&outer, &pockets, 0.0, 6.0, xyz));
+        let v = verdict(&r, "r7_threads_and_gears");
+        assert!(v.passed, "rotor: {} / {:?}", v.summary, r.issues);
+    }
+
+    /// A real fine-pitch spur gear must still trip R7.
+    #[test]
+    fn fine_spur_gear_fails_r7() {
+        let teeth = 24;
+        let per = 12;
+        let (r_root, depth) = (8.0, 1.2);
+        let n = teeth * per;
+        let profile: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let a = 2.0 * PI * i as f64 / n as f64;
+                let ph = (a * teeth as f64 / (2.0 * PI)).rem_euclid(1.0);
+                // trapezoidal tooth: flank, tip land, flank, root land
+                let f = match ph {
+                    p if p < 0.2 => p / 0.2,
+                    p if p < 0.45 => 1.0,
+                    p if p < 0.65 => 1.0 - (p - 0.45) / 0.2,
+                    _ => 0.0,
+                };
+                let r = r_root + depth * f;
+                (r * a.cos(), r * a.sin())
+            })
+            .collect();
+        let r = report(&extrude(
+            &profile,
+            &[rev(circle(0.0, 0.0, 2.5, 48))],
+            0.0,
+            6.0,
+            xyz,
+        ));
+        let v = verdict(&r, "r7_threads_and_gears");
+        assert!(!v.passed, "{}", v.summary);
+        assert!(
+            r.issues
+                .iter()
+                .any(|i| i.rule.ends_with("r7_threads_and_gears")
+                    && i.message.starts_with("24 gear-like teeth")),
+            "{:?}",
+            r.issues
         );
     }
 

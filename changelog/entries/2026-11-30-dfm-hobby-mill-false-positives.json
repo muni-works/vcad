@@ -1,0 +1,9 @@
+{
+  "id": "2026-11-30-dfm-hobby-mill-false-positives",
+  "version": "0.11.0",
+  "date": "2026-11-30",
+  "category": "fix",
+  "title": "dfm: hobby mill R2/R7 false positives on real meshes",
+  "summary": "R2 no longer flags vertical walls with float32 normal noise as undercuts, and R7 no longer reports rounded rectangular pockets as gear teeth.",
+  "features": ["dfm"]
+}
