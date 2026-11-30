@@ -2594,19 +2594,23 @@ struct ImportedMeshData {
     positions: Vec<f64>,
     indices: Vec<u32>,
     normals: Option<Vec<f64>>,
-    translate: [f64; 3],
-    rotate_deg: [f64; 3],
-    scale: [f64; 3],
+    /// Every Translate/Rotate/Scale above the mesh, composed outer ∘ inner
+    /// (the outermost op acts last), exactly as a BRep solid under the same
+    /// chain is placed.
+    transform: Transform,
 }
 
-/// Walk the node chain looking for an ImportedMesh, accumulating transforms.
+/// Walk the node chain looking for an ImportedMesh, composing transforms.
+///
+/// Each op met while descending is appended on the right
+/// (`composed = composed · op`), so the result is `outer · … · inner` and the
+/// innermost op acts on the mesh first. Nested ops of the same kind compose
+/// rather than overwrite, and mixed kinds keep their authored order.
 fn find_imported_mesh(
     root_id: NodeId,
     nodes: &HashMap<NodeId, vcad_ir::Node>,
 ) -> Option<ImportedMeshData> {
-    let mut translate = [0.0; 3];
-    let mut rotate_deg = [0.0; 3];
-    let mut scale = [1.0; 3];
+    let mut transform = Transform::identity();
 
     let mut current = root_id;
     loop {
@@ -2622,9 +2626,7 @@ fn find_imported_mesh(
                     positions: positions.clone(),
                     indices: indices.clone(),
                     normals: normals.clone(),
-                    translate,
-                    rotate_deg,
-                    scale,
+                    transform,
                 });
             }
             // Native only: a CLI-imported URDF references its STLs by
@@ -2642,21 +2644,19 @@ fn find_imported_mesh(
                     positions,
                     indices,
                     normals,
-                    translate,
-                    rotate_deg,
-                    scale,
+                    transform,
                 });
             }
             CsgOp::Translate { child, offset } => {
-                translate = [offset.x, offset.y, offset.z];
+                transform = transform.then(&Transform::translation(offset.x, offset.y, offset.z));
                 current = *child;
             }
             CsgOp::Rotate { child, angles } => {
-                rotate_deg = [angles.x, angles.y, angles.z];
+                transform = transform.then(&rotation_transform(angles));
                 current = *child;
             }
             CsgOp::Scale { child, factor } => {
-                scale = [factor.x, factor.y, factor.z];
+                transform = transform.then(&Transform::scale(factor.x, factor.y, factor.z));
                 current = *child;
             }
             _ => return None,
@@ -2773,50 +2773,43 @@ pub(crate) fn mesh_import_scale_warning(
     ))
 }
 
-/// Apply transform to imported mesh positions and normals.
+/// Apply the composed transform to imported mesh positions and normals.
 ///
-/// The rotation is the same `R = Rx·Ry·Rz` (Z acts first) a BRep solid under
-/// that `Rotate` gets ([`rotation_transform`]): a `CsgOp::Rotate` means one
-/// thing whatever sits under it. This is NOT the instance `Transform3D`
-/// convention (Rz·Ry·Rx, `kinematics::euler_to_matrix`).
+/// Each `Rotate` in the chain is the same `R = Rx·Ry·Rz` (Z acts first) a
+/// BRep solid under that `Rotate` gets ([`rotation_transform`]): a
+/// `CsgOp::Rotate` means one thing whatever sits under it. This is NOT the
+/// instance `Transform3D` convention (Rz·Ry·Rx, `kinematics::euler_to_matrix`).
+///
+/// Normals go through the inverse transpose and are renormalised, so a
+/// non-uniform `Scale` anywhere in the chain keeps them perpendicular.
 fn transform_imported_mesh(data: &ImportedMeshData) -> EvaluatedMesh {
-    let n_verts = data.positions.len() / 3;
+    let t = &data.transform;
     let mut positions = vec![0.0f32; data.positions.len()];
-
-    let r = rotation_transform(&vcad_ir::Vec3::new(
-        data.rotate_deg[0],
-        data.rotate_deg[1],
-        data.rotate_deg[2],
-    ));
-    let col = |v: Vec3| r.apply_vec(&v);
-    let (c0, c1, c2) = (
-        col(Vec3::new(1.0, 0.0, 0.0)),
-        col(Vec3::new(0.0, 1.0, 0.0)),
-        col(Vec3::new(0.0, 0.0, 1.0)),
-    );
-    let (m00, m01, m02) = (c0.x, c1.x, c2.x);
-    let (m10, m11, m12) = (c0.y, c1.y, c2.y);
-    let (m20, m21, m22) = (c0.z, c1.z, c2.z);
-
-    for i in 0..n_verts {
-        let x = data.positions[i * 3] * data.scale[0];
-        let y = data.positions[i * 3 + 1] * data.scale[1];
-        let z = data.positions[i * 3 + 2] * data.scale[2];
-
-        positions[i * 3] = (m00 * x + m01 * y + m02 * z + data.translate[0]) as f32;
-        positions[i * 3 + 1] = (m10 * x + m11 * y + m12 * z + data.translate[1]) as f32;
-        positions[i * 3 + 2] = (m20 * x + m21 * y + m22 * z + data.translate[2]) as f32;
+    for (src, dst) in data
+        .positions
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(positions.as_chunks_mut::<3>().0)
+    {
+        let q = t.apply_point(&vcad_kernel_math::Point3::new(src[0], src[1], src[2]));
+        dst.copy_from_slice(&[q.x as f32, q.y as f32, q.z as f32]);
     }
 
     let normals = data.normals.as_ref().map(|norms| {
         let mut out = vec![0.0f32; norms.len()];
-        for i in 0..(norms.len() / 3) {
-            let nx = norms[i * 3];
-            let ny = norms[i * 3 + 1];
-            let nz = norms[i * 3 + 2];
-            out[i * 3] = (m00 * nx + m01 * ny + m02 * nz) as f32;
-            out[i * 3 + 1] = (m10 * nx + m11 * ny + m12 * nz) as f32;
-            out[i * 3 + 2] = (m20 * nx + m21 * ny + m22 * nz) as f32;
+        for (src, dst) in norms
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<3>().0)
+        {
+            let mut n = t.apply_normal(&Vec3::new(src[0], src[1], src[2]));
+            let len = n.norm();
+            if len > 0.0 && len.is_finite() {
+                n *= 1.0 / len;
+            }
+            dst.copy_from_slice(&[n.x as f32, n.y as f32, n.z as f32]);
         }
         out
     });
@@ -5126,6 +5119,122 @@ mod tests {
                 assert!(
                     (lo[k] - want_lo[k]).abs() < 1e-3 && (hi[k] - want_hi[k]).abs() < 1e-3,
                     "{label} bbox {lo:?}..{hi:?} != Rx·Ry·Rz {want_lo:?}..{want_hi:?}"
+                );
+            }
+        }
+    }
+
+    /// Regression for #1043: nested transforms over an imported mesh compose
+    /// outer ∘ inner, same as over a BRep solid. The mesh path used to keep
+    /// one translate/rotate/scale slot each (the innermost of each kind won)
+    /// and always apply S, R, T — reordering the chain and dropping the outer
+    /// translate here.
+    #[test]
+    fn nested_transforms_over_imported_mesh_compose_in_order() {
+        // translate(100,0,0) ∘ rotate(0,0,90) ∘ translate(10,0,0) ∘ scale(2,1,1)
+        // on the unit cube: x∈[0,2] → [10,12] → (x,y)↦(-y,x) → +100 in x.
+        let want_lo = [99.0, 10.0, 0.0];
+        let want_hi = [100.0, 12.0, 1.0];
+
+        let corners: Vec<[f64; 3]> = (0..8)
+            .map(|i| [(i & 1) as f64, ((i >> 1) & 1) as f64, ((i >> 2) & 1) as f64])
+            .collect();
+        let indices: Vec<u32> = vec![
+            0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4,
+            6, 1, 3, 5, 3, 7, 5,
+        ];
+        let mut nodes = HashMap::new();
+        let mut add = |id: NodeId, op: CsgOp| {
+            nodes.insert(id, vcad_ir::Node { id, name: None, op });
+        };
+        // Same chain over a BRep cube (ids 1..=5) and an imported mesh (11..=15).
+        add(
+            1,
+            CsgOp::Cube {
+                size: vcad_ir::Vec3::new(1.0, 1.0, 1.0),
+            },
+        );
+        add(
+            11,
+            CsgOp::ImportedMesh {
+                positions: corners.iter().flatten().copied().collect(),
+                indices,
+                normals: None,
+                source: None,
+            },
+        );
+        for base in [0, 10] {
+            add(
+                base + 2,
+                CsgOp::Scale {
+                    child: base + 1,
+                    factor: vcad_ir::Vec3::new(2.0, 1.0, 1.0),
+                },
+            );
+            add(
+                base + 3,
+                CsgOp::Translate {
+                    child: base + 2,
+                    offset: vcad_ir::Vec3::new(10.0, 0.0, 0.0),
+                },
+            );
+            add(
+                base + 4,
+                CsgOp::Rotate {
+                    child: base + 3,
+                    angles: vcad_ir::Vec3::new(0.0, 0.0, 90.0),
+                },
+            );
+            add(
+                base + 5,
+                CsgOp::Translate {
+                    child: base + 4,
+                    offset: vcad_ir::Vec3::new(100.0, 0.0, 0.0),
+                },
+            );
+        }
+        let entry = |root| vcad_ir::SceneEntry {
+            root,
+            material: "m".into(),
+            visible: None,
+        };
+        let doc = Document {
+            roots: vec![entry(5), entry(15)],
+            nodes,
+            ..Default::default()
+        };
+        let opts = EvalOptions {
+            skip_clash_detection: true,
+            ..Default::default()
+        };
+        let scene = evaluate_document(&doc, &opts).unwrap();
+        assert_eq!(scene.parts.len(), 2);
+
+        for (label, part) in [("brep", &scene.parts[0]), ("mesh", &scene.parts[1])] {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in part.mesh.positions.as_chunks::<3>().0 {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k] as f64);
+                    hi[k] = hi[k].max(p[k] as f64);
+                }
+            }
+            for k in 0..3 {
+                assert!(
+                    (lo[k] - want_lo[k]).abs() < 1e-3 && (hi[k] - want_hi[k]).abs() < 1e-3,
+                    "{label} bbox {lo:?}..{hi:?} != {want_lo:?}..{want_hi:?}"
+                );
+            }
+        }
+
+        // Per-vertex: corner (x,y,z) ↦ (100 - y, 10 + 2x, z).
+        let mesh = &scene.parts[1].mesh;
+        for (c, p) in corners.iter().zip(mesh.positions.as_chunks::<3>().0) {
+            let want = [100.0 - c[1], 10.0 + 2.0 * c[0], c[2]];
+            for k in 0..3 {
+                assert!(
+                    (p[k] as f64 - want[k]).abs() < 1e-4,
+                    "corner {c:?} -> {p:?}, want {want:?}"
                 );
             }
         }
