@@ -6687,6 +6687,7 @@ dependencies = [
  "bytemuck",
  "js-sys",
  "kosm-render",
+ "naga 30.0.1",
  "pollster",
  "rayon",
  "smallvec",
