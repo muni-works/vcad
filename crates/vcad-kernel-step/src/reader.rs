@@ -8,6 +8,7 @@ use crate::entities::{
     curves::{parse_curve, StepCurve},
     parse_advanced_face, parse_edge_curve, parse_edge_loop, parse_manifold_solid_brep,
     parse_oriented_edge, parse_shell, parse_surface_oriented, parse_vertex_point, EntityArgs,
+    StepSolid,
 };
 use crate::error::StepError;
 use stepperoni::{Parser, StepFile, StepValue};
@@ -167,6 +168,11 @@ pub struct SolidImportReport {
     /// Non-fatal approximations that don't remove geometry (e.g. curved
     /// edges subdivided into chords).
     pub notes: Vec<String>,
+    /// True when the body is an `OPEN_SHELL` from a
+    /// `SHELL_BASED_SURFACE_MODEL`: a face set with free boundary edges, not
+    /// a closed solid. It tessellates and exports, but has no volume and
+    /// cannot take part in booleans. `solid_id` is then the shell's id.
+    pub open_shell: bool,
 }
 
 impl SolidImportReport {
@@ -187,6 +193,12 @@ impl StepImportReport {
     /// True when no solid dropped any faces.
     pub fn is_clean(&self) -> bool {
         self.solids.iter().all(|s| s.is_clean())
+    }
+
+    /// Number of bodies imported as open shells (surface models, not
+    /// closed solids) — see [`SolidImportReport::open_shell`].
+    pub fn open_shell_count(&self) -> usize {
+        self.solids.iter().filter(|s| s.open_shell).count()
     }
 
     /// Total number of faces dropped across all solids.
@@ -430,6 +442,63 @@ pub(crate) fn is_solid_brep_type(type_name: &str) -> bool {
     SOLID_BREP_TYPES.contains(&type_name)
 }
 
+/// The body entity ids a shape-representation item contributes: a solid
+/// B-rep is one body; a `SHELL_BASED_SURFACE_MODEL` (surface-only exports,
+/// e.g. CubeMars actuator models — no `MANIFOLD_SOLID_BREP` at all) is one
+/// body per `OPEN_SHELL`/`CLOSED_SHELL` it lists. Anything else, none.
+///
+/// Shells are only ever reached through a surface model: every solid's own
+/// `CLOSED_SHELL` is also a shell entity, and scanning shells directly would
+/// import each solid twice.
+pub(crate) fn body_ids_of_item(file: &StepFile, item_id: u64) -> Vec<u64> {
+    let Some(item) = file.get(item_id) else {
+        return Vec::new();
+    };
+    if is_solid_brep_type(&item.type_name) {
+        return vec![item_id];
+    }
+    if item.type_name != "SHELL_BASED_SURFACE_MODEL" {
+        return Vec::new();
+    }
+    item.entity_ref_list(1)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&id| {
+            file.get(id)
+                .is_some_and(|e| matches!(e.type_name.as_str(), "OPEN_SHELL" | "CLOSED_SHELL"))
+        })
+        .collect()
+}
+
+/// Every body in the file, for files without a product anchor: solid
+/// B-reps, then the shells of any surface models, in entity-id order.
+pub(crate) fn all_body_ids(file: &StepFile) -> Vec<u64> {
+    let mut ids: Vec<u64> = SOLID_BREP_TYPES
+        .iter()
+        .chain(std::iter::once(&"SHELL_BASED_SURFACE_MODEL"))
+        .flat_map(|t| file.entities_of_type(t))
+        .flat_map(|e| body_ids_of_item(file, e.id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Resolve a body id (see [`body_ids_of_item`]) to its STEP topology: a
+/// solid B-rep's outer + void shells, or a surface-model shell standing
+/// alone.
+fn parse_body(file: &StepFile, id: u64) -> Result<StepSolid, StepError> {
+    let entity = file.get(id).ok_or(StepError::MissingEntity(id))?;
+    if matches!(entity.type_name.as_str(), "OPEN_SHELL" | "CLOSED_SHELL") {
+        return Ok(StepSolid {
+            id,
+            outer_shell_id: id,
+            void_shell_ids: Vec::new(),
+        });
+    }
+    parse_manifold_solid_brep(file, id)
+}
+
 /// Millimetres per length unit declared in the file's `LENGTH_UNIT` complex
 /// entity: an `SI_UNIT` with an optional prefix, or a `CONVERSION_BASED_UNIT`
 /// named inch/foot. Returns 1.0 (millimetres) when no length unit is declared.
@@ -581,14 +650,12 @@ impl<'a> StepReader<'a> {
                 continue;
             };
             if let Ok(items) = rep.entity_ref_list(1) {
-                for item_id in items {
-                    let is_solid = self
-                        .file
-                        .get(item_id)
-                        .map(|e| is_solid_brep_type(&e.type_name))
-                        .unwrap_or(false);
-                    if is_solid && !ids.contains(&item_id) {
-                        ids.push(item_id);
+                for body in items
+                    .into_iter()
+                    .flat_map(|item| body_ids_of_item(self.file, item))
+                {
+                    if !ids.contains(&body) {
+                        ids.push(body);
                     }
                 }
             }
@@ -613,15 +680,10 @@ impl<'a> StepReader<'a> {
             // Anchor-less file (legacy vcad exports, minimal foreign files):
             // fall back to scanning for solids directly.
             None => {
-                let mut ids: Vec<u64> = SOLID_BREP_TYPES
-                    .iter()
-                    .flat_map(|t| self.file.entities_of_type(t))
-                    .map(|e| e.id)
-                    .collect();
+                let ids = all_body_ids(self.file);
                 if ids.is_empty() {
                     return Err(StepError::NoSolids);
                 }
-                ids.sort_unstable();
                 ids
             }
         };
@@ -630,7 +692,7 @@ impl<'a> StepReader<'a> {
             // Total faces across every solid, so the bar spans the file.
             let total: usize = solid_ids
                 .iter()
-                .filter_map(|&id| parse_manifold_solid_brep(self.file, id).ok())
+                .filter_map(|&id| parse_body(self.file, id).ok())
                 .filter_map(|s| parse_shell(self.file, s.outer_shell_id).ok())
                 .map(|sh| sh.face_ids.len())
                 .sum();
@@ -657,7 +719,7 @@ impl<'a> StepReader<'a> {
         let mut names = Vec::with_capacity(solids.len());
         for r in &report.solids {
             let id = r.solid_id;
-            let msb = parse_manifold_solid_brep(self.file, id).ok();
+            let msb = parse_body(self.file, id).ok();
             let shells: Vec<u64> = msb.iter().map(|m| m.outer_shell_id).collect();
             let faces: Vec<u64> = shells
                 .iter()
@@ -679,9 +741,12 @@ impl<'a> StepReader<'a> {
                     siblings.all(|s| s == id)
                 })
                 .map(|o| o.part_name.clone());
+            // A surface-model shell's own name is boilerplate (CubeMars
+            // writes 'NONE' on all 108 of them): only a solid's counts.
             let own = self
                 .file
                 .get(id)
+                .filter(|_| !r.open_shell)
                 .and_then(|e| e.args.first())
                 .and_then(|a| a.as_string())
                 .map(str::to_owned);
@@ -715,7 +780,7 @@ impl<'a> StepReader<'a> {
         let mut topo = Topology::new();
         let mut geom = GeometryStore::new();
 
-        let step_solid = parse_manifold_solid_brep(self.file, solid_id)?;
+        let step_solid = parse_body(self.file, solid_id)?;
         let step_shell = parse_shell(self.file, step_solid.outer_shell_id)?;
 
         if step_shell.face_ids.len() > MAX_FACES_PER_SOLID {
@@ -732,8 +797,15 @@ impl<'a> StepReader<'a> {
         let mut solid_report = SolidImportReport {
             solid_id,
             total_faces: step_shell.face_ids.len(),
+            open_shell: !step_shell.is_closed,
             ..Default::default()
         };
+        if solid_report.open_shell {
+            solid_report.notes.push(
+                "OPEN_SHELL (surface model): imported as an open face set, not a closed solid — it meshes and exports, but has no volume"
+                    .to_string(),
+            );
+        }
         if !step_solid.void_shell_ids.is_empty() {
             // Only the outer shell is imported: internal cavities are not
             // visible, but the imported solid is filled where they were.
@@ -885,6 +957,7 @@ impl<'a> StepReader<'a> {
         let mut flipped_planes: HashMap<usize, usize> = HashMap::new();
         let mut reoriented_faces = 0usize;
         let mut reused_half_edges = 0usize;
+        let mut demoted_outer_bounds = 0usize;
 
         for &face_id in &step_shell.face_ids {
             self.check_cancelled()?;
@@ -897,7 +970,8 @@ impl<'a> StepReader<'a> {
             let step_face = parse_advanced_face(self.file, face_id)?;
             let (surface_idx, sense_flipped) = self.surface_map[&step_face.surface_id];
 
-            let mut outer_loop: Option<LoopId> = None;
+            let mut outer_loop: Option<LoopId>;
+            let mut outer_candidates: Vec<LoopId> = Vec::new();
             let mut inner_loops = Vec::new();
 
             for bound in &step_face.bounds {
@@ -938,10 +1012,35 @@ impl<'a> StepReader<'a> {
                 let loop_id = topo.add_loop(&loop_hes);
 
                 if bound.is_outer {
-                    outer_loop = Some(loop_id);
+                    outer_candidates.push(loop_id);
                 } else {
                     inner_loops.push(loop_id);
                 }
+            }
+
+            // A face has one outer boundary, but some writers mark several
+            // bounds outer: CubeMars' seamless cylinder bands carry both end
+            // circles as FACE_OUTER_BOUND. Keeping only the last one left the
+            // band a single ring that tessellated to nothing (84 of 169
+            // cylinder faces in one model). The largest loop is the outer —
+            // the first on a tie, as on a band's equal rings — and the rest
+            // are holes, where the cylinder/cone tessellators already look
+            // for a seamless band's second ring.
+            if outer_candidates.len() > 1 {
+                demoted_outer_bounds += outer_candidates.len() - 1;
+                let mut best = 0;
+                for (i, &lid) in outer_candidates.iter().enumerate() {
+                    if loop_area_3d(&topo, lid)
+                        > loop_area_3d(&topo, outer_candidates[best]) * (1.0 + 1e-9)
+                    {
+                        best = i;
+                    }
+                }
+                let outer = outer_candidates.remove(best);
+                inner_loops.append(&mut outer_candidates);
+                outer_loop = Some(outer);
+            } else {
+                outer_loop = outer_candidates.pop();
             }
 
             // If no explicit FACE_OUTER_BOUND, pick the loop with the largest
@@ -1049,6 +1148,13 @@ impl<'a> StepReader<'a> {
             ));
         }
 
+        if demoted_outer_bounds > 0 {
+            solid_report.notes.push(format!(
+                "{demoted_outer_bounds} extra FACE_OUTER_BOUND{} read as inner loops (a face has one outer boundary; the largest loop kept it)",
+                if demoted_outer_bounds == 1 { "" } else { "s" }
+            ));
+        }
+
         if reoriented_faces > 0 {
             solid_report.notes.push(format!(
                 "{reoriented_faces} B-spline face{} oriented by its boundary loop: same_sense contradicted the loop winding",
@@ -1056,9 +1162,9 @@ impl<'a> StepReader<'a> {
             ));
         }
 
-        // Create shell and solid
-        // Note: vcad doesn't distinguish open/closed shells yet, so we always use Outer
-        let _ = step_shell.is_closed; // acknowledged but unused
+        // Create shell and solid. vcad's topology has no open-shell kind: an
+        // open face set rides in an Outer shell, and the report's
+        // `open_shell` flag is what says it bounds no volume.
         let shell_id = topo.add_shell(vcad_face_ids, ShellType::Outer);
         let solid_id = topo.add_solid(shell_id);
 

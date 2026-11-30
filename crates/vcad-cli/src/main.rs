@@ -2929,6 +2929,15 @@ fn import_step(input: &PathBuf, output: &PathBuf, name: Option<String>) -> Resul
         );
         eprintln!("{summary}");
     }
+    let open = read.report.open_shell_count();
+    if open > 0 {
+        eprintln!(
+            "note: {open} of {} bod{} imported as open shells (surface model, not closed \
+             solids): they mesh and export, but have no volume",
+            read.solids.len(),
+            if read.solids.len() == 1 { "y" } else { "ies" }
+        );
+    }
     if read.solids.is_empty() {
         anyhow::bail!("No solids found in STEP file");
     }

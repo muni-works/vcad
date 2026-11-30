@@ -3141,6 +3141,8 @@ struct WasmSolidImportReport {
     total_faces: usize,
     skipped_faces: Vec<WasmSkippedFace>,
     notes: Vec<String>,
+    /// An open face set from a surface model, not a closed solid.
+    open_shell: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -3194,6 +3196,7 @@ fn to_wasm_report(
                 })
                 .collect(),
             notes: s.notes,
+            open_shell: s.open_shell,
         })
         .collect()
 }

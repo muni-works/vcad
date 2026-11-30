@@ -403,12 +403,7 @@ impl<'a> AssemblyReader<'a> {
                 if let Ok(items) = e.entity_ref_list(1) {
                     let solid_ids: Vec<u64> = items
                         .into_iter()
-                        .filter(|&item_id| {
-                            self.file
-                                .get(item_id)
-                                .map(|e2| crate::reader::is_solid_brep_type(&e2.type_name))
-                                .unwrap_or(false)
-                        })
+                        .flat_map(|item_id| crate::reader::body_ids_of_item(self.file, item_id))
                         .collect();
                     if !solid_ids.is_empty() {
                         shape_rep_to_solids.insert(e.id, solid_ids);
@@ -517,9 +512,10 @@ impl<'a> AssemblyReader<'a> {
             }
         } else {
             // No PD hierarchy: one part per MANIFOLD_SOLID_BREP / BREP_WITH_VOIDS
-            for e in crate::reader::SOLID_BREP_TYPES
-                .iter()
-                .flat_map(|t| self.file.entities_of_type(t))
+            // (or per shell of a SHELL_BASED_SURFACE_MODEL).
+            for e in crate::reader::all_body_ids(self.file)
+                .into_iter()
+                .filter_map(|id| self.file.get(id))
             {
                 let name = e
                     .args
