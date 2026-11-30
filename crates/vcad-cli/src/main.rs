@@ -113,7 +113,9 @@ enum Commands {
         pose_file: Option<PathBuf>,
         /// Refuse to write a STEP that contains tessellated (triangle-soup)
         /// faces. Without this flag such a fallback is a stderr warning
-        /// naming the node and the reason; with it, it is an error.
+        /// naming the node and the reason; with it, it is an error. Also
+        /// refuses a closed shell that is not watertight (an edge not used
+        /// by exactly two faces), which otherwise is a stderr warning.
         #[arg(long)]
         strict_brep: bool,
     },
@@ -2816,6 +2818,29 @@ fn write_step_strict(
         .collect();
     let refs: Vec<(&Solid, &str)> = named.iter().map(|(s, n)| (*s, n.as_str())).collect();
     let buffer = Solid::solids_to_step_buffer(&refs)?;
+
+    // Topology audit of what is about to be written: a CLOSED_SHELL whose
+    // edges are not each used exactly twice is an open shell, and importers
+    // (vcad's own included) build loose sheets or an empty solid from it
+    // (#880). Fidelity alone can't see this — every face is analytic.
+    let edge_use = vcad_kernel::vcad_kernel_step::closed_shell_edge_use(&buffer)
+        .map_err(|e| anyhow::anyhow!("failed to audit STEP edge use: {e}"))?;
+    if !edge_use.is_watertight() {
+        let open: Vec<String> = edge_use.open_shells().map(|s| s.to_string()).collect();
+        if strict_brep {
+            anyhow::bail!(
+                "--strict-brep: {} of {} closed shell(s) are not watertight \
+                 (every edge must be used by exactly two faces): {}",
+                open.len(),
+                edge_use.shells.len(),
+                open.join("; ")
+            );
+        }
+        for shell in &open {
+            eprintln!("warning: STEP shell is not watertight, {shell}");
+        }
+    }
+
     std::fs::write(output, buffer)?;
     // Count what was actually serialized rather than what was evaluated, so
     // the caller's message can't drift from the file if the guard above ever

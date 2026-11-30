@@ -44,6 +44,7 @@
 //! ```
 
 mod assembly;
+mod edge_use;
 mod entities;
 mod error;
 mod pmi;
@@ -56,6 +57,7 @@ pub use assembly::{
     read_step_assembly, read_step_assembly_from_buffer, solid_occurrences, SolidOccurrence,
     StepAssembly, StepInstance, StepPart, StepPlacement,
 };
+pub use edge_use::{closed_shell_edge_use, EdgeUseReport, ShellEdgeUse};
 pub use error::StepError;
 pub use pmi::{
     read_step_pmi, read_step_pmi_from_buffer, DimensionKind, StepDatum, StepDimension, StepPmi,
