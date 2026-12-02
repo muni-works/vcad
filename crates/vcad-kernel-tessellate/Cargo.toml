@@ -11,7 +11,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-earcutr = "0.4"
+earcutr = "0.5"
 rayon = "1.10"
 serde = { workspace = true }
 serde_json = { workspace = true }
