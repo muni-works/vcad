@@ -959,6 +959,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "earcutr"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "afc28d89ac6cb489f679fcf51aaa62b4667bb0fb73a30f1d4d23949069707c07"
+dependencies = [
+ "itertools 0.14.0",
+ "num-traits",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1524,7 +1534,7 @@ version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f811f663912a69249fa620dcd2a005db7254529da2d8a0b23942e81f47084501"
 dependencies = [
- "earcutr",
+ "earcutr 0.4.3",
  "float_next_after 1.0.0",
  "geo-types",
  "geographiclib-rs",
@@ -6767,7 +6777,7 @@ dependencies = [
  "bytemuck",
  "js-sys",
  "kosm-render",
- "naga 30.0.1",
+ "naga 30.0.2",
  "pollster",
  "rayon",
  "smallvec",
@@ -6949,7 +6959,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da5e1f864c8f3cbb3258174cadf5ba86ab6c5d8de21ef68e9df21c7f3d760e85"
 dependencies = [
- "earcutr",
+ "earcutr 0.4.3",
  "serde",
  "serde_json",
  "tang",
@@ -6963,7 +6973,7 @@ dependencies = [
 name = "vcad-kernel-tessellate"
 version = "0.11.0"
 dependencies = [
- "earcutr",
+ "earcutr 0.5.0",
  "rayon",
  "serde",
  "serde_json",
@@ -7589,7 +7599,7 @@ version = "0.11.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3,0.10",
+ "syn 3.0.10",
 ]
 
 [[package]]
