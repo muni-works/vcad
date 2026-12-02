@@ -2806,9 +2806,9 @@ dependencies = [
 
 [[package]]
 name = "md5"
-version = "0.7.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
+checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
 name = "mecheval-grader"
@@ -6767,7 +6767,7 @@ dependencies = [
  "bytemuck",
  "js-sys",
  "kosm-render",
- "naga 30.0.1",
+ "naga 30.0.2",
  "pollster",
  "rayon",
  "smallvec",
@@ -7589,7 +7589,7 @@ version = "0.11.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3,0.10",
+ "syn 3.0.10",
 ]
 
 [[package]]
