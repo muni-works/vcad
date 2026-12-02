@@ -69,7 +69,7 @@ opentelemetry-otlp = { version = "0.30", default-features = false, features = ["
 libc = "0.2"
 
 # TUI framework
-crossterm = "0.28"
+crossterm = "0.29"
 
 # CLI parsing
 clap = { version = "4", features = ["derive"] }
