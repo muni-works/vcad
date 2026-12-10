@@ -1,0 +1,13 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { vcad } from "./vcad.mjs";
+const call = await vcad();
+const doc = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const o = await call("open_document", { initial: doc });
+const id = o.json.document_id;
+const d = await call("run_drc", { document_id: id, sample_size: 400, detail: "full" });
+writeFileSync(process.argv[3], d.text);
+const j = d.json;
+console.log(JSON.stringify(j.byRule ?? j.summary?.byRule));
+const s = (j.sample ?? j.violations ?? []).filter((v) => v.rule === "Short").slice(0, 15);
+console.log(JSON.stringify(s));
+process.exit(0);
