@@ -94,7 +94,7 @@ struct NativeElectronicsView: View {
     private var statusPill: some View {
         HStack(spacing: 8) {
             if let busy = ec.tools.busy { ProgressView().controlSize(.mini); Text("\(busy)…") }
-            Text(ec.tools.error ?? ec.tools.status ?? ec.message ?? (ec.view == .spatial ? "3D layout preview" : ec.tool == .wire ? "Select two pins to connect their net" : ec.tool == .route ? "Click to route · Esc ends the route" : ec.tool == .place ? "Click to place \(ec.componentKind.lowercased())" : ec.selectedRef ?? "Select a component"))
+            Text(ec.tools.error ?? ec.tools.status ?? ec.message ?? (ec.view == .spatial ? "3D layout preview" : ec.tool == .wire ? "Select two pins to connect their net" : ec.tool == .route ? "Click to route · Esc ends the route" : ec.tool == .place ? "Click to place \(ec.placeLabel)" : ec.selectedRef ?? "Select a component"))
                 .lineLimit(1)
             Text("·").foregroundStyle(.secondary)
             Text("\(ecRows(ec.board(model)["nets"]).count) nets").monospacedDigit()
@@ -194,8 +194,50 @@ struct NativeElectronicsView: View {
                     Divider()
                 }
                 if ec.tool == .place {
-                Picker("Component", selection: $ec.componentKind) { ForEach(ec.kinds, id: \.self) { Text($0) } }
-                Text("Native starter parts use explicit two-pad SMD geometry; verify the footprint against your part before fabrication.").font(.caption).foregroundStyle(.secondary)
+                Label("Quick picks", systemImage: "bolt").font(.headline)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
+                    ForEach(ec.kinds, id: \.self) { kind in
+                        Button { ec.componentKind = kind; ec.libraryPick = nil } label: { Text(kind).frame(maxWidth: .infinity) }
+                            .buttonStyle(.bordered).tint(ec.libraryPick == nil && ec.componentKind == kind ? .accentColor : nil)
+                    }
+                }
+                Text("Starters use explicit two-pad SMD geometry; verify the footprint against your part before fabrication.").font(.caption).foregroundStyle(.secondary)
+                Divider()
+                Label("KiCad library", systemImage: "books.vertical").font(.headline)
+                TextField("Search footprints (e.g. QFN-48, SOIC-8, USB-C)", text: $ec.libraryQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: ec.libraryQuery) { ec.searchLibrary() }
+                    .onSubmit { ec.searchLibrary() }
+                if let error = ec.libraryError {
+                    Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                } else if !ec.libraryQuery.isEmpty {
+                    Text(ec.libraryTotal > ec.libraryResults.count ? "Showing \(ec.libraryResults.count) of \(ec.libraryTotal)" : "\(ec.libraryTotal) footprints").font(.caption).foregroundStyle(.secondary)
+                }
+                if !ec.libraryResults.isEmpty {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(ec.libraryResults.indices, id: \.self) { i in
+                                let row = ec.libraryResults[i], id = row["id"] as? String ?? "?"
+                                Button { ec.libraryPick = id } label: {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(id).font(.caption.monospaced()).lineLimit(2).multilineTextAlignment(.leading)
+                                        Text("\(Int(ecNumber(row["pads"]))) pads").font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading).padding(4)
+                                    .background(RoundedRectangle(cornerRadius: 4).fill(ec.libraryPick == id ? Color.accentColor.opacity(0.25) : .clear))
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help(row["description"] as? String ?? id)
+                            }
+                        }
+                    }.frame(height: 220)
+                }
+                if let pick = ec.libraryPick {
+                    Text("Click the board to place \(pick)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    TextField("Symbol for schematic (optional, Lib:Symbol)", text: $ec.librarySymbol).textFieldStyle(.roundedBorder)
+                    Text("Without a symbol, the schematic gets one pin per pad number.").font(.caption2).foregroundStyle(.secondary)
+                }
                 }
                 if ec.view == .board && (ec.tool == .route || ec.tool == .via) {
                 Picker("Net", selection: $ec.activeNet) {
@@ -289,14 +331,41 @@ struct ElectronicsCanvas: View {
                 let components = ecRows(ec.view == .schematic ? ec.schematic(model)["components"] : board["footprints"])
                 for f in components {
                     let ref = f["ref"] as? String ?? "?", p = ecPoint(f["position"]), center = screen(p)
-                    let rect = CGRect(x: center.x - 3 * scale, y: center.y - 1.5 * scale, width: 6 * scale, height: 3 * scale)
-                    context.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(ref == ec.selectedRef ? .accentColor.opacity(0.4) : .secondary.opacity(0.25)))
-                    context.stroke(Path(roundedRect: rect, cornerRadius: 2), with: .color(ref == ec.selectedRef ? .accentColor : .primary), lineWidth: 1)
-                    context.draw(Text(ref + " · " + (f["value"] as? String ?? "")).font(.subheadline), at: CGPoint(x: center.x, y: center.y - 2.5 * scale))
+                    let graphics = ecRows(f["graphics"])
+                    let real = ec.view == .board && !graphics.isEmpty
+                    // Body: the courtyard extent for a library footprint, the
+                    // pin extent for a schematic part, else the starter box.
+                    let extentItems = ec.view == .schematic ? ecRows(f["pins"]) : []
+                    var half = CGSize(width: 3, height: 1.5)
+                    if extentItems.count > 2 {
+                        let pts = extentItems.map { ecPoint($0["position"]) }
+                        half = CGSize(width: max(3, (pts.map { abs($0.x) }.max() ?? 3) - 2.54), height: max(1.5, (pts.map { abs($0.y) }.max() ?? 1.5) + 1.27))
+                    }
+                    let rect = CGRect(x: center.x - half.width * scale, y: center.y - half.height * scale, width: 2 * half.width * scale, height: 2 * half.height * scale)
+                    if real {
+                        for g in graphics { Self.drawGraphic(g, in: f, context: context, scale: scale, screen: screen, selected: ref == ec.selectedRef) }
+                    } else {
+                        context.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(ref == ec.selectedRef ? .accentColor.opacity(0.4) : .secondary.opacity(0.25)))
+                        context.stroke(Path(roundedRect: rect, cornerRadius: 2), with: .color(ref == ec.selectedRef ? .accentColor : .primary), lineWidth: 1)
+                    }
+                    context.draw(Text(ref + " · " + (f["value"] as? String ?? "")).font(.subheadline), at: CGPoint(x: center.x, y: (real ? center.y : rect.minY) - (real ? 0 : 1 * scale)))
                     let pads = ecRows(f[ec.view == .schematic ? "pins" : "pads"])
                     for pad in pads {
-                        let pp = screen(Self.world(pad, in: f)), r = max(3, scale * 0.6)
-                        context.fill(Path(ellipseIn: CGRect(x: pp.x - r, y: pp.y - r, width: 2 * r, height: 2 * r)), with: .color(ec.view == .schematic ? .green : .orange))
+                        let pp = screen(Self.world(pad, in: f))
+                        if ec.view == .board, real, let shape = pad["shape"] as? ECObject {
+                            let w = ecNumber(shape["width"], ecNumber(shape["diameter"], 1)), h = ecNumber(shape["height"], ecNumber(shape["diameter"], 1))
+                            let angle = (ecNumber(f["rotation"]) + ecNumber(pad["rotation"])) * .pi / 180
+                            let box = CGRect(x: -w * scale / 2, y: -h * scale / 2, width: w * scale, height: h * scale)
+                            let type = shape["type"] as? String ?? "Rect"
+                            let path = type == "Circle" ? Path(ellipseIn: box) : type == "Oval" ? Path(roundedRect: box, cornerRadius: min(box.width, box.height) / 2) : Path(roundedRect: box, cornerRadius: type == "RoundRect" ? min(box.width, box.height) * ecNumber(shape["cornerRatio"], 0.25) : 0)
+                            let placed = path.applying(CGAffineTransform(rotationAngle: angle)).applying(CGAffineTransform(translationX: pp.x, y: pp.y))
+                            let layers = pad["layers"] as? [String] ?? []
+                            context.fill(placed, with: .color(layers.contains("FCu") || layers.isEmpty ? .orange.opacity(0.85) : .cyan.opacity(0.85)))
+                            if scale * min(w, h) > 14, let n = pad["number"] as? String { context.draw(Text(n).font(.system(size: 9)).foregroundStyle(.black), at: pp) }
+                        } else {
+                            let r = max(3, scale * 0.6)
+                            context.fill(Path(ellipseIn: CGRect(x: pp.x - r, y: pp.y - r, width: 2 * r, height: 2 * r)), with: .color(ec.view == .schematic ? .green : .orange))
+                        }
                     }
                 }
                 if let start = ec.routeStart { let p = screen(start); context.stroke(Path(ellipseIn: CGRect(x: p.x - 5, y: p.y - 5, width: 10, height: 10)), with: .color(.accentColor), lineWidth: 2) }
@@ -344,6 +413,43 @@ struct ElectronicsCanvas: View {
             })
             .accessibilityLabel(ec.view == .schematic ? "Schematic canvas" : "PCB layout canvas")
         }
+    }
+    /// One footprint graphic (courtyard, fab, silkscreen) in board space.
+    static func drawGraphic(_ g: ECObject, in f: ECObject, context: GraphicsContext, scale: CGFloat, screen: (CGPoint) -> CGPoint, selected: Bool) {
+        let layer = g["layer"] as? String ?? ""
+        let color: Color
+        if layer.hasSuffix("CrtYd") { color = selected ? .accentColor : .pink.opacity(0.8) }
+        else if layer.hasSuffix("Fab") { color = .yellow.opacity(0.6) }
+        else if layer.hasSuffix("SilkS") { color = .white.opacity(0.85) }
+        else { return }
+        func w(_ p: Any?) -> CGPoint { screen(world(["position": p ?? [:]], in: f)) }
+        func local(_ p: CGPoint) -> CGPoint { screen(world(["position": ecJSON(p)], in: f)) }
+        let width = max(1, ecNumber(g["width"], 0.1) * scale)
+        var path = Path()
+        switch g["type"] as? String {
+        case "Line": path.move(to: w(g["start"])); path.addLine(to: w(g["end"]))
+        case "Rect":
+            let a = ecPoint(g["start"]), b = ecPoint(g["end"])
+            path.addLines([local(a), local(CGPoint(x: b.x, y: a.y)), local(b), local(CGPoint(x: a.x, y: b.y))]); path.closeSubpath()
+        case "Polygon":
+            let pts = ecRows(g["vertices"]).map { local(ecPoint($0)) }
+            guard pts.count > 1 else { return }
+            path.addLines(pts); path.closeSubpath()
+        case "Circle":
+            let c = w(g["center"]), r = ecNumber(g["radius"]) * scale
+            path.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+        case "Arc":
+            let c = ecPoint(g["center"]), r = ecNumber(g["radius"])
+            let a0 = ecNumber(g["startAngle"]), a1 = ecNumber(g["endAngle"])
+            let steps = 24
+            let pts = (0...steps).map { i -> CGPoint in
+                let t = (a0 + (a1 - a0) * Double(i) / Double(steps)) * .pi / 180
+                return local(CGPoint(x: c.x + r * cos(t), y: c.y + r * sin(t)))
+            }
+            path.addLines(pts)
+        default: return
+        }
+        context.stroke(path, with: .color(color), lineWidth: layer.hasSuffix("CrtYd") ? max(1, width) : width)
     }
     static func world(_ item: ECObject, in component: ECObject) -> CGPoint {
         let p = ecPoint(item["position"]), origin = ecPoint(component["position"]), radians = ecNumber(component["rotation"]) * .pi / 180

@@ -43,6 +43,18 @@ enum PcbFFI {
     static func importBoard(path: String) throws -> Obj {
         try finish(path.withCString { vcad_pcb_import($0) }, "import")
     }
+    /// KiCad footprint library search → {results:[{id, pads, description?}], total, indexed}.
+    static func footprintSearch(_ query: String, limit: Int) throws -> Obj {
+        try finish(query.withCString { vcad_footprint_search($0, UInt32(clamping: limit)) }, "footprint search")
+    }
+    /// IR Footprint JSON for "Lib:Name", placed at the origin.
+    static func footprintLoad(_ id: String) throws -> Obj {
+        try finish(id.withCString { vcad_footprint_load($0) }, "footprint load")
+    }
+    /// {id, pins:[{number, name, pin_type, position}]} for a KiCad symbol "Lib:Symbol".
+    static func symbolPins(_ libID: String) throws -> Obj {
+        try finish(libID.withCString { vcad_symbol_pins($0) }, "symbol pins")
+    }
     static func drc(_ pcb: Obj) throws -> Obj { try call2(vcad_pcb_drc, pcb, [:], "DRC") }
     static func autoroute(_ pcb: Obj) throws -> Obj { try call2(vcad_pcb_autoroute, pcb, [:], "autoroute") }
     static func fixDrc(_ pcb: Obj, calibrate: Bool) throws -> Obj {

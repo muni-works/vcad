@@ -22,7 +22,17 @@ final class ElectronicsWorkspace {
     var selectedRef: String?
     var selectedTrace: Int?
     var selectedVia: Int?
-    var componentKind = "Resistor"
+    var componentKind = "Resistor" { didSet { if componentKind != oldValue { libraryPick = nil } } }
+    /// KiCad library search (Place inspector). `libraryPick` is a "Lib:Name"
+    /// footprint id; when set it wins over the quick-pick starter.
+    var libraryQuery = ""
+    var libraryResults: [ECObject] = []
+    var libraryTotal = 0
+    var libraryError: String?
+    var libraryPick: String?
+    /// Optional KiCad symbol ("Lib:Symbol") for the schematic pins.
+    var librarySymbol = ""
+    private var librarySearchTask: Task<Void, Never>?
     var activeLayer = "FCu"
     var activeNet = ""
     var traceWidth = 0.25
@@ -90,7 +100,66 @@ final class ElectronicsWorkspace {
         guard snap, grid.isFinite, grid > 0 else { return p }
         return CGPoint(x: (p.x / grid).rounded() * grid, y: (p.y / grid).rounded() * grid)
     }
+    /// What a click on the canvas will place, for the status line.
+    var placeLabel: String { libraryPick ?? componentKind.lowercased() }
+
+    /// Debounced, off-main search of the KiCad footprint index.
+    func searchLibrary() {
+        librarySearchTask?.cancel()
+        let query = libraryQuery.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { libraryResults = []; libraryTotal = 0; libraryError = nil; return }
+        librarySearchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            // JSON bytes cross the actor boundary (dictionaries aren't Sendable).
+            let result = await Task.detached { () -> Result<Data, PcbFFI.Failure> in
+                do { return .success(try JSONSerialization.data(withJSONObject: try PcbFFI.footprintSearch(query, limit: 60))) }
+                catch { return .failure(PcbFFI.Failure(message: "\(error)")) }
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            switch result {
+            case .success(let data):
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? ECObject ?? [:]
+                self.libraryResults = ecRows(obj["results"]); self.libraryTotal = Int(ecNumber(obj["total"])); self.libraryError = nil
+            case .failure(let error):
+                self.libraryResults = []; self.libraryTotal = 0; self.libraryError = error.message
+            }
+        }
+    }
+
+    /// Reference prefix for a KiCad footprint id, by library family.
+    static func refPrefix(forFootprint id: String) -> String {
+        let lib = (id.split(separator: ":").first.map(String.init) ?? id).lowercased()
+        let table: [(String, String)] = [
+            ("resistor", "R"), ("capacitor", "C"), ("inductor", "L"), ("led", "D"), ("diode", "D"),
+            ("crystal", "Y"), ("oscillator", "Y"), ("connector", "J"), ("button_switch", "SW"), ("switch", "SW"),
+            ("fuse", "F"), ("testpoint", "TP"), ("mountinghole", "H"), ("fiducial", "FID"), ("jumper", "JP"),
+            ("relay", "K"), ("transformer", "T"), ("buzzer", "BZ"), ("battery", "BT"), ("ferrite", "FB"),
+        ]
+        return table.first { lib.hasPrefix($0.0) }?.1 ?? "U"
+    }
+
+    /// Schematic pins for a library part: the symbol's pins when one was
+    /// given and found, otherwise one pin per pad number in two columns.
+    static func libraryPins(pads: [ECObject], symbol: String) -> [ECObject] {
+        if !symbol.isEmpty, let obj = try? PcbFFI.symbolPins(symbol) {
+            let pins = ecRows(obj["pins"]).map { pin -> ECObject in
+                var pin = pin; let p = ecPoint(pin["position"]); pin["position"] = ["x": p.x, "y": -p.y]; return pin
+            }
+            if !pins.isEmpty { return pins }
+        }
+        var numbers: [String] = []
+        for pad in pads { if let n = pad["number"] as? String, !n.isEmpty, !numbers.contains(n) { numbers.append(n) } }
+        let half = (numbers.count + 1) / 2, pitch = 2.54
+        return numbers.enumerated().map { i, n in
+            let left = i < half, row = left ? i : i - half
+            return ["number": n, "name": n, "pin_type": "Passive",
+                    "position": ["x": left ? -7.62 : 7.62, "y": (Double(row) - Double(half - 1) / 2) * pitch]]
+        }
+    }
+
     func place(_ model: EditorModel, at point: CGPoint) {
+        if let id = libraryPick { placeLibrary(model, id: id, at: point); return }
         let prefix = componentKind == "Resistor" ? "R" : componentKind == "Capacitor" ? "C" : componentKind == "Voltage source" ? "V" : "J"
         let existing = ecRows(board(model)["footprints"]).compactMap { $0["ref"] as? String } + ecRows(schematic(model)["components"]).compactMap { $0["ref"] as? String }
         var index = 1; while existing.contains("\(prefix)\(index)") { index += 1 }
@@ -112,6 +181,34 @@ final class ElectronicsWorkspace {
         }
         if let before { model.undoStack = Array((undoBefore + [UndoEntry(data: before, name: "Place Component")]).suffix(64)) }
         selectedRef = ref; tool = .select
+    }
+    /// Place a KiCad library footprint plus a matching schematic component,
+    /// as one undoable step.
+    func placeLibrary(_ model: EditorModel, id: String, at point: CGPoint) {
+        let loaded: PcbFFI.Obj
+        do { loaded = try PcbFFI.footprintLoad(id) } catch { message = "\(error)"; return }
+        let prefix = Self.refPrefix(forFootprint: id)
+        let existing = ecRows(board(model)["footprints"]).compactMap { $0["ref"] as? String } + ecRows(schematic(model)["components"]).compactMap { $0["ref"] as? String }
+        var index = 1; while existing.contains("\(prefix)\(index)") { index += 1 }
+        let undoBefore = model.undoStack
+        let before = model.documentJSON.flatMap { DocEdit.serialize($0) }
+        let ref = "\(prefix)\(index)", point = snapped(point)
+        let value = id.split(separator: ":").last.map(String.init) ?? id
+        var fp = loaded
+        fp["ref"] = ref; fp["value"] = value; fp["position"] = ecJSON(point); fp["rotation"] = 0; fp["front"] = true
+        let pads = ecRows(fp["pads"])
+        let pins = Self.libraryPins(pads: pads, symbol: librarySymbol.trimmingCharacters(in: .whitespaces))
+        mutateBoard(model) { b in var f = ecRows(b["footprints"]); f.append(fp); b["footprints"] = f }
+        model.editElectronics { doc in
+            var sch = doc["schematic"] as? ECObject ?? [:], components = ecRows(sch["components"])
+            var component: ECObject = ["ref": ref, "value": value, "footprintId": id, "position": ecJSON(point), "rotation": 0, "pins": pins]
+            if !librarySymbol.isEmpty { component["symbolId"] = librarySymbol }
+            components.append(component)
+            sch["components"] = components; sch["wires"] = sch["wires"] ?? [ECObject](); sch["junctions"] = sch["junctions"] ?? [ECObject](); sch["labels"] = sch["labels"] ?? [ECObject](); doc["schematic"] = sch
+        }
+        if let before { model.undoStack = Array((undoBefore + [UndoEntry(data: before, name: "Place \(ref)")]).suffix(64)) }
+        selectedRef = ref; message = "Placed \(ref) · \(id) · \(pads.count) pads"
+        // Stay armed so the same part can be dropped again.
     }
     func editComponent(_ model: EditorModel, key: String, value: Any) {
         guard let ref = selectedRef else { return }

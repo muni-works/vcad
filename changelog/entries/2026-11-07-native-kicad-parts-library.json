@@ -1,0 +1,9 @@
+{
+  "id": "2026-11-07-native-kicad-parts-library",
+  "version": "0.11.0",
+  "date": "2026-11-07",
+  "category": "feat",
+  "title": "KiCad parts library in the Mac app's Place Component",
+  "summary": "Search installed KiCad footprints, click to place real pads, courtyard and fab graphics with auto-numbered refs, plus a matching schematic component.",
+  "features": ["electronics", "pcb", "native-app", "kicad", "footprints"]
+}

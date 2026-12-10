@@ -726,6 +726,16 @@ char *vcad_cam_tool_library(void);
  * against the same board with all routing stripped. */
 /* .kicad_pcb | .brd -> {pcb, warnings[], footprints, nets, traces, vias} */
 char *vcad_pcb_import(const char *path);
+/* KiCad parts library (crates/vcad-ffi/src/library.rs). Search dirs:
+ * $VCAD_KICAD_FOOTPRINTS, then the KiCad install. Errors (NULL + last error)
+ * "KiCad libraries not found ..." when none exist. */
+/* query (whitespace terms, all must match) -> {results:[{id:"Lib:Name", pads,
+ * description?}], total, indexed}; file names indexed once, lazily */
+char *vcad_footprint_search(const char *query, uint32_t limit);
+/* "Lib:Name" -> IR Footprint JSON at the origin (pads, graphics incl. courtyard) */
+char *vcad_footprint_load(const char *id);
+/* "Lib:Symbol" ($VCAD_KICAD_SYMBOLS, then the install) -> {id, pins:[SchematicPin]} */
+char *vcad_symbol_pins(const char *lib_id);
 /* request {"accept"?:[rule]} -> DRC report */
 char *vcad_pcb_drc(const char *pcb_json, const char *request_json);
 /* route unrouted connections -> {pcb, verdict, drc} */
