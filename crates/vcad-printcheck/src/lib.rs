@@ -130,9 +130,44 @@ pub struct Finding {
     pub value_mm: Option<f64>,
 }
 
+/// Where the triangles came from.
+///
+/// FDM printability is a property of the shipped file, so a verdict that has
+/// no file must say so. A report that prints a model name in the slot where a
+/// file path goes invites exactly the mistake this crate exists to prevent:
+/// clearing, or blaming, a file that was never read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Source {
+    /// Triangles were read from this path. The verdict is about this file.
+    File { path: String },
+    /// Triangles were handed over in memory. No file was read.
+    Mesh { label: String },
+}
+
+impl Source {
+    /// The file the verdict is about, when one was read.
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Source::File { path } => Some(path),
+            Source::Mesh { .. } => None,
+        }
+    }
+
+    /// One line naming the thing judged, and saying when it is not a file.
+    pub fn describe(&self) -> String {
+        match self {
+            Source::File { path } => path.clone(),
+            Source::Mesh { label } => {
+                format!("{label} (in-memory mesh; no file was read)")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Report {
-    pub file: String,
+    pub source: Source,
     pub orientation: String,
     pub manifold: checks::ManifoldSummary,
     pub sections: checks::SectionSummary,
@@ -158,14 +193,27 @@ impl Report {
     }
 }
 
-/// Load an STL and run every check.
+/// Load an STL and run every check. The report names the file it read.
 pub fn check_file(path: &Path, opts: &Options) -> Result<Report, MeshError> {
     let mesh = Mesh::load_stl(path, opts.orientation)?;
-    Ok(check_mesh(&mesh, path.display().to_string(), opts))
+    Ok(check_mesh_from(
+        &mesh,
+        Source::File {
+            path: path.display().to_string(),
+        },
+        opts,
+    ))
 }
 
 /// Run every check on an already-loaded mesh (already in the print frame).
-pub fn check_mesh(mesh: &Mesh, name: String, opts: &Options) -> Report {
+///
+/// `label` names the model or job, never a path: no file was read, and the
+/// report says so rather than putting the label where a path goes.
+pub fn check_mesh(mesh: &Mesh, label: String, opts: &Options) -> Report {
+    check_mesh_from(mesh, Source::Mesh { label }, opts)
+}
+
+fn check_mesh_from(mesh: &Mesh, source: Source, opts: &Options) -> Report {
     let mut findings = Vec::new();
     let (manifold, f) = checks::check_manifold(mesh);
     findings.extend(f);
@@ -180,7 +228,7 @@ pub fn check_mesh(mesh: &Mesh, name: String, opts: &Options) -> Report {
 
     let ok = !findings.iter().any(|f| f.severity == Severity::Fail);
     Report {
-        file: name,
+        source,
         orientation: format!("{:?}", opts.orientation),
         manifold,
         sections,
@@ -196,7 +244,12 @@ pub fn check_mesh(mesh: &Mesh, name: String, opts: &Options) -> Report {
 pub fn render_text(r: &Report) -> String {
     use std::fmt::Write;
     let mut s = String::new();
-    let _ = writeln!(s, "printability: {}  [{}]", r.file, r.orientation);
+    let _ = writeln!(
+        s,
+        "printability: {}  [{}]",
+        r.source.describe(),
+        r.orientation
+    );
     let _ = writeln!(
         s,
         "  mesh       {} triangles, {} edges, {}",
