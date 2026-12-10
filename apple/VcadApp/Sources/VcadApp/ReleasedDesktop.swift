@@ -670,9 +670,6 @@ struct ReleasedOverlayView: View {
                 NativeElectronicsView(model: model)
                     .modifier(ChromeRegion(key: "electronicsWorkspace"))
             case .design:
-                DesignModelingTools(model: model).frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 18).padding(.vertical, Theme.Space.s).background(.bar)
-                    .modifier(ChromeRegion(key: "designCommands"))
                 viewport.frame(maxWidth: .infinity, maxHeight: .infinity)
             case .drawing:
                 DrawingWorkspaceView(model: model)
@@ -956,6 +953,10 @@ struct ReleasedOverlayView: View {
                     if AgentSession.shared.isOpen {
                         AgentPanel(session: AgentSession.shared, model: model)
                             .modifier(ChromeRegion(key: "agentPanel"))
+                    }
+                    if model.workspace == .design {
+                        DesignModelingTools(model: model)
+                            .modifier(ChromeRegion(key: "designCommands"))
                     }
                     CommandBar(engine: intent, model: model)
                         .modifier(ChromeRegion(key: "composer"))
