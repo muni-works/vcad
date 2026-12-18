@@ -267,28 +267,61 @@ fn courtyard_bounds(fp: &Footprint) -> (Vec2, Vec2) {
     let mut min = Vec2::new(f64::MAX, f64::MAX);
     let mut max = Vec2::new(f64::MIN, f64::MIN);
     let mut found = false;
+    // Every courtyard outline counts: the KiCad importer turns an fp_rect into
+    // four lines, and courtyards may also be polygons or round.
+    let square = |c: &Vec2, r: f64| {
+        vec![
+            Vec2::new(c.x - r, c.y - r),
+            Vec2::new(c.x + r, c.y - r),
+            Vec2::new(c.x + r, c.y + r),
+            Vec2::new(c.x - r, c.y + r),
+        ]
+    };
     for g in &fp.graphics {
-        if let FootprintGraphic::Rect {
-            start, end, layer, ..
-        } = g
-        {
-            if !matches!(layer, PcbLayer::FCrtYd | PcbLayer::BCrtYd) {
-                continue;
-            }
-            found = true;
+        let (pts, layer) = match g {
             // All four (rotated) corners — the rect may be rotated off-axis.
-            for corner in [
-                Vec2::new(start.x, start.y),
-                Vec2::new(end.x, start.y),
-                Vec2::new(end.x, end.y),
-                Vec2::new(start.x, end.y),
-            ] {
-                let w = to_world(corner);
-                min.x = min.x.min(w.x);
-                min.y = min.y.min(w.y);
-                max.x = max.x.max(w.x);
-                max.y = max.y.max(w.y);
+            FootprintGraphic::Rect {
+                start, end, layer, ..
+            } => (
+                vec![
+                    Vec2::new(start.x, start.y),
+                    Vec2::new(end.x, start.y),
+                    Vec2::new(end.x, end.y),
+                    Vec2::new(start.x, end.y),
+                ],
+                layer,
+            ),
+            FootprintGraphic::Line {
+                start, end, layer, ..
+            } => (vec![*start, *end], layer),
+            FootprintGraphic::Polygon {
+                vertices, layer, ..
+            } => (vertices.clone(), layer),
+            FootprintGraphic::Circle {
+                center,
+                radius,
+                layer,
+                ..
             }
+            | FootprintGraphic::Arc {
+                center,
+                radius,
+                layer,
+                ..
+            } => (square(center, *radius), layer),
+            #[allow(unreachable_patterns)]
+            _ => continue,
+        };
+        if !matches!(layer, PcbLayer::FCrtYd | PcbLayer::BCrtYd) {
+            continue;
+        }
+        found = true;
+        for corner in pts {
+            let w = to_world(corner);
+            min.x = min.x.min(w.x);
+            min.y = min.y.min(w.y);
+            max.x = max.x.max(w.x);
+            max.y = max.y.max(w.y);
         }
     }
     if found {
@@ -300,7 +333,14 @@ fn courtyard_bounds(fp: &Footprint) -> (Vec2, Vec2) {
 
 /// Flag components whose courtyards overlap on the same board side — a
 /// placement collision. Courtyards are an assembly keep-clear envelope, so any
-/// overlap is an error. Components on opposite sides never collide.
+/// overlap is an error.
+///
+/// Components on opposite sides can still collide: a through-hole pad (and a
+/// THT body's leads) goes through the whole board, so a rear part's courtyard
+/// over a front part's THT pad is a real collision, and vice versa. For an
+/// opposite-side pair each courtyard is tested against the other footprint's
+/// through-hole pads (copper extent incl. annular ring, plus the default
+/// clearance).
 fn check_courtyard_overlap(
     pcb: &Pcb,
     region: Option<&DrcRegion>,
@@ -330,6 +370,25 @@ fn check_courtyard_overlap(
             let fa = &pcb.footprints[*ia];
             let fb = &pcb.footprints[*ib];
             if fa.front != fb.front {
+                // Courtyard owner first, through-hole pad owner second.
+                let hit = tht_pad_in_courtyard((*amin, *amax), fb, pcb)
+                    .map(|h| (fa, fb, h))
+                    .or_else(|| tht_pad_in_courtyard((*bmin, *bmax), fa, pcb).map(|h| (fb, fa, h)));
+                if let Some((court, tht, (pos, pen))) = hit {
+                    violations.push(DrcViolation {
+                        rule: DrcRuleType::CourtyardOverlap,
+                        severity: DrcSeverity::Error,
+                        position: pos,
+                        message: format!(
+                            "courtyard of {} overlaps a through-hole pad of {} on the opposite side",
+                            court.reference, tht.reference
+                        ),
+                        actual: pen,
+                        required: 0.0,
+                        provenance: DrcProvenance::InterComponent,
+                        generated: fp_is_generated(fa) || fp_is_generated(fb),
+                    });
+                }
                 continue;
             }
             // AABB overlap = positive penetration on both axes.
@@ -355,6 +414,28 @@ fn check_courtyard_overlap(
             }
         }
     }
+}
+
+/// First through-hole pad of `fp` whose keep-out (copper extent incl. annular
+/// ring, at least the drill, plus the board's default clearance) overlaps the
+/// courtyard box. Returns the overlap centre and penetration depth.
+///
+/// SMD pads never qualify: they sit on one side only. NPTH holes do — a
+/// mounting hole goes through the board just the same.
+fn tht_pad_in_courtyard(court: (Vec2, Vec2), fp: &Footprint, pcb: &Pcb) -> Option<(Vec2, f64)> {
+    let (cmin, cmax) = court;
+    let margin = pcb.rules.default_rules.clearance.max(0.0);
+    fp.pads
+        .iter()
+        .filter(|p| matches!(p.pad_type, PadType::THT | PadType::NPTH))
+        .find_map(|pad| {
+            let c = crate::geometry::pad_world_position(fp, pad);
+            let drill_r = pad.drill.as_ref().map_or(0.0, |d| d.diameter / 2.0);
+            let r = crate::geometry::pad_radius(&pad.shape).max(drill_r) + margin;
+            let pen_x = cmax.x.min(c.x + r) - cmin.x.max(c.x - r);
+            let pen_y = cmax.y.min(c.y + r) - cmin.y.max(c.y - r);
+            (pen_x > 1e-6 && pen_y > 1e-6).then(|| (c, pen_x.min(pen_y)))
+        })
 }
 
 // ============================================================================
@@ -4684,6 +4765,48 @@ mod tests {
         );
     }
 
+    /// A courtyard drawn as four lines (how the KiCad importer brings in an
+    /// fp_rect) is the courtyard: it replaces the pad-bound fallback both ways.
+    #[test]
+    fn courtyard_from_line_outline() {
+        let outline = |hx: f64, hy: f64| -> Vec<FootprintGraphic> {
+            let c = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)];
+            (0..4)
+                .map(|i| FootprintGraphic::Line {
+                    start: Vec2::new(c[i].0, c[i].1),
+                    end: Vec2::new(c[(i + 1) % 4].0, c[(i + 1) % 4].1),
+                    width: 0.05,
+                    layer: PcbLayer::FCrtYd,
+                })
+                .collect()
+        };
+        let mut pcb = clean_pcb();
+        pcb.traces.clear();
+        pcb.vias.clear();
+        let overlaps = |pcb: &Pcb| {
+            check_drc(pcb)
+                .iter()
+                .any(|x| x.rule == DrcRuleType::CourtyardOverlap)
+        };
+        // 1×1mm pads 0.9mm apart would overlap by the pad-bound fallback (±0.5),
+        // but tight ±0.4mm line courtyards leave them clear.
+        pcb.footprints = vec![
+            footprint("U1", (60.0, 60.0), 0.0, vec![smd_pad("1", (0.0, 0.0), "A")]),
+            footprint("U2", (60.9, 60.0), 0.0, vec![smd_pad("1", (0.0, 0.0), "B")]),
+        ];
+        assert!(overlaps(&pcb), "pad-bound fallback must still flag");
+        for f in &mut pcb.footprints {
+            f.graphics = outline(0.4, 0.4);
+        }
+        assert!(!overlaps(&pcb), "line courtyards that clear must not flag");
+        // Wide ±1mm line courtyards on parts 1.5mm apart collide.
+        for f in &mut pcb.footprints {
+            f.graphics = outline(1.0, 1.0);
+        }
+        pcb.footprints[1].position = Vec2::new(61.5, 60.0);
+        assert!(overlaps(&pcb), "line courtyards that overlap must flag");
+    }
+
     /// Separated components, and components on opposite sides, do not collide.
     #[test]
     fn courtyard_overlap_clear_when_separated_or_opposite_side() {
@@ -4713,6 +4836,112 @@ mod tests {
                 .any(|x| x.rule == DrcRuleType::CourtyardOverlap),
             "opposite-side components must not collide"
         );
+    }
+
+    fn tht_pad(num: &str, pos: (f64, f64), net: &str) -> Pad {
+        let mut p = smd_pad(num, pos, net);
+        p.pad_type = PadType::THT;
+        p.shape = PadShape::Circle { diameter: 1.8 };
+        p.drill = Some(vcad_ir::ecad::DrillSpec {
+            diameter: 1.0,
+            oval: false,
+            oval_height: None,
+        });
+        p.layers = vec![PcbLayer::FCu, PcbLayer::BCu];
+        p
+    }
+
+    fn courtyard_hits(pcb: &Pcb) -> Vec<DrcViolation> {
+        check_drc(pcb)
+            .into_iter()
+            .filter(|x| x.rule == DrcRuleType::CourtyardOverlap)
+            .collect()
+    }
+
+    /// torc A2.5 regression: a rear SMD resistor landed over a front THT
+    /// capacitor's pads. A through-hole pad goes through the board, so this is
+    /// a collision even though the parts are on opposite sides.
+    #[test]
+    fn rear_smd_over_front_tht_pad_collides() {
+        let mut pcb = clean_pcb();
+        pcb.traces.clear();
+        pcb.vias.clear();
+        pcb.footprints = vec![
+            footprint(
+                "C31",
+                (44.0, 46.0),
+                0.0,
+                vec![
+                    tht_pad("1", (-2.5, 0.0), "A"),
+                    tht_pad("2", (2.5, 0.0), "B"),
+                ],
+            ),
+            footprint(
+                "R30",
+                (41.5, 46.0),
+                0.0,
+                vec![smd_pad("1", (0.0, 0.0), "C")],
+            ),
+        ];
+        pcb.footprints[1].front = false;
+        let hits = courtyard_hits(&pcb);
+        assert_eq!(hits.len(), 1, "rear SMD over a front THT pad: {hits:?}");
+        assert!(hits[0].message.contains("R30") && hits[0].message.contains("C31"));
+    }
+
+    /// The reverse: a front part over a rear THT part's pads.
+    #[test]
+    fn front_smd_over_rear_tht_pad_collides() {
+        let mut pcb = clean_pcb();
+        pcb.traces.clear();
+        pcb.vias.clear();
+        pcb.footprints = vec![
+            footprint("R1", (47.5, 46.0), 0.0, vec![smd_pad("1", (0.0, 0.0), "C")]),
+            footprint(
+                "J1",
+                (45.0, 46.0),
+                0.0,
+                vec![
+                    tht_pad("1", (-2.5, 0.0), "A"),
+                    tht_pad("2", (2.5, 0.0), "B"),
+                ],
+            ),
+        ];
+        pcb.footprints[1].front = false;
+        assert_eq!(
+            courtyard_hits(&pcb).len(),
+            1,
+            "front SMD over a rear THT pad"
+        );
+    }
+
+    /// Opposite sides, the SMD part sits between the THT pads with room to
+    /// spare: no collision (the THT body itself is on the other side).
+    #[test]
+    fn opposite_side_smd_clear_of_tht_pads_is_fine() {
+        let mut pcb = clean_pcb();
+        pcb.traces.clear();
+        pcb.vias.clear();
+        pcb.footprints = vec![
+            footprint(
+                "C31",
+                (44.0, 46.0),
+                0.0,
+                vec![
+                    tht_pad("1", (-5.0, 0.0), "A"),
+                    tht_pad("2", (5.0, 0.0), "B"),
+                ],
+            ),
+            footprint(
+                "R30",
+                (44.0, 46.0),
+                0.0,
+                vec![smd_pad("1", (0.0, 0.0), "C")],
+            ),
+        ];
+        pcb.footprints[1].front = false;
+        let hits = courtyard_hits(&pcb);
+        assert!(hits.is_empty(), "clear of the THT pads: {hits:?}");
     }
 
     /// The exemption is footprint-scoped: two pads of DIFFERENT footprints at
