@@ -39,7 +39,7 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^2.0.3",
-    "@types/node": "^22",
+    "@types/node": "^26",
     "@types/three": "^0.187.0",
     "three": "^0.187.0",
     "typescript": "^5.7",
