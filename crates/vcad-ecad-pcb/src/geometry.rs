@@ -93,6 +93,161 @@ pub fn pad_world_position(fp: &vcad_ir::ecad::Footprint, pad: &vcad_ir::ecad::Pa
     )
 }
 
+/// Keep-outs for footprint art: copper and solder-mask graphics a footprint
+/// draws on its own (a logo, a text badge), which carry no net and are not
+/// pads, so the router would otherwise lay copper straight through them.
+///
+/// Each graphic becomes its board-frame bounding box grown by half its stroke
+/// plus `clearance`:
+/// - on a copper layer: no tracks and no vias on that layer;
+/// - on a mask layer (an opening that exposes whatever copper is under it):
+///   no tracks on the matching outer copper layer and no vias at all.
+///
+/// Text is boxed at 0.8 × height per character, a conservative glyph advance.
+pub fn footprint_art_keepouts(
+    pcb: &vcad_ir::ecad::Pcb,
+    clearance: f64,
+) -> Vec<vcad_ir::ecad::Keepout> {
+    use vcad_ir::ecad::{FootprintGraphic as G, Keepout, PcbLayer};
+    let copper: Vec<PcbLayer> = pcb
+        .stackup
+        .layers
+        .iter()
+        .map(|l| l.layer)
+        .filter(|l| l.is_copper())
+        .collect();
+    let mut out = Vec::new();
+    for fp in &pcb.footprints {
+        let (sin_r, cos_r) = fp.rotation.to_radians().sin_cos();
+        let world = |p: Vec2| {
+            Vec2::new(
+                fp.position.x + p.x * cos_r - p.y * sin_r,
+                fp.position.y + p.x * sin_r + p.y * cos_r,
+            )
+        };
+        for g in &fp.graphics {
+            let (pts, width, layer): (Vec<Vec2>, f64, PcbLayer) = match g {
+                G::Line {
+                    start,
+                    end,
+                    width,
+                    layer,
+                } => (vec![*start, *end], *width, *layer),
+                G::Rect {
+                    start,
+                    end,
+                    width,
+                    layer,
+                } => (
+                    vec![
+                        *start,
+                        Vec2::new(end.x, start.y),
+                        *end,
+                        Vec2::new(start.x, end.y),
+                    ],
+                    *width,
+                    *layer,
+                ),
+                G::Polygon {
+                    vertices,
+                    width,
+                    layer,
+                } => (vertices.clone(), *width, *layer),
+                G::Circle {
+                    center,
+                    radius,
+                    width,
+                    layer,
+                }
+                | G::Arc {
+                    center,
+                    radius,
+                    width,
+                    layer,
+                    ..
+                } => (
+                    vec![
+                        Vec2::new(center.x - radius, center.y - radius),
+                        Vec2::new(center.x + radius, center.y + radius),
+                    ],
+                    *width,
+                    *layer,
+                ),
+                G::Text {
+                    text,
+                    position,
+                    rotation,
+                    height,
+                    width,
+                    layer,
+                } => {
+                    let hw = 0.4 * height * text.chars().count().max(1) as f64;
+                    let hh = height / 2.0;
+                    let (s, c) = rotation.to_radians().sin_cos();
+                    let corner = |x: f64, y: f64| {
+                        Vec2::new(position.x + x * c - y * s, position.y + x * s + y * c)
+                    };
+                    (
+                        vec![
+                            corner(-hw, -hh),
+                            corner(hw, -hh),
+                            corner(hw, hh),
+                            corner(-hw, hh),
+                        ],
+                        *width,
+                        *layer,
+                    )
+                }
+            };
+            let (tracks_on, vias): (Vec<PcbLayer>, bool) = match layer {
+                l if l.is_copper() => (vec![l], true),
+                PcbLayer::FMask => (vec![PcbLayer::FCu], true),
+                PcbLayer::BMask => (vec![PcbLayer::BCu], true),
+                _ => continue,
+            };
+            if pts.is_empty() {
+                continue;
+            }
+            let pts: Vec<Vec2> = pts.into_iter().map(world).collect();
+            let grow = width.max(0.0) / 2.0 + clearance;
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+            for p in &pts {
+                x0 = x0.min(p.x);
+                y0 = y0.min(p.y);
+                x1 = x1.max(p.x);
+                y1 = y1.max(p.y);
+            }
+            let (x0, y0, x1, y1) = (x0 - grow, y0 - grow, x1 + grow, y1 + grow);
+            let outline = vec![
+                Vec2::new(x0, y0),
+                Vec2::new(x1, y0),
+                Vec2::new(x1, y1),
+                Vec2::new(x0, y1),
+            ];
+            out.push(Keepout {
+                outline: outline.clone(),
+                layers: tracks_on,
+                no_tracks: true,
+                no_vias: vias,
+                no_pour: false,
+                no_components: false,
+            });
+            // a via is drilled through every layer: block it on all of them
+            if vias {
+                out.push(Keepout {
+                    outline,
+                    layers: copper.clone(),
+                    no_tracks: false,
+                    no_vias: true,
+                    no_pour: false,
+                    no_components: false,
+                });
+            }
+        }
+    }
+    out
+}
+
 // ============================================================================
 // Coordinate conversion
 // ============================================================================

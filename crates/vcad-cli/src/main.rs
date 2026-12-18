@@ -2057,6 +2057,14 @@ fn route_file(
         }
     }
     route_pcb.keepouts.extend(npth);
+    // footprint art (a copper logo, a mask-opening badge) has no net and no
+    // pads: without these the router lays copper and vias straight through it
+    route_pcb
+        .keepouts
+        .extend(vcad_ecad_pcb::geometry::footprint_art_keepouts(
+            &route_pcb,
+            pcb.rules.default_rules.clearance,
+        ));
     for z in &route_pcb.zones {
         opts.pour_policy
             .net_current_a
