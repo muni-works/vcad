@@ -1862,6 +1862,9 @@ fn route_file(
         report_fanout(&plan);
         plan.apply(&mut pcb);
     }
+    // every pour the input declares must reach the written board (checked
+    // just before the write)
+    let declared_pours = pcb.zones.clone();
     let w = width.unwrap_or(pcb.rules.default_rules.trace_width);
     let t0 = std::time::Instant::now();
     let microvia: Option<(f64, f64)> = match microvia {
@@ -2321,6 +2324,12 @@ fn route_file(
             }
         }
     }
+    for w in &r.withdrawn_pours {
+        eprintln!("warning: {w}");
+    }
+    for m in missing_declared_pours(&declared_pours, &pcb.zones) {
+        eprintln!("warning: declared {m} is missing from the routed board");
+    }
     std::fs::write(output, vcad_ecad_symbols::write_kicad_pcb_for_project(&pcb))?;
     write_board_project(output, &pcb)?;
     println!(
@@ -2355,6 +2364,24 @@ fn route_file(
         }
     }
     Ok(())
+}
+
+/// Declared pours (`EcadPour` / `EcadPourRect`) absent from `written`, one
+/// line each naming the net and layer. A pour counts as present when a zone
+/// on the same net and layer has the same outline.
+fn missing_declared_pours(
+    declared: &[vcad_ir::ecad::Zone],
+    written: &[vcad_ir::ecad::Zone],
+) -> Vec<String> {
+    declared
+        .iter()
+        .filter(|d| {
+            !written
+                .iter()
+                .any(|z| z.net == d.net && z.layer == d.layer && z.outline == d.outline)
+        })
+        .map(|d| format!("pour {} on {:?}", d.net, d.layer))
+        .collect()
 }
 
 /// Write `<board>.kicad_pro` next to a standalone `.kicad_pcb`, so KiCad (and
@@ -4384,6 +4411,200 @@ fn parse_vec3(s: &str) -> Result<vcad_ir::Vec3> {
             Ok(vcad_ir::Vec3::new(x, y, z))
         }
         _ => anyhow::bail!("Expected 'x,y,z' or single value, got '{}'", s),
+    }
+}
+
+#[cfg(test)]
+mod route_pour_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use vcad_ir::ecad::*;
+    use vcad_ir::Vec2;
+
+    fn smd(r: &str, x: f64, y: f64, net: &str, back: bool) -> Footprint {
+        let layer = if back { PcbLayer::BCu } else { PcbLayer::FCu };
+        Footprint {
+            reference: r.into(),
+            value: String::new(),
+            footprint_name: String::new(),
+            position: Vec2::new(x, y),
+            rotation: 0.0,
+            front: !back,
+            pads: vec![Pad {
+                number: "1".into(),
+                pad_type: PadType::SMD,
+                shape: PadShape::Rect {
+                    width: 0.8,
+                    height: 0.8,
+                },
+                position: Vec2::new(0.0, 0.0),
+                rotation: 0.0,
+                drill: None,
+                net: Some(net.into()),
+                layers: vec![layer],
+            }],
+            graphics: vec![],
+            model_3d: None,
+            properties: HashMap::new(),
+        }
+    }
+
+    fn zone(net: &str, layer: PcbLayer, x0: f64, y0: f64, x1: f64, y1: f64) -> Zone {
+        Zone {
+            outline: vec![
+                Vec2::new(x0, y0),
+                Vec2::new(x1, y0),
+                Vec2::new(x1, y1),
+                Vec2::new(x0, y1),
+            ],
+            holes: vec![],
+            net: net.into(),
+            layer,
+            clearance: 0.2,
+            min_area: 0.5,
+            fill_type: ZoneFillType::Solid,
+            thermal_relief: ThermalReliefStyle::Relief,
+            thermal_gap: None,
+            thermal_spoke_width: None,
+            priority: 0,
+        }
+    }
+
+    /// nerv's shape on a small 4-layer board: a full inner GND plane, a full
+    /// B.Cu GND pour, and two `EcadPourRect` islands side by side on In2.
+    fn board() -> Pcb {
+        let layers = [
+            PcbLayer::FCu,
+            PcbLayer::In1Cu,
+            PcbLayer::In2Cu,
+            PcbLayer::BCu,
+        ];
+        let nets = ["GND", "VA", "VB", "SIG"];
+        Pcb {
+            outline: BoardOutline {
+                vertices: vec![
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(40.0, 0.0),
+                    Vec2::new(40.0, 20.0),
+                    Vec2::new(0.0, 20.0),
+                ],
+                cutouts: vec![],
+                thickness: 1.6,
+            },
+            stackup: LayerStackup {
+                layers: layers
+                    .iter()
+                    .map(|l| StackupLayer {
+                        role: None,
+                        role_inferred: false,
+                        layer: *l,
+                        copper_thickness: Some(0.035),
+                        dielectric_thickness: Some(0.4),
+                        dielectric_er: Some(4.4),
+                        material: None,
+                    })
+                    .collect(),
+            },
+            nets: nets
+                .iter()
+                .map(|n| Net {
+                    id: n.to_string(),
+                    name: n.to_string(),
+                })
+                .collect(),
+            rules: DesignRules {
+                allow_stacked_microvias: false,
+                inferred_floors: Vec::new(),
+                rule_areas: Vec::new(),
+                min_microvia_drill: 0.1,
+                min_microvia_diameter: 0.2,
+                default_rules: NetClassRules {
+                    neck_width: None,
+                    neck_length: None,
+                    name: "Default".into(),
+                    trace_width: 0.2,
+                    clearance: 0.2,
+                    via_diameter: 0.6,
+                    via_drill: 0.3,
+                    diff_pair_gap: None,
+                    diff_pair_width: None,
+                    target_impedance: None,
+                    target_diff_impedance: None,
+                },
+                class_rules: vec![],
+                net_class_assignments: HashMap::new(),
+                edge_clearance: 0.3,
+                hole_to_hole: 0.25,
+                min_annular_ring: 0.1,
+                min_drill: 0.2,
+            },
+            footprints: vec![
+                smd("G1", 6.0, 5.0, "GND", false),
+                smd("G2", 30.0, 15.0, "GND", true),
+                smd("A1", 5.0, 15.0, "VA", false),
+                smd("A2", 15.0, 5.0, "VA", true),
+                smd("B1", 25.0, 5.0, "VB", false),
+                smd("B2", 35.0, 15.0, "VB", true),
+                smd("S1", 10.0, 10.0, "SIG", false),
+                smd("S2", 30.0, 10.0, "SIG", false),
+            ],
+            traces: vec![],
+            trace_arcs: vec![],
+            vias: vec![],
+            zones: vec![
+                zone("GND", PcbLayer::In1Cu, 0.4, 0.4, 39.6, 19.6),
+                zone("GND", PcbLayer::BCu, 0.4, 0.4, 39.6, 19.6),
+                zone("VA", PcbLayer::In2Cu, 0.4, 0.4, 19.6, 19.6),
+                zone("VB", PcbLayer::In2Cu, 20.4, 0.4, 39.6, 19.6),
+            ],
+            keepouts: vec![],
+            net_ties: vec![],
+        }
+    }
+
+    /// Every pour the input declares reaches the routed `.kicad_pcb`, inner
+    /// planes, outer pours and side-by-side rects on one layer alike.
+    #[test]
+    fn route_writes_every_declared_pour() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("b.vcad");
+        let output = dir.path().join("b.kicad_pcb");
+        let mut doc = vcad_ir::Document::new();
+        doc.pcb = Some(board());
+        std::fs::write(&input, serde_json::to_string(&doc).unwrap()).unwrap();
+        for fast in [true, false] {
+            route_file(
+                &input,
+                &output,
+                None,
+                &[],
+                false,
+                false,
+                None,
+                fast,
+                0.1,
+                vec![],
+                vec![],
+                None,
+                None,
+            )
+            .unwrap();
+            let routed =
+                vcad_ecad_symbols::parse_kicad_pcb(&std::fs::read_to_string(&output).unwrap())
+                    .unwrap();
+            let missing = missing_declared_pours(&board().zones, &routed.zones);
+            assert!(missing.is_empty(), "fast={fast}: {missing:?}");
+        }
+    }
+
+    #[test]
+    fn missing_declared_pours_names_each_absent_pour() {
+        let declared = board().zones;
+        let written = vec![declared[0].clone(), declared[2].clone()];
+        assert_eq!(
+            missing_declared_pours(&declared, &written),
+            vec!["pour GND on BCu", "pour VB on In2Cu"]
+        );
     }
 }
 

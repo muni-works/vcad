@@ -1263,6 +1263,7 @@ pub fn route_flow(
             diagnostics: Vec::new(),
             routability,
             zones: Vec::new(),
+            withdrawn_pours: Vec::new(),
         },
         rep,
     )

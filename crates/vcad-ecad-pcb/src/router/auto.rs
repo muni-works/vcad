@@ -204,6 +204,11 @@ pub struct RouteAllResult {
     /// carried by its plane, so its pads were stitched to the plane instead of
     /// traced to each other. Empty when nothing was synthesized.
     pub zones: Vec<Zone>,
+    /// Pours the router synthesized and then withdrew, one line each naming
+    /// the net, the layer and why (see [`route_all_with_opts`]). Each is also
+    /// logged at `warn`, so a withdrawn pour is never silent.
+    #[serde(default)]
+    pub withdrawn_pours: Vec<String>,
 }
 
 /// Knobs for [`route_all_with_opts`].
@@ -561,11 +566,12 @@ fn route_all_once(
     // inside the net's own plane, so pairs and signals route around nothing
     // they could have used. Committed as fixed board copper before every
     // other pass; the stitch passes skip the pads it served.
-    let micro_fan = if !planes.is_empty() && planned_microvia_fanout() {
-        plan_microvia_fanout(pcb, &planes, nets_filter)
-    } else {
-        Vec::new()
-    };
+    let micro_fan =
+        if !planes.is_empty() && planned_microvia_fanout() && !super::maze::through_only() {
+            plan_microvia_fanout(pcb, &planes, nets_filter)
+        } else {
+            Vec::new()
+        };
     let micro_pads: Vec<Vec2> = micro_fan.iter().map(|m| m.0).collect();
     let micro_board;
     let pcb = if micro_fan.is_empty() {
@@ -1334,6 +1340,7 @@ fn route_all_once(
         diagnostics,
         routability,
         zones: synthesized,
+        withdrawn_pours: Vec::new(),
     }
 }
 
@@ -1371,25 +1378,52 @@ fn withdraw_stranding_pours(
     };
     let mut best = route(opts);
     let mut retry = opts.clone();
+    let mut withdrawn: Vec<String> = Vec::new();
+    let mut withdraw = |zones: &[Zone], nets: Option<&[String]>, why: &str| {
+        for z in zones {
+            if nets.is_some_and(|n| !n.contains(&z.net)) {
+                continue;
+            }
+            let line = format!("pour {} on {:?} withdrawn: {why}", z.net, z.layer);
+            log::warn!("{line}");
+            withdrawn.push(line);
+        }
+    };
     // Each pass excludes at least one more net, so this ends.
     loop {
         let open = stranded(&best);
         if open.is_empty() {
             break;
         }
-        log::info!("pour synthesis: withdrawing pours that stranded {open:?}");
+        withdraw(
+            &best.zones,
+            Some(&open),
+            "its net stayed open with the pour (routed without it)",
+        );
         retry.pour_policy.excluded_nets.extend(open);
         best = route(&retry);
     }
     if best.zones.is_empty() || best.unrouted_nets.is_empty() {
+        best.withdrawn_pours = withdrawn;
         return best;
     }
     let mut no_pours = opts.clone();
     no_pours.pour_policy.enabled = false;
-    let bare = route(&no_pours);
+    let mut bare = route(&no_pours);
     if bare.unrouted_nets.len() < best.unrouted_nets.len() {
+        withdraw(
+            &best.zones,
+            None,
+            &format!(
+                "a pour-free route left {} nets open instead of {}",
+                bare.unrouted_nets.len(),
+                best.unrouted_nets.len()
+            ),
+        );
+        bare.withdrawn_pours = withdrawn;
         return bare;
     }
+    best.withdrawn_pours = withdrawn;
     best
 }
 
@@ -1777,7 +1811,7 @@ fn route_pass(
 
     // Ring-by-ring BGA escape on microvias (opt-in `VCAD_RING_ESCAPE=1`),
     // after the coupled pairs and before the singles: see `ring_escape`.
-    if ring_escape_on() {
+    if ring_escape_on() && !super::maze::through_only() {
         let esc = ring_escape(&mut session, pcb, &placed, width, nets_filter);
         placed.extend(esc);
     }
@@ -3887,7 +3921,30 @@ fn stitch_spans<'a>(
     planes: &[PcbLayer],
     through_first: bool,
 ) -> Vec<&'a [PcbLayer]> {
+    stitch_spans_in(
+        copper,
+        pad_layer,
+        planes,
+        through_first,
+        super::maze::through_only(),
+    )
+}
+
+/// [`stitch_spans`] with the through-only mode passed in rather than read
+/// from the process-wide flag (which routing tests set concurrently).
+fn stitch_spans_in<'a>(
+    copper: &'a [PcbLayer],
+    pad_layer: PcbLayer,
+    planes: &[PcbLayer],
+    through_first: bool,
+    through_only: bool,
+) -> Vec<&'a [PcbLayer]> {
     let full: &[PcbLayer] = copper;
+    // Through-only boards: a plane drop is a through via (never a blind or
+    // micro hop), checked for clearance on every layer it crosses.
+    if through_only {
+        return vec![full];
+    }
     let pi = copper.iter().position(|&l| l == pad_layer);
     let short = pi.and_then(|pi| {
         planes
@@ -6326,12 +6383,31 @@ mod tests {
     fn stitch_spans_prefer_nearest_plane_hop() {
         use PcbLayer::*;
         let cu = [FCu, In1Cu, In2Cu, BCu];
-        let s = stitch_spans(&cu, FCu, &[In2Cu, In1Cu], false);
+        let s = stitch_spans_in(&cu, FCu, &[In2Cu, In1Cu], false, false);
         assert_eq!(s, vec![&cu[0..=1], &cu[..]]);
-        let s = stitch_spans(&cu, BCu, &[In1Cu], true);
+        let s = stitch_spans_in(&cu, BCu, &[In1Cu], true, false);
         assert_eq!(s, vec![&cu[..], &cu[1..=3]]);
         // plane span IS the through span: one entry
-        assert_eq!(stitch_spans(&cu, FCu, &[BCu], false).len(), 1);
+        assert_eq!(stitch_spans_in(&cu, FCu, &[BCu], false, false).len(), 1);
+    }
+
+    /// Through-only: a plane drop is the full stack, never the short hop.
+    #[test]
+    fn stitch_spans_through_only_is_full_stack() {
+        use PcbLayer::*;
+        let cu = [FCu, In1Cu, In2Cu, In3Cu, In4Cu, BCu];
+        for (pad, planes) in [
+            (FCu, vec![In1Cu]),
+            (BCu, vec![In4Cu, In2Cu]),
+            (FCu, vec![In3Cu]),
+        ] {
+            for first in [false, true] {
+                assert_eq!(
+                    stitch_spans_in(&cu, pad, &planes, first, true),
+                    vec![&cu[..]]
+                );
+            }
+        }
     }
 
     fn route_result(zones: &[&str], unrouted: &[&str]) -> RouteAllResult {
@@ -6343,6 +6419,7 @@ mod tests {
             diagnostics: Vec::new(),
             routability: 1.0,
             zones: zones.iter().map(|n| plane(n, PcbLayer::FCu)).collect(),
+            withdrawn_pours: Vec::new(),
         }
     }
 
@@ -6363,6 +6440,12 @@ mod tests {
         assert_eq!(policies.len(), 2, "one retry, excluding the stranded net");
         assert!(got.unrouted_nets.is_empty());
         assert!(got.zones.iter().all(|z| z.net != "VBUS"), "{:?}", got.zones);
+        assert_eq!(got.withdrawn_pours.len(), 1, "{:?}", got.withdrawn_pours);
+        assert!(
+            got.withdrawn_pours[0].starts_with("pour VBUS on FCu withdrawn: its net stayed open"),
+            "{:?}",
+            got.withdrawn_pours
+        );
     }
 
     /// When the pours aren't the stranded nets but other nets stay open, a
@@ -6378,6 +6461,10 @@ mod tests {
             }
         });
         assert!(better.zones.is_empty() && better.unrouted_nets.is_empty());
+        assert_eq!(
+            better.withdrawn_pours,
+            vec!["pour GND on FCu withdrawn: a pour-free route left 0 nets open instead of 1"]
+        );
         let tie = withdraw_stranding_pours(&opts, |o| {
             if o.pour_policy.enabled {
                 route_result(&["GND"], &["SIG"])
@@ -6386,6 +6473,7 @@ mod tests {
             }
         });
         assert_eq!(tie.zones.len(), 1, "a tie keeps the pour");
+        assert!(tie.withdrawn_pours.is_empty());
     }
 
     /// The routed claim is fail-closed: a pad DRC sees stranded makes its net

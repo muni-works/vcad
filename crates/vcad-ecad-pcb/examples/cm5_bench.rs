@@ -305,6 +305,7 @@ fn main() {
                 diagnostics: fb.diagnostics,
                 routability: fb.routability,
                 zones: fb.zones,
+                withdrawn_pours: fb.withdrawn_pours,
             }
         }
     } else {
