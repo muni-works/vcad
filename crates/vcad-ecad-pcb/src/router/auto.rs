@@ -4590,13 +4590,6 @@ fn ripup_pass(
             "ripup: {net} blocked, ripping {} victim route(s)",
             victim_set.len()
         );
-        // Per-connection transaction: a rip that ends with fewer placed
-        // connections than it started (victims that neither re-route nor
-        // restore) is undone on the spot. Judging only the whole round let
-        // one bad rip discard every good one before it (kore DDR: batches
-        // committed dozens, the round netted 11 -> 7 and was thrown away).
-        let txn = (session.clone(), placed.clone(), still.len());
-        let placed_before_rip = placed.len();
         // Rip the victims out of `placed` and the session.
         let mut victims = Vec::new();
         let mut kept = Vec::new();
@@ -4631,7 +4624,7 @@ fn ripup_pass(
         if let Some(p) = routed_target {
             placed.push(p);
         } else {
-            still.push((net.clone(), from, to));
+            still.push((net, from, to));
         }
 
         // Re-route every victim; failures restore their original copper.
@@ -4652,14 +4645,6 @@ fn ripup_pass(
             // leaving it unbounded is what made the budget advisory.
             deadline_ms.map(|d| remaining_ms(d, &sw_pass, work.as_ref())),
         ));
-        if placed.len() < placed_before_rip {
-            log::debug!("ripup: {net} cost more than it gained — undone");
-            let (s0, p0, n0) = txn;
-            *session = s0;
-            *placed = p0;
-            still.truncate(n0);
-            still.push((net, from, to));
-        }
     }
     still.extend(unrouted);
 
