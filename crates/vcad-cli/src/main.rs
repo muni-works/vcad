@@ -1586,7 +1586,20 @@ fn plan_bga_escapes(
         }
     }
     let (n0t, n0v) = (pcb.traces.len(), pcb.vias.len());
-    for field in escape::detect_pin_fields(pcb) {
+    // Paired escape: a net escaping two fields (SoC <-> DRAM) should leave
+    // both on the same layer, or every connection needs a layer change in the
+    // congested gap between them. Smaller fields go first and pick freely;
+    // later fields offer each net its partner's layer first.
+    let mut fields = escape::detect_pin_fields(pcb);
+    fields.sort_by(|a, b| {
+        let area = |f: &escape::PinField| {
+            let (lo, hi) = f.bbox();
+            (hi.x - lo.x) * (hi.y - lo.y)
+        };
+        area(a).partial_cmp(&area(b)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut net_layer: std::collections::HashMap<String, usize> = Default::default();
+    for field in fields {
         let (lo, hi) = field.bbox();
         let inside = |p: vcad_ir::Vec2| {
             p.x >= lo.x - 1e-6 && p.x <= hi.x + 1e-6 && p.y >= lo.y - 1e-6 && p.y <= hi.y + 1e-6
@@ -1654,16 +1667,73 @@ fn plan_bga_escapes(
                 (s.diameter, s.drill)
             })
         };
-        let plans = escape::plan_multilayer_escapes(
-            &session,
-            pcb,
-            &field,
-            &endpoints,
-            layers,
-            &fixed,
-            &|l| size_to("", l).0 / 2.0,
-            width,
-        );
+        // Paired nets first, each group restricted to its partner's layer;
+        // the rest (and paired nets that found no room) get every layer.
+        let mut plans: Vec<Option<(usize, escape::EscapePlan)>> = vec![None; endpoints.len()];
+        let mut placed_fixed = fixed.clone();
+        for li in 0..layers.len() {
+            let group: Vec<usize> = (0..endpoints.len())
+                .filter(|&k| net_layer.get(&endpoints[k].0) == Some(&li))
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            let sub: Vec<_> = group.iter().map(|&k| endpoints[k].clone()).collect();
+            let got = escape::plan_multilayer_escapes(
+                &session,
+                pcb,
+                &field,
+                &sub,
+                &layers[li..=li],
+                &placed_fixed,
+                &|l| size_to("", l).0 / 2.0,
+                width,
+            );
+            for (&k, g) in group.iter().zip(got) {
+                if let Some((_, plan)) = g {
+                    // later groups must see this stub's drop via
+                    if plan.layer != copper[0] {
+                        let r = size_to("", plan.layer).0 / 2.0;
+                        placed_fixed.push((endpoints[k].1, r, copper[..=idx(plan.layer)].to_vec()));
+                    }
+                    // ...and its stub copper, as discs along each segment
+                    for (a, b) in &plan.segments {
+                        let n = ((b.x - a.x).hypot(b.y - a.y) / (width / 2.0)).ceil().max(1.0) as usize;
+                        for i in 0..=n {
+                            let t = i as f64 / n as f64;
+                            placed_fixed.push((
+                                vcad_ir::Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t),
+                                width / 2.0,
+                                vec![plan.layer],
+                            ));
+                        }
+                    }
+                    plans[k] = Some((li, plan));
+                }
+            }
+        }
+        let rest: Vec<usize> = (0..endpoints.len()).filter(|&k| plans[k].is_none()).collect();
+        if !rest.is_empty() {
+            let sub: Vec<_> = rest.iter().map(|&k| endpoints[k].clone()).collect();
+            let got = escape::plan_multilayer_escapes(
+                &session,
+                pcb,
+                &field,
+                &sub,
+                layers,
+                &placed_fixed,
+                &|l| size_to("", l).0 / 2.0,
+                width,
+            );
+            for (&k, g) in rest.iter().zip(got) {
+                plans[k] = g;
+            }
+        }
+        for ((net, _, _), plan) in endpoints.iter().zip(&plans) {
+            if let Some((li, _)) = plan {
+                net_layer.entry(net.clone()).or_insert(*li);
+            }
+        }
         let mut per_layer = vec![0usize; layers.len()];
         for ((net, at, _), plan) in endpoints.iter().zip(plans) {
             let Some((li, plan)) = plan else { continue };
