@@ -75,7 +75,7 @@ crossterm = "0.28"
 clap = { version = "4", features = ["derive"] }
 
 # REPL
-rustyline = "14"
+rustyline = "19"
 
 # Serialization
 serde.workspace = true
