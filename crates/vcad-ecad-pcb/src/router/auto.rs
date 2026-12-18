@@ -4590,6 +4590,19 @@ fn ripup_pass(
             "ripup: {net} blocked, ripping {} victim route(s)",
             victim_set.len()
         );
+        // Per-connection transaction: a rip whose target still fails and that
+        // ends with fewer placed connections than it started is undone on the
+        // spot, fail cache included (its entries carry the discarded
+        // session's epochs). Judging only the whole round let
+        // one bad rip discard every good one before it (kore DDR: batches
+        // committed dozens, the round netted 11 -> 7 and was thrown away).
+        let txn = (
+            session.clone(),
+            placed.clone(),
+            still.len(),
+            fail_cache.clone(),
+        );
+        let placed_before_rip = placed.len();
         // Rip the victims out of `placed` and the session.
         let mut victims = Vec::new();
         let mut kept = Vec::new();
@@ -4621,10 +4634,11 @@ fn ripup_pass(
             max_expansions,
             rescue,
         );
+        let target_routed = routed_target.is_some();
         if let Some(p) = routed_target {
             placed.push(p);
         } else {
-            still.push((net, from, to));
+            still.push((net.clone(), from, to));
         }
 
         // Re-route every victim; failures restore their original copper.
@@ -4645,6 +4659,19 @@ fn ripup_pass(
             // leaving it unbounded is what made the budget advisory.
             deadline_ms.map(|d| remaining_ms(d, &sw_pass, work.as_ref())),
         ));
+        // Undo only a rip that bought nothing: the target still failed AND a
+        // victim was lost. A rip that placed its target but lost a victim is
+        // kept — negotiation converts that trade later (pin-grid-8: undoing
+        // those too dropped negotiated 21/32 -> 20/32).
+        if !target_routed && placed.len() < placed_before_rip {
+            log::debug!("ripup: {net} cost more than it gained — undone");
+            let (s0, p0, n0, f0) = txn;
+            *session = s0;
+            *fail_cache = f0;
+            *placed = p0;
+            still.truncate(n0);
+            still.push((net, from, to));
+        }
     }
     still.extend(unrouted);
 
