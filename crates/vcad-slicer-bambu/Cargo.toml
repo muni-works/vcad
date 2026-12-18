@@ -22,7 +22,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 quick-xml = { version = "0.37", features = ["serialize"] }
 base64 = { workspace = true }
 uuid = { version = "1", features = ["v4", "js"] }
-md5 = "0.7"
+md5 = "0.8"
 toml = { workspace = true }
 
 [dependencies.tokio]
