@@ -162,7 +162,7 @@ export async function infer(
 
   const response = await generateText({
     model,
-    system: SYSTEM_PROMPT,
+    instructions: SYSTEM_PROMPT,
     prompt,
     maxOutputTokens: maxTokens,
     temperature,
@@ -200,7 +200,7 @@ export async function inferStreaming(
 
   const stream = streamText({
     model,
-    system: SYSTEM_PROMPT,
+    instructions: SYSTEM_PROMPT,
     prompt,
     maxOutputTokens: maxTokens,
     temperature,

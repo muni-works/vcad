@@ -177,7 +177,7 @@ export async function annotate(
           try {
             const response = await generateText({
               model,
-              system: SYSTEM_PROMPT,
+              instructions: SYSTEM_PROMPT,
               prompt: task.prompt,
               maxOutputTokens: 150,
             });
