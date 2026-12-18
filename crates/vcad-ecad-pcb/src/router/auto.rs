@@ -4590,9 +4590,8 @@ fn ripup_pass(
             "ripup: {net} blocked, ripping {} victim route(s)",
             victim_set.len()
         );
-        // Per-connection transaction: a rip whose target still fails and that
-        // ends with fewer placed connections than it started is undone on the
-        // spot, fail cache included (its entries carry the discarded
+        // Per-connection transaction: a rip that ends with fewer placed
+        // connections than it started is undone on the spot (see below), fail cache included (its entries carry the discarded
         // session's epochs). Judging only the whole round let
         // one bad rip discard every good one before it (kore DDR: batches
         // committed dozens, the round netted 11 -> 7 and was thrown away).
@@ -4659,11 +4658,12 @@ fn ripup_pass(
             // leaving it unbounded is what made the budget advisory.
             deadline_ms.map(|d| remaining_ms(d, &sw_pass, work.as_ref())),
         ));
-        // Undo only a rip that bought nothing: the target still failed AND a
-        // victim was lost. A rip that placed its target but lost a victim is
-        // kept — negotiation converts that trade later (pin-grid-8: undoing
-        // those too dropped negotiated 21/32 -> 20/32).
-        if !target_routed && placed.len() < placed_before_rip {
+        // Undo a rip that nets a loss, except the one-for-one trade where
+        // the target placed and exactly one victim was lost: negotiation
+        // converts that later (undoing it costs pin-grid-8 21/32 -> 20/32),
+        // while undoing every other loss is worth ~4 points on kore D0.
+        let after = placed.len();
+        if after < placed_before_rip && !(target_routed && after + 1 == placed_before_rip) {
             log::debug!("ripup: {net} cost more than it gained — undone");
             let (s0, p0, n0, f0) = txn;
             *session = s0;
