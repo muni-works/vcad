@@ -4451,6 +4451,11 @@ struct Stitch {
 /// copper pour voids around it on every other-net plane it passes through, so
 /// the result is clearance-legal by construction. A pad already sitting on one
 /// of its planes floods directly and needs no via.
+///
+/// Via sites near a dense part are scarce and go first-come: a pad stitched
+/// late in board order can find every legal dog-bone site already drilled by
+/// another net's stitch. When a pass strands pads it is redone from the same
+/// starting session with the stranded pads first, and the better pass is kept.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(level = "info", skip_all)]
 fn stitch_planes(
@@ -4463,6 +4468,79 @@ fn stitch_planes(
     holes: &[Hole],
     trust_same_layer: bool,
     skip_pads: &[Vec2],
+) -> Stitch {
+    let order: Vec<(usize, usize)> = pcb
+        .footprints
+        .iter()
+        .enumerate()
+        .flat_map(|(fi, fp)| (0..fp.pads.len()).map(move |pi| (fi, pi)))
+        .collect();
+    let start = session.clone();
+    let first = stitch_planes_in_order(
+        session,
+        pcb,
+        planes,
+        nets_filter,
+        placed,
+        width,
+        holes,
+        trust_same_layer,
+        skip_pads,
+        &order,
+    );
+    if first.failed_pads.is_empty() {
+        return first;
+    }
+    let stranded = |&(fi, pi): &(usize, usize)| {
+        let fp = &pcb.footprints[fi];
+        let p = crate::geometry::pad_world_position(fp, &fp.pads[pi]);
+        first.failed_pads.iter().any(|(_, q)| dist(*q, p) < 1e-6)
+    };
+    let reordered: Vec<(usize, usize)> = order
+        .iter()
+        .copied()
+        .filter(|o| stranded(o))
+        .chain(order.iter().copied().filter(|o| !stranded(o)))
+        .collect();
+    let mut retry = start;
+    let second = stitch_planes_in_order(
+        &mut retry,
+        pcb,
+        planes,
+        nets_filter,
+        placed,
+        width,
+        holes,
+        trust_same_layer,
+        skip_pads,
+        &reordered,
+    );
+    log::info!(
+        "plane stitch: {} pad(s) stranded in board order, {} with those stitched first",
+        first.failed_pads.len(),
+        second.failed_pads.len()
+    );
+    if second.failed_pads.len() < first.failed_pads.len() {
+        *session = retry;
+        second
+    } else {
+        first
+    }
+}
+
+/// [`stitch_planes`] over the pads in `order` ((footprint, pad) indices).
+#[allow(clippy::too_many_arguments)]
+fn stitch_planes_in_order(
+    session: &mut RouteSession,
+    pcb: &Pcb,
+    planes: &BTreeMap<String, Vec<PcbLayer>>,
+    nets_filter: &[String],
+    placed: &[Placed],
+    width: f64,
+    holes: &[Hole],
+    trust_same_layer: bool,
+    skip_pads: &[Vec2],
+    order: &[(usize, usize)],
 ) -> Stitch {
     let mut out = Stitch {
         stubs: Vec::new(),
@@ -4481,8 +4559,10 @@ fn stitch_planes(
     // used to cost the whole net its stitching in post-route legalization.
     let mut holes: Vec<Hole> = holes.to_vec();
 
-    for fp in &pcb.footprints {
-        for pad in &fp.pads {
+    for &(fi, pi) in order {
+        let fp = &pcb.footprints[fi];
+        {
+            let pad = &fp.pads[pi];
             let Some(net) = pad.net.as_ref().filter(|n| !n.is_empty()) else {
                 continue;
             };
