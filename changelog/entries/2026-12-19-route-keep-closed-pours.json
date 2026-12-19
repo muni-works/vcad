@@ -1,6 +1,6 @@
 {
   "id": "2026-12-19-route-keep-closed-pours",
-  "version": "undefined",
+  "version": "0.11.0",
   "date": "2026-12-19",
   "category": "fix",
   "title": "vcad route keeps pours whose nets close",
