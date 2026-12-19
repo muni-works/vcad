@@ -1013,9 +1013,11 @@ fn route_all_once(
                                 &holes_now,
                             ) {
                                 Some(Escape {
-                                    via: Some(v), stub, ..
+                                    via: Some(v),
+                                    stubs,
+                                    ..
                                 }) => {
-                                    if let Some((a, b)) = stub {
+                                    for (a, b) in stubs {
                                         stitch.stubs.push((a, b, net.clone(), pad_layer));
                                     }
                                     let (sa, sb) = (span[0], span[span.len() - 1]);
