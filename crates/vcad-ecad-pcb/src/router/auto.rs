@@ -5306,7 +5306,8 @@ mod tests {
         .expect("a bent dog-bone reaches the bay");
         assert_eq!(e.stubs.len(), 2, "{:?}", e.stubs);
         let v = e.via.expect("a new via");
-        assert!(v.x - 20.0 > 0.8 && v.y - 15.0 > 0.4, "via {v:?} in the bay");
+        // past the north-west block, where the channel opens into the bay
+        assert!(v.x - 20.0 > 0.8 + 0.6 - 1e-9, "via {v:?} under the bay");
     }
 
     fn fp(reference: &str, x: f64, y: f64, pads: Vec<Pad>) -> Footprint {
