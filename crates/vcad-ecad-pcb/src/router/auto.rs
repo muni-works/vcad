@@ -1351,8 +1351,8 @@ fn route_all_once(
 /// See [`route_all_once`] for the routing itself. A pour is a routing decision
 /// the router made on the caller's behalf, so it is held to the same standard
 /// as the copper: a poured net that ends up open has its pour withdrawn and the
-/// board re-routed. Only an open net loses its pour, and never one of a
-/// current-carrying class; a pour whose net closes with it is always kept.
+/// board re-routed. Only an open net loses its pour; a pour whose net closes
+/// with it is always kept.
 /// Each pour kept or withdrawn is logged with its reason.
 pub fn route_all_with_opts(
     pcb: &Pcb,
@@ -1360,18 +1360,7 @@ pub fn route_all_with_opts(
     nets_filter: &[String],
     opts: &RouteOptions,
 ) -> RouteAllResult {
-    withdraw_stranding_pours(
-        opts,
-        |net| current_carrying(pcb, net),
-        |o| route_all_once(pcb, width, nets_filter, o),
-    )
-}
-
-/// Whether `net` carries current: its net class asks for a wider track than
-/// the board default (HV / P5A / P1A on nerv). Its pour is never withdrawn.
-fn current_carrying(pcb: &Pcb, net: &str) -> bool {
-    crate::drc::net_class(pcb, net)
-        .is_some_and(|c| c.trace_width > pcb.rules.default_rules.trace_width + 1e-9)
+    withdraw_stranding_pours(opts, |o| route_all_once(pcb, width, nets_filter, o))
 }
 
 /// Run `route`, retrying under narrower pour policies until no returned pour
@@ -1379,17 +1368,13 @@ fn current_carrying(pcb: &Pcb, net: &str) -> bool {
 /// decisions alone.
 fn withdraw_stranding_pours(
     opts: &RouteOptions,
-    protected: impl Fn(&str) -> bool,
     mut route: impl FnMut(&RouteOptions) -> RouteAllResult,
 ) -> RouteAllResult {
-    // Open nets whose pour may go: a current-carrying class keeps its pour
-    // even while its net is open (its copper is a power path, not a routing
-    // convenience).
     let stranded = |r: &RouteAllResult| -> Vec<String> {
         let poured: BTreeSet<&str> = r.zones.iter().map(|z| z.net.as_str()).collect();
         r.unrouted_nets
             .iter()
-            .filter(|n| poured.contains(n.as_str()) && !protected(n))
+            .filter(|n| poured.contains(n.as_str()))
             .cloned()
             .collect()
     };
@@ -1413,17 +1398,15 @@ fn withdraw_stranding_pours(
         retry.pour_policy.excluded_nets.extend(open);
         best = route(&retry);
     }
-    // Every pour left is kept. Only an open net may lose its pour; a pour-free
-    // route that closes other nets does not buy back a pour whose net closes
-    // with it (a 10 A port path outweighs any count of signal nets).
-    let open: BTreeSet<&str> = best.unrouted_nets.iter().map(String::as_str).collect();
+    // Every pour left belongs to a net that closes with it, and is kept: a
+    // pour-free route that closes other nets does not buy back a pour whose
+    // net closes with it (a 10 A port path outweighs any count of signal nets).
     for z in &best.zones {
-        let why = match (open.contains(z.net.as_str()), protected(&z.net)) {
-            (false, _) => "its net closes with it",
-            (true, true) => "current-carrying class (its net is still open)",
-            (true, false) => unreachable!("open unprotected pours are withdrawn above"),
-        };
-        log::info!("pour {} on {:?} kept: {why}", z.net, z.layer);
+        log::info!(
+            "pour {} on {:?} kept: its net closes with it",
+            z.net,
+            z.layer
+        );
     }
     best.withdrawn_pours = withdrawn;
     best
@@ -6584,18 +6567,14 @@ mod tests {
     fn a_pour_that_strands_its_net_is_withdrawn() {
         let opts = RouteOptions::default();
         let mut policies: Vec<BTreeSet<String>> = Vec::new();
-        let got = withdraw_stranding_pours(
-            &opts,
-            |_| false,
-            |o| {
-                policies.push(o.pour_policy.excluded_nets.clone());
-                if o.pour_policy.excluded_nets.contains("VBUS") {
-                    route_result(&["GND"], &[])
-                } else {
-                    route_result(&["VBUS", "GND"], &["VBUS"])
-                }
-            },
-        );
+        let got = withdraw_stranding_pours(&opts, |o| {
+            policies.push(o.pour_policy.excluded_nets.clone());
+            if o.pour_policy.excluded_nets.contains("VBUS") {
+                route_result(&["GND"], &[])
+            } else {
+                route_result(&["VBUS", "GND"], &["VBUS"])
+            }
+        });
         assert_eq!(policies.len(), 2, "one retry, excluding the stranded net");
         assert!(got.unrouted_nets.is_empty());
         assert!(got.zones.iter().all(|z| z.net != "VBUS"), "{:?}", got.zones);
@@ -6613,40 +6592,14 @@ mod tests {
     fn a_pour_whose_net_closes_is_kept_while_other_nets_stay_open() {
         let opts = RouteOptions::default();
         let mut calls = 0;
-        let got = withdraw_stranding_pours(
-            &opts,
-            |_| false,
-            |o| {
-                calls += 1;
-                assert!(o.pour_policy.enabled, "no pour-free route");
-                route_result(&["P3_OUT"], &["SIG"])
-            },
-        );
+        let got = withdraw_stranding_pours(&opts, |o| {
+            calls += 1;
+            assert!(o.pour_policy.enabled, "no pour-free route");
+            route_result(&["P3_OUT"], &["SIG"])
+        });
         assert_eq!(calls, 1);
         assert_eq!(got.zones.len(), 1, "the closed net keeps its pour");
         assert!(got.withdrawn_pours.is_empty(), "{:?}", got.withdrawn_pours);
-    }
-
-    /// A current-carrying class keeps its pour even while its net is open;
-    /// an ordinary open net beside it still loses its own.
-    #[test]
-    fn a_current_carrying_pour_is_kept_on_an_open_net() {
-        let opts = RouteOptions::default();
-        let got = withdraw_stranding_pours(
-            &opts,
-            |n| n == "VBUS48",
-            |o| {
-                if o.pour_policy.excluded_nets.contains("SIG") {
-                    route_result(&["VBUS48"], &["VBUS48"])
-                } else {
-                    route_result(&["VBUS48", "SIG"], &["VBUS48", "SIG"])
-                }
-            },
-        );
-        assert_eq!(got.zones.len(), 1);
-        assert_eq!(got.zones[0].net, "VBUS48");
-        assert_eq!(got.withdrawn_pours.len(), 1, "{:?}", got.withdrawn_pours);
-        assert!(got.withdrawn_pours[0].starts_with("pour SIG on FCu withdrawn"));
     }
 
     /// The routed claim is fail-closed: a pad DRC sees stranded makes its net
