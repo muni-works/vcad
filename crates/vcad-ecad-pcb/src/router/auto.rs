@@ -604,6 +604,9 @@ fn route_all_once(
             ps.vias.len(),
             ps.failed_pads.len()
         );
+        for (net, pt) in &ps.failed_pads {
+            log::debug!("prestitch stranded: {net} at ({:.3},{:.3})", pt.x, pt.y);
+        }
         Some(ps)
     } else {
         None
