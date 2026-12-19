@@ -11,6 +11,24 @@ vcad check part.stl --json
 
 Exit code is `0` when clean and `1` when anything failed, so it gates CI.
 
+## The report says which it read
+
+The doctrine is not just "read triangles", it is "name the file you read". A
+verdict printed under a model name, in the slot where a path goes, cannot be
+told apart from a verdict on a file nobody opened. So `Report::source` is
+either `Source::File { path }` or `Source::Mesh { label }`, and the first line
+says which:
+
+```
+printability: out/part.stl  [ZUp]
+printability: cube (in-memory mesh; no file was read)  [ZUp]
+```
+
+`--json` carries the same thing under `source.kind` (`file` or `mesh`). The
+slicer path (`vcad print`) hands over a mesh it has already centred on the
+plate, so its report says it read no file: that verdict is about the job, and
+blaming a file for it would be a lie in the one place a user looks.
+
 ## Why it reads the export
 
 FDM printability is a property of the shipped file, not of the model that
