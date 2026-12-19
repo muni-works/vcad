@@ -741,6 +741,8 @@ pub fn plan_multilayer_escapes(
             Vec2::new(0.0, dy.signum())
         }
     };
+    // an endpoint's leg: pad to its net's target
+    let leg_len = |k: usize| dist(endpoints[k].1, endpoints[k].2);
     for (li, &layer) in layers.iter().enumerate() {
         if left.is_empty() {
             break;
@@ -761,15 +763,21 @@ pub fn plan_multilayer_escapes(
         let mut still = Vec::new();
         let n0 = left.len();
         // biggest group first; each later group sees the earlier escapes
+        // Longest leg first: a long leg has the fewest layers/channels to
+        // spare, so it claims the shallow channels before short nets do.
+        let mut ranked = left.clone();
+        ranked.sort_by(|&a, &b| leg_len(b).total_cmp(&leg_len(a)));
         let mut groups: Vec<(Vec2, Vec<usize>)> = Vec::new();
-        for &k in &left {
+        for &k in &ranked {
             let d = side(k);
             match groups.iter_mut().find(|(g, _)| g.x == d.x && g.y == d.y) {
                 Some((_, v)) => v.push(k),
                 None => groups.push((d, vec![k])),
             }
         }
-        groups.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        // groups with the longest leg go first; size breaks ties
+        let reach = |v: &[usize]| v.iter().map(|&k| leg_len(k)).fold(0.0, f64::max);
+        groups.sort_by(|(_, a), (_, b)| reach(b).total_cmp(&reach(a)).then(b.len().cmp(&a.len())));
         for (dir, ks) in groups {
             let lf = PinField {
                 pads: base.clone(),
@@ -1134,6 +1142,49 @@ mod tests {
         assert!(
             ok <= 6,
             "20 pins cannot all escape a 3-gap wall (planned {ok})"
+        );
+    }
+
+    #[test]
+    fn long_legs_claim_the_shallow_layer_first() {
+        // 8 inner pads all leaving +x; the 4 short-leg pads are listed
+        // first. With the channel wall only fitting some of them, the
+        // long-leg pads must not end up on a deeper layer than any short one.
+        let pcb = board(vec![bga(8, 8, 0.65, 0.3, Vec2::new(25.0, 25.0))], 0.1, 0.1);
+        let fields = detect_pin_fields(&pcb);
+        let field = &fields[0];
+        let session = RouteSession::from_pcb(&pcb);
+        let mut eps = Vec::new();
+        for (n, (i, j)) in [
+            (2usize, 2usize),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (2, 3),
+            (3, 3),
+            (4, 3),
+            (5, 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let short = n < 4;
+            let tx = if short { 35.0 } else { 58.0 };
+            eps.push((
+                format!("N{n}"),
+                Vec2::new(25.0 + i as f64 * 0.65, 25.0 + j as f64 * 0.65),
+                Vec2::new(tx, 27.0),
+            ));
+        }
+        let layers = [PcbLayer::FCu, PcbLayer::FCu];
+        let via_r = |_l: PcbLayer| 0.15;
+        let plans = plan_multilayer_escapes(&session, &pcb, field, &eps, &layers, &[], &via_r, 0.1);
+        let depth = |k: usize| plans[k].as_ref().map(|(li, _)| *li).unwrap_or(usize::MAX);
+        let max_long = (4..8).map(depth).max().unwrap();
+        let min_short = (0..4).map(depth).min().unwrap();
+        assert!(
+            max_long <= min_short || max_long == 0,
+            "long legs deeper ({max_long}) than a short leg ({min_short})"
         );
     }
 }
