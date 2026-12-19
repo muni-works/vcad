@@ -5271,7 +5271,7 @@ mod tests {
                 target,
                 block("2", -1.1, 1.7, 3.8, 2.6), // north-west: x<=0.8, y>=0.4
                 block("3", -0.3, -1.7, 5.4, 2.6), // south: y<=-0.4
-                block("4", -1.575, 0.0, 2.85, 0.8), // west of the pad
+                block("4", -1.75, 0.0, 2.5, 0.8), // west of the pad
                 block("5", 3.7, 0.0, 2.6, 6.0),  // east wall: x>=2.4
                 block("6", 1.0, 3.5, 8.0, 1.0),  // lid over the bay
             ],
