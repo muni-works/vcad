@@ -3538,7 +3538,7 @@ fn try_route_fanout(
     if let Some(v) = ea.via {
         via_pts.push(v);
     }
-    if let Some((a, b)) = ea.stub {
+    for &(a, b) in &ea.stubs {
         stubs.push((a, b, PcbLayer::FCu));
     }
 
@@ -3566,7 +3566,7 @@ fn try_route_fanout(
     if let Some(v) = eb.via {
         via_pts.push(v);
     }
-    if let Some((a, b)) = eb.stub {
+    for &(a, b) in &eb.stubs {
         stubs.push((a, b, PcbLayer::FCu));
     }
 
@@ -3609,8 +3609,9 @@ fn try_route_fanout(
 struct Escape {
     /// Routing terminal on the escape layer (the via center).
     terminal: Vec2,
-    /// Dog-bone stub (pad → via) on the pad's layer, if the via was fanned out.
-    stub: Option<(Vec2, Vec2)>,
+    /// Dog-bone stub segments (pad → [elbow →] via) on the pad's layer, in
+    /// order; empty when the via sits at the pad.
+    stubs: Vec<(Vec2, Vec2)>,
     /// The newly placed via center (`None` when a coincident same-net via was
     /// reused instead of stacking a drill).
     via: Option<Vec2>,
@@ -3718,7 +3719,7 @@ fn escape_endpoint(
         if reused(pad_pt) {
             return Some(Escape {
                 terminal: pad_pt,
-                stub: None,
+                stubs: Vec::new(),
                 via: None,
             });
         }
@@ -3726,7 +3727,7 @@ fn escape_endpoint(
             commit_via(session, net, pad_pt, copper, spans);
             return Some(Escape {
                 terminal: pad_pt,
-                stub: None,
+                stubs: Vec::new(),
                 via: Some(pad_pt),
             });
         }
@@ -3762,7 +3763,7 @@ fn escape_endpoint(
                 spans.push(s);
                 return Some(Escape {
                     terminal: vp,
-                    stub: Some((pad_pt, vp)),
+                    stubs: vec![(pad_pt, vp)],
                     via: None,
                 });
             }
@@ -3772,14 +3773,101 @@ fn escape_endpoint(
                 commit_via(session, net, vp, copper, spans);
                 return Some(Escape {
                     terminal: vp,
-                    stub: Some((pad_pt, vp)),
+                    stubs: vec![(pad_pt, vp)],
                     via: Some(vp),
                 });
             }
         }
     }
+
+    // 3) Bent dog-bone: a straight stub out of a pad boxed in by its
+    //    neighbours often has no legal end, but one that turns once does — out
+    //    between the neighbours to an elbow, then on to the via.
+    for &e in &BENT_ELBOW_MM {
+        let e = e.max(hw + clearance);
+        for k in 0..ESCAPE_DIRS {
+            let ang = std::f64::consts::TAU * k as f64 / ESCAPE_DIRS as f64;
+            let elbow = Vec2::new(pad_pt.x + e * ang.cos(), pad_pt.y + e * ang.sin());
+            if bounded && !point_in_polygon(elbow, &pcb.outline.vertices) {
+                continue;
+            }
+            if !stub_legal(session, pad_pt, elbow) {
+                continue;
+            }
+            for ring in 0..BENT_RINGS {
+                let d = d0 + ring as f64 * step;
+                for j in 0..ESCAPE_DIRS {
+                    let a2 = std::f64::consts::TAU * j as f64 / ESCAPE_DIRS as f64;
+                    let vp = Vec2::new(elbow.x + d * a2.cos(), elbow.y + d * a2.sin());
+                    // a via no further out than the straight search reached
+                    // gains nothing from the bend
+                    if dist(vp, pad_pt) < d0 - 1e-9 {
+                        continue;
+                    }
+                    if bounded && !point_in_polygon(vp, &pcb.outline.vertices) {
+                        continue;
+                    }
+                    if !stub_legal(session, elbow, vp) {
+                        continue;
+                    }
+                    let reuse = reused(vp);
+                    if !reuse && !via_legal(session, vp) {
+                        continue;
+                    }
+                    let s1 = commit_stub(session, net, pad_pt, elbow, hw, stub_layer);
+                    let s2 = commit_stub(session, net, elbow, vp, hw, stub_layer);
+                    spans.push(s1);
+                    spans.push(s2);
+                    if !reuse {
+                        commit_via(session, net, vp, copper, spans);
+                    }
+                    return Some(Escape {
+                        terminal: vp,
+                        stubs: vec![(pad_pt, elbow), (elbow, vp)],
+                        via: (!reuse).then_some(vp),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4) Wider straight search: rings past the first ESCAPE_RINGS.
+    for ring in ESCAPE_RINGS..ESCAPE_RINGS_WIDE {
+        let d = d0 + ring as f64 * step;
+        for k in 0..ESCAPE_DIRS {
+            let ang = std::f64::consts::TAU * k as f64 / ESCAPE_DIRS as f64;
+            let vp = Vec2::new(pad_pt.x + d * ang.cos(), pad_pt.y + d * ang.sin());
+            if bounded && !point_in_polygon(vp, &pcb.outline.vertices) {
+                continue;
+            }
+            if !stub_legal(session, pad_pt, vp) {
+                continue;
+            }
+            let reuse = reused(vp);
+            if !reuse && !via_legal(session, vp) {
+                continue;
+            }
+            let s = commit_stub(session, net, pad_pt, vp, hw, stub_layer);
+            spans.push(s);
+            if !reuse {
+                commit_via(session, net, vp, copper, spans);
+            }
+            return Some(Escape {
+                terminal: vp,
+                stubs: vec![(pad_pt, vp)],
+                via: (!reuse).then_some(vp),
+            });
+        }
+    }
     None
 }
+
+/// Bent dog-bone: elbow distances (mm) from the pad centre to try.
+const BENT_ELBOW_MM: [f64; 3] = [0.5, 0.9, 1.4];
+/// Bent dog-bone: via rings tried around each elbow.
+const BENT_RINGS: usize = 6;
+/// Straight dog-bone fallback: total rings once the bent search fails.
+const ESCAPE_RINGS_WIDE: usize = 18;
 
 /// Escape-via fan: directions tried per ring (~22.5° apart).
 const ESCAPE_DIRS: usize = 16;
@@ -4539,7 +4627,7 @@ fn stitch_planes(
                     session, pcb, net, pad_pt, pad_layer, w, clearance, span, placed, &extra,
                     &mut spans, fine_pitch, &holes,
                 ) {
-                    if let Some((a, b)) = e.stub {
+                    for &(a, b) in &e.stubs {
                         out.stubs.push((a, b, net.clone(), pad_layer));
                     }
                     if let Some(v) = e.via {
@@ -5153,6 +5241,70 @@ mod tests {
             net: Some(net.into()),
             layers: vec![PcbLayer::FCu],
         }
+    }
+
+    /// A pad in a pocket whose only drillable spot is round a corner: out east
+    /// along a 0.8 mm channel (too narrow for the via), then north into a bay.
+    /// No straight stub reaches the bay; one turn does.
+    #[test]
+    fn escape_bends_round_a_corner_when_no_straight_stub_reaches_a_via() {
+        let block = |n: &str, cx: f64, cy: f64, w: f64, h: f64| {
+            let mut p = pad(n, cx, cy, "W");
+            p.shape = PadShape::Rect {
+                width: w,
+                height: h,
+            };
+            p
+        };
+        let mut target = pad("1", 0.0, 0.0, "V");
+        target.shape = PadShape::Rect {
+            width: 0.3,
+            height: 0.3,
+        };
+        let pocket = fp(
+            "U1",
+            20.0,
+            15.0,
+            vec![
+                target,
+                block("2", -1.1, 1.7, 3.8, 2.6), // north-west: x<=0.8, y>=0.4
+                block("3", -0.3, -1.7, 5.4, 2.6), // south: y<=-0.4
+                block("4", -1.575, 0.0, 2.85, 0.8), // west of the pad
+                block("5", 3.7, 0.0, 2.6, 6.0),  // east wall: x>=2.4
+                block("6", 1.0, 3.5, 8.0, 1.0),  // lid over the bay
+            ],
+        );
+        let mut pcb = board(vec![pocket]);
+        pcb.nets = ["V", "W"]
+            .iter()
+            .map(|n| Net {
+                id: n.to_string(),
+                name: n.to_string(),
+            })
+            .collect();
+        let mut session = RouteSession::from_pcb(&pcb);
+        let copper = [PcbLayer::FCu, PcbLayer::BCu];
+        let mut spans = Vec::new();
+        let pad_pt = Vec2::new(20.0, 15.0);
+        let e = escape_endpoint(
+            &mut session,
+            &pcb,
+            "V",
+            pad_pt,
+            PcbLayer::FCu,
+            0.2,
+            0.2,
+            &copper,
+            &[],
+            &[],
+            &mut spans,
+            false,
+            &[],
+        )
+        .expect("a bent dog-bone reaches the bay");
+        assert_eq!(e.stubs.len(), 2, "{:?}", e.stubs);
+        let v = e.via.expect("a new via");
+        assert!(v.x - 20.0 > 0.8 && v.y - 15.0 > 0.4, "via {v:?} in the bay");
     }
 
     fn fp(reference: &str, x: f64, y: f64, pads: Vec<Pad>) -> Footprint {
