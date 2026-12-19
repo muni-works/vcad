@@ -972,7 +972,7 @@ fn route_all_once(
         }
         let copper = copper_layers(pcb);
         for round in 0..ISLAND_STITCH_ROUNDS {
-            let board = realized_board(pcb, &placed, &stitch, &session, width);
+            let board = realized_board(pcb, &placed, &stitch, &session);
             let islands = crate::drc::pad_islands(&board);
             let mut added = 0usize;
             let mut stranded = 0usize;
@@ -1049,7 +1049,7 @@ fn route_all_once(
     // Invariant audit over everything this pass is about to emit — placed
     // routes plus the plane stitching — against the settled session.
     audit_placed(&session, pcb, &placed);
-    audit_stitch(&session, pcb, &stitch, width);
+    audit_stitch(&session, pcb, &stitch);
 
     // Flatten the placed connections into the result.
     let mut traces = Vec::new();
@@ -2099,7 +2099,7 @@ fn audit_placed(session: &RouteSession, pcb: &Pcb, placed: &[Placed]) {
 
 /// The stitching half of [`audit_placed`]: plane-stitch stubs and vias are
 /// emitted alongside the placed routes and must clear foreign copper too.
-fn audit_stitch(session: &RouteSession, pcb: &Pcb, stitch: &Stitch, width: f64) {
+fn audit_stitch(session: &RouteSession, pcb: &Pcb, stitch: &Stitch) {
     if std::env::var("VCAD_ROUTE_AUDIT").as_deref() != Ok("1") {
         return;
     }
@@ -4570,13 +4570,7 @@ const ISLAND_STITCH_ROUNDS: usize = 3;
 
 /// `pcb` plus everything this pass has realized so far (placed routes and the
 /// plane stitching), as a board DRC can judge.
-fn realized_board(
-    pcb: &Pcb,
-    placed: &[Placed],
-    stitch: &Stitch,
-    session: &RouteSession,
-    width: f64,
-) -> Pcb {
+fn realized_board(pcb: &Pcb, placed: &[Placed], stitch: &Stitch, session: &RouteSession) -> Pcb {
     use vcad_ir::ecad::{Trace, Via};
     let mut b = pcb.clone();
     let via = |pt: Vec2, net: &str, a: PcbLayer, z: PcbLayer| Via {
