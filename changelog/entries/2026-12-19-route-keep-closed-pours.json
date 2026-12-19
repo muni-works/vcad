@@ -4,6 +4,6 @@
   "date": "2026-12-19",
   "category": "fix",
   "title": "vcad route keeps pours whose nets close",
-  "summary": "A pour-free re-route no longer drops every pour to close a few more signal nets; only open nets lose their pour, and current-carrying classes keep theirs. Each decision is logged.",
+  "summary": "A pour-free re-route no longer drops every pour to close a few more signal nets; only open nets lose their pour. Each decision is logged.",
   "features": ["pcb", "autorouter", "pours"]
 }
