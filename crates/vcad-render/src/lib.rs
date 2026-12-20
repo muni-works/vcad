@@ -54,6 +54,8 @@ pub mod look;
 pub mod materials;
 pub mod pcb;
 #[cfg(feature = "raytrace")]
+mod pcb3d;
+#[cfg(feature = "raytrace")]
 pub mod photoreal;
 #[cfg(feature = "photoreal-gpu")]
 pub mod photoreal_gpu;
@@ -1230,6 +1232,52 @@ fn evaluate_vcad_document_inner(
     // left in an undefined state. The JS caller is responsible for
     // catching the trap (WebAssembly.RuntimeError) and poisoning the
     // shared instance; see packages/mcp/src/tools/render.ts.
+    // Part-definition prototype roots: a URDF import pushes each link's
+    // geometry both as a scene root AND as a part-def referenced by a
+    // world-placed instance. Drawing the root too would pile every link
+    // untransformed at the origin on top of the FK-placed assembly.
+    let proto_roots: std::collections::HashSet<vcad_ir::NodeId> =
+        match (&parsed.document.part_defs, &parsed.document.instances) {
+            (Some(defs), Some(insts)) if !insts.is_empty() => {
+                defs.values().map(|d| d.root).collect()
+            }
+            _ => Default::default(),
+        };
+
+    // Intercept populated-PCB roots (bare `PcbBoard` or wrapped in
+    // `Translate`/`Rotate`/`Scale`) before BRep evaluation: `vcad-eval`'s
+    // merged-slab path runs one BRep boolean union per footprint (prohibitive
+    // on a dense board) and discards per-layer materials anyway. Expanding
+    // them directly through `pcb3d` skips those booleans and places each
+    // layered preview mesh into the same scene as any mechanical parts.
+    #[cfg(feature = "raytrace")]
+    let pcb_roots: Vec<(vcad_ir::NodeId, vcad_kernel::vcad_kernel_math::Transform)> = parsed
+        .document
+        .roots
+        .iter()
+        .filter(|r| r.visible != Some(false) && !proto_roots.contains(&r.root))
+        .filter_map(|r| {
+            pcb3d::extract_pcb_chain(&parsed.document, r.root).map(|(_, xf)| (r.root, xf))
+        })
+        .collect();
+    #[cfg(not(feature = "raytrace"))]
+    let pcb_roots: Vec<(vcad_ir::NodeId, ())> = Vec::new();
+
+    let eval_doc_owned = if pcb_roots.is_empty() {
+        None
+    } else {
+        let skip: std::collections::HashSet<vcad_ir::NodeId> =
+            pcb_roots.iter().map(|(id, _)| *id).collect();
+        let mut d = parsed.document.clone();
+        for r in &mut d.roots {
+            if skip.contains(&r.root) {
+                r.visible = Some(false);
+            }
+        }
+        Some(d)
+    };
+    let eval_doc = eval_doc_owned.as_ref().unwrap_or(&parsed.document);
+
     // A static renderer never displays clash meshes, and clash detection
     // is O(n²) pairwise booleans across scene roots — fatal for many-root
     // documents (an imported chip die has ~90k roots).
@@ -1241,7 +1289,7 @@ fn evaluate_vcad_document_inner(
     let scene = timed_stage("evaluate roots", || {
         catch_unwind(AssertUnwindSafe(|| {
             evaluate_document_with_sheet_metal(
-                &parsed.document,
+                eval_doc,
                 &EvalOptions {
                     skip_clash_detection: true,
                     root_cache,
@@ -1259,27 +1307,15 @@ fn evaluate_vcad_document_inner(
     vcad_eval::timings::record_eval(scene.timing.as_ref());
 
     let materials = &parsed.document.materials;
-    // `scene.parts` is 1:1 with the document's *visible* roots, in order —
+    // `scene.parts` is 1:1 with `eval_doc`'s *visible* roots, in order —
     // failed roots still push an (empty) part — so zipping recovers each
     // part's root node and thence its authored name.
-    let visible_roots: Vec<&vcad_ir::SceneEntry> = parsed
-        .document
+    let visible_roots: Vec<&vcad_ir::SceneEntry> = eval_doc
         .roots
         .iter()
         .filter(|r| r.visible != Some(false))
         .collect();
-    // Part-definition prototype roots: a URDF import pushes each link's
-    // geometry both as a scene root AND as a part-def referenced by a
-    // world-placed instance. Drawing the root too would pile every link
-    // untransformed at the origin on top of the FK-placed assembly.
-    let proto_roots: std::collections::HashSet<vcad_ir::NodeId> =
-        match (&parsed.document.part_defs, &parsed.document.instances) {
-            (Some(defs), Some(insts)) if !insts.is_empty() => {
-                defs.values().map(|d| d.root).collect()
-            }
-            _ => Default::default(),
-        };
-    let solids: Vec<SceneSolid> = scene
+    let mut solids: Vec<SceneSolid> = scene
         .parts
         .iter()
         .enumerate()
@@ -1330,6 +1366,35 @@ fn evaluate_vcad_document_inner(
             })
         })
         .collect();
+    #[cfg(feature = "raytrace")]
+    if !pcb_roots.is_empty() {
+        timed_stage("expand pcb roots", || {
+            for (root_id, xf) in &pcb_roots {
+                if let Some((board, _)) = pcb3d::extract_pcb_chain(&parsed.document, *root_id) {
+                    let name = parsed
+                        .document
+                        .nodes
+                        .get(root_id)
+                        .and_then(|n| n.name.as_deref());
+                    solids.extend(pcb3d::pcb_scene_solids(
+                        board,
+                        &root_id.to_string(),
+                        name,
+                        xf,
+                    ));
+                }
+            }
+        });
+    } else if let Some(board) = parsed.document.pcb.as_ref() {
+        timed_stage("expand doc.pcb", || {
+            solids.extend(pcb3d::pcb_scene_solids(
+                board,
+                "pcb",
+                Some("pcb"),
+                &Transform::identity(),
+            ));
+        });
+    }
 
     // Assembly instances: `evaluate_document` only carries meshes for
     // instances, not BRep solids, so re-evaluate each referenced part

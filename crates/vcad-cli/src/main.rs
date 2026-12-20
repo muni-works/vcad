@@ -3124,6 +3124,13 @@ fn load_vcad_document(file: &PathBuf) -> Result<vcad_ir::Document> {
 fn load_vcad_document_raw(file: &PathBuf) -> Result<vcad_ir::Document> {
     use std::fs;
 
+    if file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("kicad_pcb"))
+    {
+        return pcb_document(file);
+    }
+
     if is_loon(file) {
         return vcad_eval::timings::stage("loon parse + eval", || eval_loon(file));
     }
@@ -5499,4 +5506,34 @@ fn dedupe_copper(pcb: &mut vcad_ir::ecad::Pcb) {
             format!("{:?}{:?}", v.start_layer, v.end_layer),
         ))
     });
+}
+
+/// Wrap a `.kicad_pcb` as a one-node document (a `PcbBoard` root), so a
+/// populated board goes through `vcad render` like any other part and can sit
+/// in the same scene as mechanical `.loon` assemblies.
+fn pcb_document(file: &PathBuf) -> Result<vcad_ir::Document> {
+    let src = std::fs::read_to_string(file)
+        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))?;
+    let (pcb, warnings) = vcad_ecad_symbols::kicad_pcb::parse_kicad_pcb_with_warnings(&src)
+        .map_err(|e| anyhow::anyhow!("cannot parse {}: {e}", file.display()))?;
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
+    let mut doc = vcad_ir::Document::new();
+    doc.nodes.insert(
+        1,
+        vcad_ir::Node {
+            id: 1,
+            name: file.file_stem().map(|s| s.to_string_lossy().into_owned()),
+            op: vcad_ir::CsgOp::PcbBoard {
+                board: Box::new(pcb),
+            },
+        },
+    );
+    doc.roots.push(vcad_ir::SceneEntry {
+        root: 1,
+        material: "default".to_string(),
+        visible: None,
+    });
+    Ok(doc)
 }
