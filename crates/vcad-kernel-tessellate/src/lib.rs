@@ -34,7 +34,9 @@ pub use clearance::{mesh_clearance, mesh_surface_distance, ClearanceResult, Mesh
 pub use creased_normals::{
     apply_creased_normals, apply_default_creased_normals, DEFAULT_CREASE_ANGLE_RAD,
 };
-pub use manifold::{check_manifold, make_manifold, ManifoldReport, DEFAULT_WELD_EPS};
+pub use manifold::{
+    check_manifold, flip_coplanar_slivers, make_manifold, ManifoldReport, DEFAULT_WELD_EPS,
+};
 pub use probe::{run_probe_file, run_suite, ProbeReport, ProbeSuite};
 pub use query::{clearance, is_inside, Assembly, Pose, QueryError, SolidQuery};
 pub use render_bake::{render_bake, render_bake_default, RenderBakeOptions};
@@ -5702,23 +5704,56 @@ fn flip_sliver_triangles(
             if boundary.contains(&e) {
                 continue;
             }
-            let Some(&o) = edges.get(&e).and_then(|ts| ts.iter().find(|&&o| o != t)) else {
+            let Some(inc) = edges.get(&e) else {
+                continue;
+            };
+            if inc.len() != 2 {
+                continue;
+            }
+            let Some(&o) = inc.iter().find(|&&o| o != t) else {
                 continue;
             };
             if touched[o] {
                 continue;
             }
-            let Some(&d) = tris[o].iter().find(|&&v| v != a && v != b) else {
+            let otri = tris[o];
+            // Require opposite traversal (b -> a) in neighbour `o` so swapping
+            // diagonal (a, b) -> (c, d) preserves all four directed boundary
+            // edges (a->d, d->b, b->c, c->a) and matches `o`'s orientation.
+            let Some(ok_pos) = (0..3).find(|&k| otri[k] == b && otri[(k + 1) % 3] == a) else {
                 continue;
             };
-            let ok = |t: [u32; 3]| orient(t[0], t[1], t[2]) > 0.0;
-            let (n0, n1) = if ok([a, c, d]) && ok([c, b, d]) {
-                ([a, c, d], [c, b, d])
-            } else if ok([a, d, c]) && ok([c, d, b]) {
-                ([a, d, c], [c, d, b])
-            } else {
+            let d = otri[(ok_pos + 2) % 3];
+            if c == d || edges.contains_key(&key(c, d)) {
                 continue;
+            }
+            let o_orient = orient(b, a, d);
+            if o_orient == 0.0 {
+                continue;
+            }
+            let sign = o_orient.signum();
+            let (n0, n1) = ([a, d, c], [c, d, b]);
+            if orient(n0[0], n0[1], n0[2]) * sign <= 0.0
+                || orient(n1[0], n1[1], n1[2]) * sign <= 0.0
+            {
+                continue;
+            }
+            let min_alt = |tri: [u32; 3]| {
+                let m = len2(tri[0], tri[1])
+                    .max(len2(tri[1], tri[2]))
+                    .max(len2(tri[2], tri[0]))
+                    .sqrt();
+                if m > 0.0 {
+                    orient(tri[0], tri[1], tri[2]).abs() / m
+                } else {
+                    0.0
+                }
             };
+            let before = min_alt(tri).min(min_alt(otri));
+            let after = min_alt(n0).min(min_alt(n1));
+            if after <= before * 1.1 {
+                continue;
+            }
             tris[t] = n0;
             tris[o] = n1;
             touched[t] = true;

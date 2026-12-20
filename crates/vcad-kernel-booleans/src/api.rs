@@ -851,6 +851,7 @@ pub fn repair_export_mesh(brep: &BRepSolid, mesh: &mut TriangleMesh) {
     if crate::mesh::is_triangle_soup(brep) {
         QuadricCtx::collect(brep, brep).project_mesh(mesh);
     }
+    vcad_kernel_tessellate::flip_coplanar_slivers(mesh);
 }
 
 /// Rail separation (mm) above which a crack counts as a genuine gap

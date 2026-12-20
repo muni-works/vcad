@@ -49,20 +49,17 @@ pub fn center_on_plate(vertices: &mut [f32], printer: &PrinterProfile) -> Result
     if vertices.len() < 9 {
         return Err("empty mesh".into());
     }
-    let mut lo = [f32::INFINITY; 3];
-    let mut hi = [f32::NEG_INFINITY; 3];
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
     for v in vertices.as_chunks::<3>().0 {
         for k in 0..3 {
-            lo[k] = lo[k].min(v[k]);
-            hi[k] = hi[k].max(v[k]);
+            let c = v[k] as f64;
+            lo[k] = lo[k].min(c);
+            hi[k] = hi[k].max(c);
         }
     }
     let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    let (bx, by, bz) = (
-        printer.bed_x as f32,
-        printer.bed_y as f32,
-        printer.bed_z as f32,
-    );
+    let (bx, by, bz) = (printer.bed_x, printer.bed_y, printer.bed_z);
     if size[0] > bx - 20.0 || size[1] > by - 20.0 || size[2] > bz {
         return Err(format!(
             "part is {:.1} × {:.1} × {:.1} mm; the {} fits {:.0} × {:.0} × {:.0}",
@@ -82,7 +79,7 @@ pub fn center_on_plate(vertices: &mut [f32], printer: &PrinterProfile) -> Result
     ];
     for v in vertices.as_chunks_mut::<3>().0 {
         for k in 0..3 {
-            v[k] += d[k];
+            v[k] = (v[k] as f64 + d[k]) as f32;
         }
     }
     Ok(())
@@ -165,4 +162,33 @@ pub fn prepare(mut vertices: Vec<f32>, indices: Vec<u32>, spec: &JobSpec) -> Res
         lint,
         printcheck,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn center_on_plate_centers_xy_and_grounds_z() {
+        let printer = PrinterProfile::bambu_p1s();
+        let mut verts: Vec<f32> = vec![
+            -10.0, -5.0, 2.5, // v0
+            30.0, -5.0, 2.5, // v1
+            10.0, 15.0, 7.5, // v2
+        ];
+        center_on_plate(&mut verts, &printer).unwrap();
+        let xs = [verts[0], verts[3], verts[6]];
+        let ys = [verts[1], verts[4], verts[7]];
+        let zs = [verts[2], verts[5], verts[8]];
+        let cx = (xs.into_iter().reduce(f32::min).unwrap()
+            + xs.into_iter().reduce(f32::max).unwrap())
+            / 2.0;
+        let cy = (ys.into_iter().reduce(f32::min).unwrap()
+            + ys.into_iter().reduce(f32::max).unwrap())
+            / 2.0;
+        let zmin = zs.into_iter().reduce(f32::min).unwrap();
+        assert!((cx as f64 - printer.bed_x / 2.0).abs() < 1e-4);
+        assert!((cy as f64 - printer.bed_y / 2.0).abs() < 1e-4);
+        assert!(zmin.abs() < 1e-6);
+    }
 }

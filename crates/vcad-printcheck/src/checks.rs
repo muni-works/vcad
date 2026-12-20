@@ -34,6 +34,13 @@ pub fn check_manifold(mesh: &Mesh) -> (ManifoldSummary, Vec<Finding>) {
     let mut edges: HashMap<([i64; 3], [i64; 3]), u32> = HashMap::new();
     for t in &mesh.tris {
         let vs = [q(&t[0]), q(&t[1]), q(&t[2])];
+        // A valid edge-collapse under 1e-3 mm quantization turns the two
+        // incident triangles of a sub-micron edge into degenerate (Q, Q, R)
+        // triangles; skip them so they don't double-count (Q, R) into a bogus
+        // count-4 non-manifold edge depending on translation rounding.
+        if vs[0] == vs[1] || vs[1] == vs[2] || vs[0] == vs[2] {
+            continue;
+        }
         for i in 0..3 {
             let (a, b) = (vs[i], vs[(i + 1) % 3]);
             let key = if a <= b { (a, b) } else { (b, a) };
@@ -779,4 +786,56 @@ fn norm(a: [f64; 3]) -> f64 {
 }
 pub(crate) fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_micron_edge_stays_manifold_under_plate_translation() {
+        // Closed manifold tetrahedron-like wedge with one edge split into a
+        // 0.6 µm sub-micron segment (v0 <-> v4). Translating onto a Bambu plate
+        // collapses v0 and v4 into one 1e-3 mm quantization bucket; skipping
+        // quantized-degenerate triangles keeps the remaining mesh manifold
+        // instead of emitting bogus count-4 bad edges.
+        let base_verts: [[f64; 3]; 5] = [
+            [0.0, 0.0, 0.0],
+            [0.0006, 0.0, 0.0], // 0.6 µm from v0
+            [10.0, 0.0, 0.0],
+            [5.0, 10.0, 0.0],
+            [5.0, 5.0, 10.0],
+        ];
+        let idx: [[usize; 3]; 6] = [
+            // Bottom face split across (v0, v1) -> v3
+            [0, 3, 1],
+            [1, 3, 2],
+            // Front face split across (v0, v1) -> v4
+            [0, 1, 4],
+            [1, 2, 4],
+            // Remaining two faces of the closed shell
+            [2, 3, 4],
+            [3, 0, 4],
+        ];
+        for shift in [[0.0, 0.0, 0.0], [128.0002, 128.0004, 0.0]] {
+            let tris: Vec<[[f64; 3]; 3]> = idx
+                .iter()
+                .map(|t| {
+                    t.map(|vi| {
+                        [
+                            ((base_verts[vi][0] + shift[0]) as f32) as f64,
+                            ((base_verts[vi][1] + shift[1]) as f32) as f64,
+                            ((base_verts[vi][2] + shift[2]) as f32) as f64,
+                        ]
+                    })
+                })
+                .collect();
+            let mesh = Mesh { tris };
+            let (summary, findings) = check_manifold(&mesh);
+            assert_eq!(
+                summary.bad_edges, 0,
+                "shift {shift:?} produced fake bad edges: {findings:?}"
+            );
+        }
+    }
 }

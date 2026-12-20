@@ -58,6 +58,16 @@ impl Default for LayerSupport {
     }
 }
 
+/// Minimum triangle area (mm²) eligible for overhang support detection.
+/// Smaller microscopic/degenerate slivers cannot be supported by an FDM nozzle
+/// and should never seed expanded support islands on flat decks.
+const MIN_OVERHANG_TRI_AREA: f64 = 1e-2;
+
+/// Minimum triangle altitude (mm) eligible for overhang support detection.
+/// Rejects needle-thin cap slivers (e.g. 1 µm wide × 9 mm long) whose normal
+/// may invert under f32 rounding.
+const MIN_OVERHANG_ALTITUDE: f64 = 1e-2;
+
 /// Detect overhang regions from mesh normals.
 ///
 /// Returns regions per layer that need support.
@@ -77,47 +87,49 @@ pub fn detect_overhangs(
         let i1 = mesh.indices[i * 3 + 1] as usize;
         let i2 = mesh.indices[i * 3 + 2] as usize;
 
-        // Get normal (if available)
-        let nz = if !mesh.normals.is_empty() {
-            mesh.normals[i0 * 3 + 2]
-        } else {
-            // Compute from vertices
-            let v0 = [
-                mesh.vertices[i0 * 3] as f64,
-                mesh.vertices[i0 * 3 + 1] as f64,
-                mesh.vertices[i0 * 3 + 2] as f64,
-            ];
-            let v1 = [
-                mesh.vertices[i1 * 3] as f64,
-                mesh.vertices[i1 * 3 + 1] as f64,
-                mesh.vertices[i1 * 3 + 2] as f64,
-            ];
-            let v2 = [
-                mesh.vertices[i2 * 3] as f64,
-                mesh.vertices[i2 * 3 + 1] as f64,
-                mesh.vertices[i2 * 3 + 2] as f64,
-            ];
+        let v0 = [
+            mesh.vertices[i0 * 3] as f64,
+            mesh.vertices[i0 * 3 + 1] as f64,
+            mesh.vertices[i0 * 3 + 2] as f64,
+        ];
+        let v1 = [
+            mesh.vertices[i1 * 3] as f64,
+            mesh.vertices[i1 * 3 + 1] as f64,
+            mesh.vertices[i1 * 3 + 2] as f64,
+        ];
+        let v2 = [
+            mesh.vertices[i2 * 3] as f64,
+            mesh.vertices[i2 * 3 + 1] as f64,
+            mesh.vertices[i2 * 3 + 2] as f64,
+        ];
 
-            let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-            let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+        let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+        let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+        let e3 = [v2[0] - v1[0], v2[1] - v1[1], v2[2] - v1[2]];
 
-            let nx = e1[1] * e2[2] - e1[2] * e2[1];
-            let ny = e1[2] * e2[0] - e1[0] * e2[2];
-            let nz = e1[0] * e2[1] - e1[1] * e2[0];
+        let nx = e1[1] * e2[2] - e1[2] * e2[1];
+        let ny = e1[2] * e2[0] - e1[0] * e2[2];
+        let nz_raw = e1[0] * e2[1] - e1[1] * e2[0];
 
-            let len = (nx * nx + ny * ny + nz * nz).sqrt();
-            if len > 1e-10 {
-                (nz / len) as f32
-            } else {
-                0.0
-            }
-        };
+        let cross_len = (nx * nx + ny * ny + nz_raw * nz_raw).sqrt();
+        let area = 0.5 * cross_len;
+        if area < MIN_OVERHANG_TRI_AREA {
+            continue;
+        }
+        let max_edge = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2])
+            .sqrt()
+            .max((e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]).sqrt())
+            .max((e3[0] * e3[0] + e3[1] * e3[1] + e3[2] * e3[2]).sqrt());
+        if max_edge <= 0.0 || (cross_len / max_edge) < MIN_OVERHANG_ALTITUDE {
+            continue;
+        }
+        let nz = nz_raw / cross_len;
 
         // Triangle is overhang if normal points significantly downward
-        if (nz as f64) < -threshold_cos {
-            let z0 = mesh.vertices[i0 * 3 + 2] as f64;
-            let z1 = mesh.vertices[i1 * 3 + 2] as f64;
-            let z2 = mesh.vertices[i2 * 3 + 2] as f64;
+        if nz < -threshold_cos {
+            let z0 = v0[2];
+            let z1 = v1[2];
+            let z2 = v2[2];
 
             let z_min = z0.min(z1).min(z2);
             let z_max = z0.max(z1).max(z2);
@@ -217,11 +229,89 @@ pub fn generate_support_towers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slice::SliceLayer;
 
     #[test]
     fn test_support_settings_default() {
         let settings = SupportSettings::default();
         assert!((settings.overhang_angle - 45.0).abs() < 0.1);
         assert!(settings.density > 0.0);
+    }
+
+    #[test]
+    fn detect_overhangs_ignores_microscopic_and_needle_slivers() {
+        // Two downward-facing triangles at z = 1.4:
+        //   tri 0: microscopic collinear sliver (area ~ 5e-7 mm², nz = -1)
+        //   tri 1: long needle sliver (9 mm × 1 µm, area ~ 4.5e-3 mm², alt = 1 µm, nz = -1)
+        // Neither should seed a support island.
+        let mesh = TriangleMesh {
+            vertices: vec![
+                0.0, 0.0, 1.4, // 0
+                1.0, 0.0, 1.4, // 1
+                0.5, 1e-6, 1.4, // 2
+                0.0, 2.0, 1.4, // 3
+                9.0, 2.0, 1.4, // 4
+                4.5, 2.001, 1.4, // 5
+            ],
+            indices: vec![
+                0, 2, 1, // nz = -1, area = 5e-7 mm²
+                3, 5, 4, // nz = -1, area = 4.5e-3 mm², alt = 1e-3 mm
+            ],
+            // Deliberately supply inverted vertex normals to confirm geometric
+            // face normals + area/altitude filtering take precedence.
+            normals: vec![0.0, 0.0, -1.0].repeat(6),
+            face_kinds: Vec::new(),
+            face_ids: Vec::new(),
+        };
+        let layers = vec![
+            SliceLayer {
+                z: 0.2,
+                index: 0,
+                contours: Vec::new(),
+            },
+            SliceLayer {
+                z: 1.4,
+                index: 1,
+                contours: Vec::new(),
+            },
+        ];
+        let support = detect_overhangs(&mesh, &layers, &SupportSettings::default());
+        assert!(
+            support.iter().all(|l| l.regions.is_empty()),
+            "sliver triangles must not generate support regions"
+        );
+    }
+
+    #[test]
+    fn detect_overhangs_keeps_real_downward_face() {
+        // Real 4×4 mm downward roof at z = 2.0 must still generate support.
+        let mesh = TriangleMesh {
+            vertices: vec![
+                0.0, 0.0, 2.0, // 0
+                4.0, 0.0, 2.0, // 1
+                4.0, 4.0, 2.0, // 2
+            ],
+            indices: vec![0, 2, 1], // CW from +Z => nz = -1
+            normals: Vec::new(),
+            face_kinds: Vec::new(),
+            face_ids: Vec::new(),
+        };
+        let layers = vec![
+            SliceLayer {
+                z: 0.2,
+                index: 0,
+                contours: Vec::new(),
+            },
+            SliceLayer {
+                z: 2.0,
+                index: 1,
+                contours: Vec::new(),
+            },
+        ];
+        let support = detect_overhangs(&mesh, &layers, &SupportSettings::default());
+        assert!(
+            !support[1].regions.is_empty(),
+            "real downward roof must generate support"
+        );
     }
 }

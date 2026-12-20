@@ -344,7 +344,217 @@ pub fn make_manifold(mesh: &TriangleMesh, eps: f64) -> TriangleMesh {
         out = next;
     }
     cap_pinholes(&mut out);
+    flip_coplanar_slivers(&mut out);
     out
+}
+
+/// Eliminate needle-thin coplanar cap slivers via topology-preserving edge flips.
+///
+/// Boolean face tessellation and mesh-boolean polygon triangulation can fan a
+/// flat cap across a row of nearly collinear rim vertices, leaving sub-nanometre
+/// altitude triangles whose `f32` cross-product normal flips backwards. Dropping
+/// those triangles directly tears open boundary edges; flipping each sliver's
+/// longest shared edge `(a, b) -> (c, d)` with its coplanar neighbour `O = (b, a, d)`
+/// preserves all four directed boundary edges, vertex positions, manifoldness,
+/// and enclosed volume while replacing the sliver with well-shaped triangles.
+pub fn flip_coplanar_slivers(mesh: &mut TriangleMesh) {
+    let n_tris = mesh.indices.len() / 3;
+    if n_tris < 2 {
+        return;
+    }
+    let point = |m: &TriangleMesh, idx: u32| {
+        let base = idx as usize * 3;
+        [
+            m.vertices[base] as f64,
+            m.vertices[base + 1] as f64,
+            m.vertices[base + 2] as f64,
+        ]
+    };
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let norm = |a: [f64; 3]| dot(a, a).sqrt();
+    let alt_of = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]| {
+        let max_e = norm(sub(p1, p0))
+            .max(norm(sub(p2, p1)))
+            .max(norm(sub(p0, p2)));
+        if max_e > 0.0 {
+            norm(cross(sub(p1, p0), sub(p2, p0))) / max_e
+        } else {
+            0.0
+        }
+    };
+    let key = |u: u32, v: u32| if u < v { (u, v) } else { (v, u) };
+
+    let mut any_flipped = false;
+    for _ in 0..64 {
+        let mut edges: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(n_tris * 2);
+        for t in 0..n_tris {
+            let tri = [
+                mesh.indices[t * 3],
+                mesh.indices[t * 3 + 1],
+                mesh.indices[t * 3 + 2],
+            ];
+            for k in 0..3 {
+                edges
+                    .entry(key(tri[k], tri[(k + 1) % 3]))
+                    .or_default()
+                    .push(t);
+            }
+        }
+        let mut touched = vec![false; n_tris];
+        let mut changed = false;
+        for t in 0..n_tris {
+            if touched[t] {
+                continue;
+            }
+            let tri = [
+                mesh.indices[t * 3],
+                mesh.indices[t * 3 + 1],
+                mesh.indices[t * 3 + 2],
+            ];
+            let pts = [
+                point(mesh, tri[0]),
+                point(mesh, tri[1]),
+                point(mesh, tri[2]),
+            ];
+            let lens = [
+                norm(sub(pts[1], pts[0])),
+                norm(sub(pts[2], pts[1])),
+                norm(sub(pts[0], pts[2])),
+            ];
+            let r = (0..3)
+                .max_by(|&i, &j| lens[i].total_cmp(&lens[j]))
+                .unwrap_or(0);
+            let max_e = lens[r];
+            if max_e == 0.0 {
+                continue;
+            }
+            let (a, b, c) = (tri[r], tri[(r + 1) % 3], tri[(r + 2) % 3]);
+            let (pa, pb, pc) = (pts[r], pts[(r + 1) % 3], pts[(r + 2) % 3]);
+            let alt_t = norm(cross(sub(pb, pa), sub(pc, pa))) / max_e;
+            // Height under 1/2000 of the base: catches needle cap slivers while
+            // leaving normal chamfer/fillet triangles untouched.
+            if alt_t > 5e-4 * max_e {
+                continue;
+            }
+            let e = key(a, b);
+            let Some(inc) = edges.get(&e) else {
+                continue;
+            };
+            if inc.len() != 2 {
+                continue;
+            }
+            let Some(&o) = inc.iter().find(|&&o| o != t) else {
+                continue;
+            };
+            if touched[o] {
+                continue;
+            }
+            let otri = [
+                mesh.indices[o * 3],
+                mesh.indices[o * 3 + 1],
+                mesh.indices[o * 3 + 2],
+            ];
+            // Require opposite edge traversal (b -> a) in neighbour `o` so
+            // swapping diagonal (a, b) -> (c, d) preserves all 4 directed boundary edges.
+            let Some(ok_pos) = (0..3).find(|&k| otri[k] == b && otri[(k + 1) % 3] == a) else {
+                continue;
+            };
+            let d = otri[(ok_pos + 2) % 3];
+            if d == c || edges.contains_key(&key(c, d)) {
+                continue;
+            }
+            let pd = point(mesh, d);
+            // Neighbour O = (b, a, d) defines the local plane normal.
+            let no_raw = cross(sub(pa, pb), sub(pd, pb));
+            let no_len = norm(no_raw);
+            if no_len < 1e-12 {
+                continue;
+            }
+            let no = [no_raw[0] / no_len, no_raw[1] / no_len, no_raw[2] / no_len];
+            // Must be coplanar so creases and curved walls are untouched.
+            if dot(sub(pc, pa), no).abs() > 1e-4 {
+                continue;
+            }
+            // Flipped triangles preserving directed boundary (d->b, b->c, c->a, a->d):
+            //   n0 = (d, b, c), n1 = (c, a, d).
+            // Require both new triangles to be genuinely coplanar with `O`
+            // (unit normal within ~2.5° of `no`) so a tiny out-of-plane step
+            // never tilts a cap triangle into a folded wall.
+            let c0 = cross(sub(pb, pd), sub(pc, pd));
+            let c1 = cross(sub(pa, pc), sub(pd, pc));
+            let c0_len = norm(c0);
+            let c1_len = norm(c1);
+            if c0_len < 1e-12
+                || c1_len < 1e-12
+                || dot(c0, no) < 0.999 * c0_len
+                || dot(c1, no) < 0.999 * c1_len
+            {
+                continue;
+            }
+            // Don't expose a 180° tangency fold against a non-sliver neighbour
+            // across `T`'s outer edges `(b, c)` or `(c, a)`: a zero-area
+            // T-junction bridge on a tangent seam sits cleanly between two
+            // opposite-facing walls, whereas flipping it gives the bridge `O`'s
+            // normal and creates a folded edge.
+            let folds_non_sliver = [key(b, c), key(c, a)].into_iter().any(|ek| {
+                edges.get(&ek).is_some_and(|adj| {
+                    adj.iter().any(|&nb| {
+                        if nb == t || nb == o {
+                            return false;
+                        }
+                        let np = [
+                            point(mesh, mesh.indices[nb * 3]),
+                            point(mesh, mesh.indices[nb * 3 + 1]),
+                            point(mesh, mesh.indices[nb * 3 + 2]),
+                        ];
+                        let nmax = norm(sub(np[1], np[0]))
+                            .max(norm(sub(np[2], np[1])))
+                            .max(norm(sub(np[0], np[2])));
+                        if nmax == 0.0 {
+                            return false;
+                        }
+                        let nc = cross(sub(np[1], np[0]), sub(np[2], np[0]));
+                        let ncl = norm(nc);
+                        let nalt = ncl / nmax;
+                        nalt > 5e-4 * nmax && ncl > 1e-12 && dot(nc, no) < -0.9 * ncl
+                    })
+                })
+            });
+            if folds_non_sliver {
+                continue;
+            }
+            let alt_o = alt_of(pb, pa, pd);
+            let before = alt_t.min(alt_o);
+            let after = alt_of(pd, pb, pc).min(alt_of(pc, pa, pd));
+            if after <= before * 1.1 {
+                continue;
+            }
+            mesh.indices[t * 3] = d;
+            mesh.indices[t * 3 + 1] = b;
+            mesh.indices[t * 3 + 2] = c;
+            mesh.indices[o * 3] = c;
+            mesh.indices[o * 3 + 1] = a;
+            mesh.indices[o * 3 + 2] = d;
+            touched[t] = true;
+            touched[o] = true;
+            changed = true;
+            any_flipped = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    if any_flipped {
+        mesh.normals = vertex_normals(mesh);
+    }
 }
 
 /// Fan-fill boundary loops short enough to be dropped-sliver artifacts.
@@ -823,6 +1033,105 @@ mod tests {
             let b = make_manifold(&m, DEFAULT_WELD_EPS);
             assert_eq!(a.vertices, b.vertices);
             assert_eq!(a.indices, b.indices);
+        }
+    }
+
+    #[test]
+    fn flip_coplanar_slivers_unwinds_collinear_cap_fan() {
+        // Build a closed unit box whose top cap (z = 1) has two intermediate
+        // vertices along y = 0 that bow slightly inward by 1e-6 mm, triangulated
+        // as an inverted needle fan like boolean cap ear-clipping produces.
+        let verts: [[f32; 3]; 10] = [
+            // Bottom (z = 0)
+            [0.0, 0.0, 0.0], // 0
+            [3.0, 0.0, 0.0], // 1
+            [3.0, 2.0, 0.0], // 2
+            [0.0, 2.0, 0.0], // 3
+            // Top (z = 1): 4..=7 are corners, 8..=9 are nearly collinear rim pts on y = 0
+            [0.0, 0.0, 1.0],  // 4
+            [3.0, 0.0, 1.0],  // 5
+            [3.0, 2.0, 1.0],  // 6
+            [0.0, 2.0, 1.0],  // 7
+            [1.0, 1e-6, 1.0], // 8 (bowed slightly into +y → inverted sliver (4, 9, 8)!)
+            [2.0, 1e-6, 1.0], // 9
+        ];
+        let tris: Vec<[u32; 3]> = vec![
+            // Bottom (nz = -1)
+            [0, 3, 2],
+            [0, 2, 1],
+            // Front wall (y = 0, ny = -1) split across 4 -> 8 -> 9 -> 5
+            [0, 1, 5],
+            [0, 5, 9],
+            [0, 9, 8],
+            [0, 8, 4],
+            // Right, back, left walls
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+            // Top cap (z = 1, nz = +1) with needle slivers spanning (4, 5):
+            // (5, 4, 9) and (9, 4, 8) have altitude ~1e-6 mm and inverted nz = -1.
+            [4, 5, 6],
+            [4, 6, 7],
+            [5, 4, 9],
+            [9, 4, 8],
+        ];
+        let mut mesh = TriangleMesh::new();
+        mesh.vertices = verts.iter().flatten().copied().collect();
+        mesh.indices = tris.iter().flatten().copied().collect();
+        mesh.normals = vertex_normals(&mesh);
+
+        let before = check_manifold(&mesh);
+        assert!(before.is_single_manifold_shell(), "precondition: {before}");
+
+        flip_coplanar_slivers(&mut mesh);
+
+        let after = check_manifold(&mesh);
+        assert!(after.is_single_manifold_shell(), "postcondition: {after}");
+        assert!(
+            (after.signed_volume - before.signed_volume).abs() < 1e-5,
+            "volume drift: {} vs {}",
+            before.signed_volume,
+            after.signed_volume
+        );
+
+        // Every top-cap triangle (all vertices at z = 1) must now have area > 0.1
+        // and upward normal (nz > 0.99).
+        for tri in mesh.indices.chunks(3) {
+            let p = |idx: u32| {
+                let k = idx as usize * 3;
+                [
+                    mesh.vertices[k] as f64,
+                    mesh.vertices[k + 1] as f64,
+                    mesh.vertices[k + 2] as f64,
+                ]
+            };
+            let (p0, p1, p2) = (p(tri[0]), p(tri[1]), p(tri[2]));
+            if (p0[2] - 1.0).abs() < 1e-4
+                && (p1[2] - 1.0).abs() < 1e-4
+                && (p2[2] - 1.0).abs() < 1e-4
+            {
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let c = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                let len = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+                assert!(
+                    len * 0.5 > 0.1,
+                    "sliver survived on top cap: area={}",
+                    len * 0.5
+                );
+                assert!(
+                    c[2] / len > 0.99,
+                    "inverted top cap triangle: nz={}",
+                    c[2] / len
+                );
+            }
         }
     }
 }
