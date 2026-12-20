@@ -87,7 +87,13 @@ pub fn run(args: &FabPrepArgs) -> Result<bool> {
         connect_nets: Vec::new(),
         calibrate_rules: args.calibrate_rules,
         route_remaining: !args.skip_routing,
-        max_rounds: args.max_rounds,
+        // The fix loop strips nets and re-routes them: with routing skipped
+        // the board is only measured, so it gets no rounds at all.
+        max_rounds: if args.skip_routing {
+            0
+        } else {
+            args.max_rounds
+        },
         prune_dangling: !args.skip_prune,
         accept_rules: args.accept.clone(),
         allow_incomplete: args.allow_incomplete,

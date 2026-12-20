@@ -73,6 +73,25 @@ fn copper_layers(pcb: &Pcb) -> Vec<PcbLayer> {
         .collect()
 }
 
+/// The copper layers a re-route may put signal traces on: every copper layer
+/// except plane layers (declared or inferred), which the main router also keeps
+/// trace-free and the DRC flags as `PlaneLayerSignal`. Connectivity analysis
+/// keeps the full stack — a plane still joins the vias that pierce it. Falls
+/// back to the full stack when excluding planes would leave fewer than two
+/// layers to route on.
+fn routable_layers(pcb: &Pcb, layers: &[PcbLayer]) -> Vec<PcbLayer> {
+    let planes = pcb.plane_layers();
+    let signal: Vec<PcbLayer> = layers
+        .iter()
+        .copied()
+        .filter(|l| !planes.contains(l))
+        .collect();
+    if signal.len() < 2 {
+        return layers.to_vec();
+    }
+    signal
+}
+
 /// What one pass of the ladder concluded.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VerdictSummary {
@@ -125,6 +144,7 @@ pub fn route_remaining(pcb: &mut Pcb, opts: VerdictOptions) -> VerdictSummary {
     // any copper already joined to its pad — a fan-out stub, a via, an
     // earlier trace — not only on the pad itself.
     let rats: Vec<IslandConnection> = island_connections(pcb, &layers, &plane_nets);
+    let route_layers = routable_layers(pcb, &layers);
     // Via policy: through vias only, unless the board declares a blind/buried
     // process or the caller opted in. `through` is the span every barrel is
     // widened to.
@@ -238,7 +258,7 @@ pub fn route_remaining(pcb: &mut Pcb, opts: VerdictOptions) -> VerdictSummary {
         match route_window_complete_islands(
             &session,
             (*lo, *hi),
-            &layers,
+            &route_layers,
             conns,
             &islands,
             cluster_width,
@@ -577,7 +597,7 @@ pub struct InteractiveRouter {
 impl InteractiveRouter {
     /// Index `pcb` for routing.
     pub fn new(pcb: Pcb) -> Self {
-        let layers = copper_layers(&pcb);
+        let layers = routable_layers(&pcb, &copper_layers(&pcb));
         let through = (!declares_blind_vias(&pcb))
             .then(|| Some((*layers.first()?, *layers.last()?)))
             .flatten();
@@ -1454,8 +1474,9 @@ fn route_open(
         if only.is_some_and(|o| !o.contains(net)) {
             continue;
         }
-        let mut order = live_layers(&router.pcb, layers, net, *from);
-        for l in layers {
+        let routable = routable_layers(&router.pcb, layers);
+        let mut order = live_layers(&router.pcb, &routable, net, *from);
+        for l in &routable {
             if !order.contains(l) {
                 order.push(*l);
             }

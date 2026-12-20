@@ -746,6 +746,52 @@ mod tests {
     use super::*;
     use crate::test_support::{test_board, with_smd_pad, with_trace};
 
+    /// The re-route may not put signal traces on plane layers, declared or
+    /// inferred. F.Cu and B.Cu are walled off across the board, so the only way
+    /// across is an inner layer — both are planes, so net A must stay open
+    /// rather than land on one and trip `PlaneLayerSignal`.
+    #[test]
+    fn the_reroute_ladder_never_routes_onto_a_plane_layer() {
+        use crate::test_support::four_layer_board;
+        use vcad_ecad_pcb::drc::DrcRuleType;
+        use vcad_ir::ecad::{LayerRole, PcbLayer, Trace};
+        use vcad_ir::Vec2;
+        let mut pcb = four_layer_board(10.0, 10.0);
+        for sl in &mut pcb.stackup.layers {
+            if matches!(sl.layer, PcbLayer::In1Cu | PcbLayer::In2Cu) {
+                sl.role = Some(LayerRole::Plane { net: "GND".into() });
+                sl.role_inferred = true;
+            }
+        }
+        with_smd_pad(&mut pcb, "R1", "1", 2.0, 5.0, "A");
+        with_smd_pad(&mut pcb, "R1", "2", 8.0, 5.0, "A");
+        let width = pcb.rules.default_rules.trace_width;
+        for (layer, net) in [(PcbLayer::FCu, "W1"), (PcbLayer::BCu, "W2")] {
+            pcb.traces.push(Trace {
+                start: Vec2::new(5.0, 0.0),
+                end: Vec2::new(5.0, 10.0),
+                width,
+                layer,
+                net: net.to_string(),
+                source: None,
+            });
+        }
+
+        let summary = crate::verdict::route_remaining(&mut pcb, VerdictOptions::default());
+        assert!(
+            !pcb.traces
+                .iter()
+                .any(|t| matches!(t.layer, PcbLayer::In1Cu | PcbLayer::In2Cu)),
+            "a signal trace landed on a plane layer: {summary:?}"
+        );
+        assert!(
+            !check_drc(&pcb)
+                .iter()
+                .any(|v| v.rule == DrcRuleType::PlaneLayerSignal),
+            "PlaneLayerSignal reported"
+        );
+    }
+
     /// A board whose routing is legal: the loop has nothing to do and reports
     /// convergence on round zero.
     #[test]
