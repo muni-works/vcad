@@ -31,9 +31,11 @@ const MAX_FIELD_PITCH: f64 = 1.0;
 const MAX_GAP_TRACKS: i64 = 4;
 /// Fixed-point scale for integer flow costs (mm → cost units).
 const COST_SCALE: f64 = 1000.0;
-/// Cost per mm of leg-length shortfall: far above any escape's travel cost, so
-/// leg length decides which endpoints are placed and travel only how.
-const LEG_PRIORITY_SCALE: f64 = 1000.0;
+/// Cost per mm of leg-length shortfall, in mm of escape travel. Large enough
+/// that a full field drops short legs before long ones, small enough that a
+/// long leg never claims a far channel at the expense of many short nets
+/// (1000 lost 4 nets on kore lean D1; 3 keeps them).
+const LEG_PRIORITY_SCALE: f64 = 3.0;
 
 /// One pad of a detected field: world position and a conservative radius.
 #[derive(Debug, Clone)]
