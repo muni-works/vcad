@@ -5,6 +5,9 @@
 //! `vcad-render` and the `vcad` CLI both read `.loon` directly, so this is for
 //! the cases that want the IR itself: diffing, piping into other tools, CI.
 //! Errors go to stderr with a nonzero exit so it composes in a pipeline.
+//! Object keys are written sorted: the document holds `HashMap`s whose
+//! iteration order changes from run to run, and a diff of two outputs must
+//! only show real changes.
 //!
 //! Note the API pair: [`vcad_loon::eval_vcad`] returns a serde-serializable
 //! `Document` (what you want here), while `eval_vcad_to_value` returns a raw
@@ -21,11 +24,34 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     });
-    match serde_json::to_string_pretty(&doc) {
+    let value = serde_json::to_value(&doc).map(sorted_keys);
+    match value.and_then(|v| serde_json::to_string_pretty(&v)) {
         Ok(json) => println!("{json}"),
         Err(e) => {
             eprintln!("serialize {}: {e}", path.display());
             std::process::exit(1);
         }
+    }
+}
+
+/// `v` with every object's keys in sorted order, recursively. Built by
+/// re-inserting in key order, so it holds whether or not serde_json's
+/// `preserve_order` feature is on somewhere in the build.
+fn sorted_keys(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<_> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            serde_json::Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, sorted_keys(v)))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(sorted_keys).collect())
+        }
+        other => other,
     }
 }
