@@ -5172,7 +5172,7 @@ mod route_pour_tests {
     }
 
     fn board_doc(dir: &std::path::Path) -> PathBuf {
-        let mut doc = Document::new();
+        let mut doc = vcad_ir::Document::new();
         doc.pcb = Some(board());
         let input = dir.join("in.vcad");
         std::fs::write(&input, doc.to_json().unwrap()).unwrap();
