@@ -1516,7 +1516,7 @@ fn parse_zone_on(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Zone> {
             })
             .collect()
     };
-    let mut rings = node.find_all("polygon").into_iter().map(|p| points(p));
+    let mut rings = node.find_all("polygon").into_iter().map(points);
     let outline = rings.next().filter(|r| !r.is_empty())?;
     let holes: Vec<Vec<Vec2>> = rings.filter(|r| r.len() >= 3).collect();
 
