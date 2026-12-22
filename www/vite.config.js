@@ -94,7 +94,9 @@ export default defineConfig({
       input: {
         main: page("./index.html"),
         design: page("./design/index.html"),
-        // ./prove is parked: not built, and /prove redirects home (public/_redirects)
+        // ./prove is parked: not built, and /prove redirects home (public/_redirects).
+        // Don't bring it back as it is: "Nothing ships unproven" and "Every export
+        // carries one" aren't true. Rewrite the claims first.
         agents: page("./agents/index.html"),
         kernel: page("./kernel/index.html"),
       },
