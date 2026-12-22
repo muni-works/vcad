@@ -18,6 +18,7 @@ pub use diag::{eval_vcad_file_diagnostic, LoonDiagnostic};
 pub mod fastener;
 pub use vcad_ir::gear;
 pub mod modules;
+pub mod overrides;
 pub mod params;
 pub mod recover;
 mod rootnames;
@@ -442,10 +443,17 @@ fn collect_top_level_values(source: &str) -> (String, Vec<diag::Segment>) {
 
 /// Evaluate a `.vcad` file from disk and produce a Document.
 pub fn eval_vcad_file(path: &Path) -> Result<Document, String> {
+    eval_vcad_file_with(path, &[])
+}
+
+/// [`eval_vcad_file`] with top-level bindings overridden first — the CLI's
+/// `--set name=value`. See [`overrides`].
+pub fn eval_vcad_file_with(path: &Path, set: &[(String, String)]) -> Result<Document, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let base_dir = path.parent();
-    eval_vcad(source.trim(), base_dir)
+    let source = overrides::apply_overrides(source.trim(), set)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    eval_vcad(&source, path.parent())
 }
 
 #[cfg(test)]

@@ -73,8 +73,8 @@ pub mod pose;
 
 pub use interference::{check_interference, Interference, InterferenceOptions, InterferenceReport};
 pub use joint_range::{
-    check_joint_range, CollidingPair, JointRange, JointRangeError, JointRangeOptions, RangeScope,
-    RangeSide,
+    check_joint_range, CollidingPair, ContactRegion, JointRange, JointRangeError,
+    JointRangeOptions, RangeScope, RangeSide,
 };
 pub use mate_check::{check_mate, check_mates, MateCheck, MateError};
 pub use pose::{mesh_bounds, pose_document, Affine, PoseError, PosedAssembly, PosedPart};
