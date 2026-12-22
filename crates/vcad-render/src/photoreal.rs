@@ -118,6 +118,13 @@ pub struct PhotorealOptions {
     /// `None` focuses on the framed subject's centre (the `--focus` part
     /// when one is given). Only matters with a non-zero aperture.
     pub focus_dist: Option<f64>,
+    /// Eye-to-target distance in mm, overriding the auto-fit (`None` = fit
+    /// the subject to `fill_frac`). Moves the camera along the view
+    /// direction, so a smaller value zooms in; the field of view is kept.
+    pub camera_distance: Option<f64>,
+    /// World-space look-at point in mm, overriding the framed subject's
+    /// centre. The view direction still comes from [`RasterOptions::view`].
+    pub camera_target: Option<[f64; 3]>,
     /// Backdrop treatment.
     pub backdrop: Backdrop,
     /// Light rig used with the analytic gradient environment.
@@ -218,6 +225,8 @@ impl Default for PhotorealOptions {
             orthographic: false,
             aperture_frac: 0.0,
             focus_dist: None,
+            camera_distance: None,
+            camera_target: None,
             backdrop: Backdrop::Studio,
             lighting: Lighting::Studio,
             look: None,
@@ -535,7 +544,27 @@ pub(crate) fn frame_view_windowed(
     // path uses. Distance then follows from the field of view.
     let half_h_world = (canvas.h as f64 * 0.5) / px_per_mm;
     let half_w_world = (canvas.w as f64 * 0.5) / px_per_mm;
-    let distance = half_h_world / (pr.fov_deg.to_radians() * 0.5).tan();
+    let fit_distance = half_h_world / (pr.fov_deg.to_radians() * 0.5).tan();
+
+    // Explicit camera overrides (`--distance`, `--target`) replace the
+    // auto-fit; the view direction stays `opts.view`'s.
+    let distance = match pr.camera_distance {
+        None => fit_distance,
+        Some(d) if d.is_finite() && d > 0.0 => d,
+        Some(d) => {
+            return Err(format!(
+                "camera distance must be a positive length in mm, got {d}"
+            ))
+        }
+    };
+    let target = match pr.camera_target {
+        None => target,
+        Some(t) if t.iter().all(|v| v.is_finite()) => Point3::new(t[0], t[1], t[2]),
+        Some(t) => return Err(format!("camera target must be finite, got {t:?}")),
+    };
+    // An orthographic camera has no distance to zoom by, so scale its
+    // window as the perspective view at that distance would.
+    let half_h_world = half_h_world * distance / fit_distance;
 
     // Hand the projection basis over verbatim rather than reconstructing it
     // from an up-hint. `View::Isometric`'s basis is mirrored (see the note
@@ -1395,6 +1424,59 @@ mod tests {
             ..RasterOptions::default()
         };
         assert!(frame_scene(&solids, &objects, &bad, &pr).is_err());
+    }
+
+    /// rose#37 L1: `camera_distance` / `camera_target` override the
+    /// auto-fit. The eye must sit exactly `distance` from `target` along
+    /// the view direction, and bad values must error rather than be dropped.
+    #[test]
+    fn camera_distance_and_target_override_the_fit() {
+        let solids = crate::evaluate_vcad(&cube_doc()).unwrap();
+        let base = PhotorealOptions::default();
+        let objects = build_objects(&solids, base.mesh_segments()).unwrap();
+        let opts = RasterOptions {
+            view: crate::View::Orbit {
+                azimuth: 0.0,
+                elevation: 0.0,
+            },
+            ..RasterOptions::default()
+        };
+        let auto = frame_scene(&solids, &objects, &opts, &base).unwrap();
+
+        let pr = PhotorealOptions {
+            camera_distance: Some(300.0),
+            camera_target: Some([1.0, 2.0, 3.0]),
+            ..base.clone()
+        };
+        let f = frame_scene(&solids, &objects, &opts, &pr).unwrap();
+        // Orbit az=0, el=0 puts the camera on +X looking down -X.
+        let want = Point3::new(301.0, 2.0, 3.0);
+        assert!(
+            (f.camera.eye - want).norm() < 1e-9,
+            "eye {:?} want {want:?}",
+            f.camera.eye
+        );
+        assert!((f.camera.forward - Vec3::new(-1.0, 0.0, 0.0)).norm() < 1e-9);
+        assert!((f.camera.focus_dist - 300.0).abs() < 1e-9);
+        assert!((auto.camera.eye - f.camera.eye).norm() > 1.0);
+
+        // Distance alone keeps the auto-fit look-at point.
+        let d_only = PhotorealOptions {
+            camera_distance: Some(300.0),
+            ..base.clone()
+        };
+        let g = frame_scene(&solids, &objects, &opts, &d_only).unwrap();
+        let auto_target = auto.camera.eye + auto.camera.forward * auto.camera.focus_dist;
+        let g_target = g.camera.eye + g.camera.forward * 300.0;
+        assert!((auto_target - g_target).norm() < 1e-6);
+
+        for bad in [0.0, -5.0, f64::NAN] {
+            let pr = PhotorealOptions {
+                camera_distance: Some(bad),
+                ..base.clone()
+            };
+            assert!(frame_scene(&solids, &objects, &opts, &pr).is_err());
+        }
     }
 
     /// `--focus-dist` moves the plane of focus; without it the camera

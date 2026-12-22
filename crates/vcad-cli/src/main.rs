@@ -324,24 +324,36 @@ enum Commands {
         /// fills, 0..1 (default 0.6)
         #[arg(long, requires = "photoreal")]
         fill: Option<f64>,
-        /// Image width in pixels
-        #[arg(long, default_value = "1920")]
-        width: u32,
-        /// Image height in pixels
-        #[arg(long, default_value = "1080")]
-        height: u32,
-        /// Camera azimuth angle (degrees)
-        #[arg(long, default_value = "45")]
-        azimuth: f64,
-        /// Camera elevation angle (degrees)
-        #[arg(long, default_value = "30")]
-        elevation: f64,
-        /// Camera distance (auto if not specified)
-        #[arg(long)]
+        /// Image width in pixels (default 1920; 1600 with `--photoreal`)
+        #[arg(long, conflicts_with = "size")]
+        width: Option<u32>,
+        /// Image height in pixels (default 1080; 1000 with `--photoreal`)
+        #[arg(long, conflicts_with = "size")]
+        height: Option<u32>,
+        /// Camera azimuth angle in degrees, CCW from +X (default 45)
+        #[arg(long, conflicts_with_all = ["preset", "camera"])]
+        azimuth: Option<f64>,
+        /// Camera elevation angle in degrees above XY (default 30)
+        #[arg(long, conflicts_with_all = ["preset", "camera"])]
+        elevation: Option<f64>,
+        /// Camera distance from the look-at point in mm (auto-fit if not
+        /// specified)
+        #[arg(long, conflicts_with = "fill")]
         distance: Option<f64>,
-        /// Background color (hex, e.g. "1a1a2e" or "transparent")
-        #[arg(long, default_value = "1a1a2e")]
-        background: String,
+        /// Camera look-at point `X,Y,Z` in mm (default: the framed subject's
+        /// centre)
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            allow_hyphen_values = true,
+            conflicts_with = "focus_part"
+        )]
+        target: Option<String>,
+        /// Background color (hex, e.g. "1a1a2e" or "transparent"; default
+        /// 1a1a2e). Not available with `--photoreal`, which renders a studio
+        /// backdrop.
+        #[arg(long, conflicts_with = "photoreal")]
+        background: Option<String>,
         /// World up axis: z (kernel/CAD convention, default) or y
         #[arg(long, value_enum, default_value = "z")]
         up: UpAxisArg,
@@ -975,6 +987,7 @@ fn run_command(cli: Cli) -> Result<()> {
             azimuth,
             elevation,
             distance,
+            target,
             background,
             up,
             pose,
@@ -985,14 +998,30 @@ fn run_command(cli: Cli) -> Result<()> {
                 .or(out)
                 .ok_or_else(|| anyhow::anyhow!("render: give an output path (or --out)"))?;
             if photoreal {
+                if up == UpAxisArg::Y {
+                    anyhow::bail!(
+                        "--up y is not supported with --photoreal (the path tracer is Z-up only)"
+                    );
+                }
                 let (width, height) = match size.as_deref() {
                     Some(s) => photoreal::parse_size(s)?,
-                    None => (1600, 1000),
+                    None => photoreal::parse_size(&format!(
+                        "{}x{}",
+                        width.unwrap_or(1600),
+                        height.unwrap_or(1000)
+                    ))?,
                 };
                 let req = photoreal::PhotorealRequest {
                     width,
                     height,
-                    view: photoreal::resolve_view(preset.as_deref(), camera.as_deref())?,
+                    view: photoreal::resolve_view(
+                        preset.as_deref(),
+                        camera.as_deref(),
+                        azimuth,
+                        elevation,
+                    )?,
+                    distance,
+                    target: target.as_deref().map(photoreal::parse_target).transpose()?,
                     samples,
                     max_depth,
                     exposure,
@@ -1024,12 +1053,13 @@ fn run_command(cli: Cli) -> Result<()> {
             render_to_image(
                 &input,
                 &output,
-                width,
-                height,
-                azimuth,
-                elevation,
+                width.unwrap_or(1920),
+                height.unwrap_or(1080),
+                azimuth.unwrap_or(45.0),
+                elevation.unwrap_or(30.0),
                 distance,
-                &background,
+                target.as_deref().map(photoreal::parse_target).transpose()?,
+                background.as_deref().unwrap_or("1a1a2e"),
                 up.into(),
                 &pose,
             )?;
@@ -4096,6 +4126,7 @@ fn render_to_image(
     azimuth: f64,
     elevation: f64,
     distance: Option<f64>,
+    target: Option<[f64; 3]>,
     background: &str,
     up_axis: crate::render::UpAxis,
     pose: &[(String, f64)],
@@ -4174,7 +4205,10 @@ fn render_to_image(
 
     // Setup camera
     let mut camera = Camera::with_up_axis(up_axis);
-    let target = crate::render::Vec3::new(center[0], center[1], center[2]);
+    let target = match target {
+        Some(t) => crate::render::Vec3::new(t[0] as f32, t[1] as f32, t[2] as f32),
+        None => crate::render::Vec3::new(center[0], center[1], center[2]),
+    };
     let dist = distance.map(|d| d as f32).unwrap_or(max_dim * 2.5);
     camera.set_orbit(azimuth as f32, elevation as f32, dist, target);
 
