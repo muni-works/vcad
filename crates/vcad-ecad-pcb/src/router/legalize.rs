@@ -420,6 +420,37 @@ fn pos_key(p: Vec2) -> (u64, u64) {
     )
 }
 
+/// For each via: `(footprint, pad)` of the same-net pad whose copper holds the
+/// via's center on a layer the via spans, if any.
+fn host_pads(pcb: &Pcb, vias: &[RoutedVia]) -> Vec<Option<(usize, usize)>> {
+    vias.iter()
+        .map(|v| {
+            pcb.footprints.iter().enumerate().find_map(|(fi, fp)| {
+                fp.pads.iter().enumerate().find_map(|(pi, pad)| {
+                    if pad.net.as_deref() != Some(v.net.as_str()) {
+                        return None;
+                    }
+                    if !pad
+                        .layers
+                        .iter()
+                        .any(|l| l.is_copper() && l.spanned_by(v.start_layer, v.end_layer))
+                    {
+                        return None;
+                    }
+                    let center = crate::geometry::pad_world_position(fp, pad);
+                    let rot = (fp.rotation + pad.rotation).to_radians();
+                    let geom = crate::spatial::pad_geom(pad, center, rot);
+                    let at = CopperGeom::Disc {
+                        center: v.position,
+                        r: 0.0,
+                    };
+                    (geom.distance_to(&at) <= 1e-9).then_some((fi, pi))
+                })
+            })
+        })
+        .collect()
+}
+
 fn d2(a: Vec2, b: Vec2) -> f64 {
     let (dx, dy) = (a.x - b.x, a.y - b.y);
     dx * dx + dy * dy
@@ -502,6 +533,11 @@ fn merge_same_net_vias(
         }
         r
     }
+    // The same-net pad each via is drilled into, if any. Two vias inside ONE
+    // pad are redundant however legal their spacing: the pad's own copper
+    // already joins them, so the second is a duplicate plane drop (or a
+    // branch's private drop next to its sibling's) that only costs a hole.
+    let host = host_pads(pcb, vias);
     for i in 0..vias.len() {
         let drill_i = drill_of(&vias[i]);
         for j in (i + 1)..vias.len() {
@@ -514,6 +550,22 @@ fn merge_same_net_vias(
                 (vias[i].start_layer, vias[i].end_layer),
                 (vias[j].start_layer, vias[j].end_layer),
             ) {
+                continue;
+            }
+            // Only when one span nests in the other: the survivor then needs no
+            // barrel it did not already have (a microvia drop is never turned
+            // into a drilled one just because a through via shares its pad).
+            let span = |v: &RoutedVia| {
+                let (a, b) = (layer_idx(v.start_layer), layer_idx(v.end_layer));
+                (a.min(b), a.max(b))
+            };
+            let ((alo, ahi), (blo, bhi)) = (span(&vias[i]), span(&vias[j]));
+            let nested = (alo <= blo && bhi <= ahi) || (blo <= alo && ahi <= bhi);
+            if nested && host[i].is_some() && host[i] == host[j] {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[ri] = rj;
+                }
                 continue;
             }
             let edge =
@@ -1552,5 +1604,56 @@ mod tests {
             bypass.is_empty(),
             "prune must clear the bypass, got {bypass:?}"
         );
+    }
+
+    /// Two same-net vias drilled into ONE pad merge even at legal hole spacing:
+    /// the pad already joins them, so the second is a redundant plane drop
+    /// (via_pair_in_pad repro: two GND drops 0.18mm apart in a TQFP pad).
+    #[test]
+    fn same_net_vias_sharing_a_pad_merge() {
+        let with_pad = |net: &str| {
+            let mut pcb = board();
+            pcb.footprints.push(Footprint {
+                reference: "U1".into(),
+                value: String::new(),
+                footprint_name: "test".into(),
+                position: Vec2::new(10.0, 10.0),
+                rotation: 0.0,
+                front: true,
+                pads: vec![Pad {
+                    number: "28".into(),
+                    pad_type: PadType::SMD,
+                    shape: PadShape::RoundRect {
+                        width: 2.0,
+                        height: 0.5,
+                        corner_ratio: 0.25,
+                    },
+                    position: Vec2::new(0.0, 0.0),
+                    rotation: 0.0,
+                    drill: None,
+                    layers: vec![PcbLayer::FCu],
+                    net: Some(net.into()),
+                }],
+                graphics: vec![],
+                model_3d: None,
+                properties: Default::default(),
+            });
+            pcb
+        };
+        // 1.0mm apart, 0.4mm drills: 0.6mm edge to edge, legal under the 0.5 rule
+        let drops = || vec![rvia(9.5, 10.0, "A"), rvia(10.5, 10.0, "A")];
+
+        let mut vias = drops();
+        let report = legalize(&with_pad("A"), &mut vec![], &mut vias, &[], false, false);
+        assert_eq!(report.merged_vias, 1, "one drop per pad");
+        assert_eq!(vias.len(), 1);
+
+        // No shared pad (or a foreign-net one): legal spacing, both stay.
+        for pcb in [board(), with_pad("B")] {
+            let mut vias = drops();
+            let report = legalize(&pcb, &mut vec![], &mut vias, &[], false, false);
+            assert_eq!(report.merged_vias, 0);
+            assert_eq!(vias.len(), 2);
+        }
     }
 }
