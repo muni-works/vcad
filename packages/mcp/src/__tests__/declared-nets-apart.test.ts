@@ -157,7 +157,7 @@ describe("place_components refuses to short declared nets", () => {
       { components: [part("R9", 50.8)], nets: { X: ["R9.1"] },
         sheets: [{ name: "sub", components: two, wires: [{ x1: 55.88, y1: 50.8, x2: 96.52, y2: 50.8 }], nets: { A: ["R1.2"], B: ["R2.1"] } }],
         instances: [{ name: "S1", sheet: "sub", connections: {} }, { name: "S2", sheet: "sub", connections: {} }] },
-      ["in sheet 'sub', ", '"A" (R1.2 at (55.88, 50.8)) meets "B" (R2.1 at (96.52, 50.8))']],
+      ["In sheet 'sub': ", '"A" (R1.2 at (55.88, 50.8)) meets "B" (R2.1 at (96.52, 50.8))']],
   ])("%s", async (_, args, says) => {
     // create_schematic only warns: the sheet may be unfinished.
     const created = await create(args);
@@ -167,7 +167,7 @@ describe("place_components refuses to short declared nets", () => {
 
     const r = await place(created.document_id);
     expect((r as Out).isError).toBe(true);
-    for (const said of ["place_components REFUSED", '"A" and "B" are one net', "Nothing was placed or changed", "use one name for both", ...says]) {
+    for (const said of ["place_components REFUSED", '"A" and "B" are connected together', "Nothing was placed or changed", "use one name for them", ...says]) {
       expect(text(r)).toContain(said);
       if (says.includes(said)) expect(warned[0]).toContain(said);
     }
@@ -176,10 +176,51 @@ describe("place_components refuses to short declared nets", () => {
 
     // The checks and the export say the same.
     const erc = out(await runErc({ document_id: created.document_id }));
-    expect(erc.details.filter((d: { message: string }) => d.message.includes('"A" and "B" are one net'))).toHaveLength(1);
+    expect(erc.details.filter((d: { message: string }) => d.message.includes('"A" and "B" are connected together'))).toHaveLength(1);
     const sch = await exportKicad({ document_id: created.document_id, filename: "s.kicad_sch" });
     expect((sch as Out).isError).toBe(true);
-    expect(text(sch)).toContain('"A" and "B" are one net');
+    expect(text(sch)).toContain('"A" and "B" are connected together');
+  });
+
+  const sharing = (ref: string, at: string, pins = "1 and 2") => `Pins ${pins} of ${ref} are connected together at ${at}`;
+  const WIRE = { wires: [{ x1: 50.8, y1: 50.8, x2: 101.6, y2: 50.8 }] };
+  const VCC = { labels: [{ name: "VCC", x: 50.8, y: 50.8 }] };
+  /** Pins 1–2 and 3–4 are two units of a symbol, drawn on one spot. */
+  const dual = part("Q1", 50.8, [["1", -5.08, 0], ["2", -5.08, 0], ["3", 5.08, 0], ["4", 5.08, 0]], { footprint: "SOT-363" });
+  it.each<[string, object, string[]]>([
+    ["a wire between two parts, no nets declared", { components: [part("R1", 50.8), part("R2", 101.6)], ...WIRE },
+      [sharing("R1", "(50.8, 50.8)"), sharing("R2", "(101.6, 50.8)")]],
+    ["a label, no nets declared", { components: [part("R1", 50.8)], ...VCC }, [sharing("R1", "(50.8, 50.8)")]],
+    ["a label, one pin declared", { components: [part("R1", 50.8)], ...VCC, nets: { OUT: ["R1.2"] } }, [sharing("R1", "(50.8, 50.8)")]],
+    ["units drawn on one spot, in no declared net", { components: [dual], labels: [NOTE], nets: { A: ["Q1.1", "Q1.2"] } },
+      [sharing("Q1", "(55.88, 50.8)", "3 and 4")]],
+  ])("pins of one part on one spot: %s", async (_, args, says) => {
+    const { document_id, warnings } = await create(args);
+    const r = await place(document_id);
+    const sch = await exportKicad({ document_id, filename: "s.kicad_sch" });
+    const erc = out(await runErc({ document_id }));
+    expect([(r as Out).isError, (sch as Out).isError]).toEqual([true, true]);
+    expect(text(r)).toContain("Give pins that share a spot their own x and y, or connect them in `nets`");
+    expect(boardOf(document_id)).toBeUndefined();
+    for (const said of says) {
+      expect(text(r)).toContain(said);
+      expect(text(sch)).toContain(said);
+      expect(erc.details.filter((d: { severity: string; message: string }) => d.severity === "Error" && d.message.startsWith(said))).toHaveLength(1);
+      expect(warnings.filter((w: string) => w.startsWith(said) && w.includes("place_components will refuse"))).toHaveLength(1);
+    }
+  });
+
+  it.each<[string, object, object]>([
+    ["all in one declared net", { components: [part("R1", 50.8)], ...VCC, nets: { VCC: ["R1.1", "R1.2"] } }, { "R1.1": "VCC", "R1.2": "VCC" }],
+    ["pins of one name", { components: [{ ...part("J1", 50.8), pins: ["1", "2"].map((number) => ({ number, name: "GND", type: "Passive" })) }], labels: [{ name: "GND", x: 50.8, y: 50.8 }] },
+      { "J1.1": "GND", "J1.2": "GND" }],
+    ["one name, and a pin declared in its net",
+      { components: [{ ...part("J1", 50.8), footprint: "SOIC-8", pins: [["1", "GND"], ["2", "GND"], ["3", "EP"]].map(([number, name]) => ({ number, name, type: "Passive" })) }],
+        labels: [{ name: "GND", x: 50.8, y: 50.8 }], nets: { GND: ["J1.1", "J1.3"] } },
+      { "J1.1": "GND", "J1.2": "GND", "J1.3": "GND" }],
+    ["parts with one pin", { components: [part("TP1", 50.8, [["1"]]), part("TP2", 101.6, [["1"]])], ...WIRE, nets: { P: ["TP1.1"] } }, { "TP1.1": "P", "TP2.1": "P" }],
+  ])("but not when it is meant: %s", async (_, args, want) => {
+    expect(await placed(args)).toMatchObject(want);
   });
 
   it("places it once both have one name", async () => {

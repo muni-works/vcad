@@ -503,23 +503,27 @@ interface DerivedNets {
   netByPin: Map<string, string>;
   /** net name → pin refs ("R1.2"), for reporting back to the agent. */
   nets: Map<string, string[]>;
-  /** Nets declared apart in `nets` that are one net all the same. */
+  /** Pins and nets that are joined and must not be on a board. */
   conflicts: NetConflict[];
   warnings: string[];
 }
 
-/** Two or more declared nets that ended up as one, and where they meet. */
+/** A short in the schematic, and what to do about it. */
 interface NetConflict {
-  nets: string[];
-  where: string[];
+  what: string;
+  fix: string;
 }
 
-const conflictText = (c: NetConflict): string =>
-  `${c.nets.map((n) => `"${n}"`).join(" and ")} are one net: ${c.where.join("; ")}`;
+const conflictText = (conflicts: NetConflict[]): string => conflicts.map((c) => `${c.what}. `).join("");
+const conflictFix = (conflicts: NetConflict[]): string => [...new Set(conflicts.map((c) => c.fix))].join(" ");
+const conflictWarning = (c: NetConflict): string =>
+  `${c.what}. place_components will refuse this schematic. ${c.fix}`;
 
-const SAME_NET_HINT =
-  "If they are meant to be one net, use one name for both in `nets`. If not, take the pin out of one of them, " +
+const ONE_NAME_FIX =
+  "If nets are meant to be one, use one name for them in `nets`. If not, take the pin out of one of them, " +
   "move the wire or label, or give the pins their own x and y.";
+const OWN_SPOT_FIX =
+  "Give pins that share a spot their own x and y, or connect them in `nets` instead of with a wire or label.";
 
 /** One source group of electrically-connected pins. */
 interface NetGroup {
@@ -532,18 +536,44 @@ interface NetGroup {
   pins: Array<{ ref: string; pin: string }>;
 }
 
+/** A part's pins by where they sit on it. */
+function pinsBySpot(comp: SchematicComponent): Map<string, SchematicPin[]> {
+  const bySpot = new Map<string, SchematicPin[]>();
+  for (const p of comp.pins) {
+    const spot = `${round2(p.position.x)} ${round2(p.position.y)}`;
+    bySpot.set(spot, [...(bySpot.get(spot) ?? []), p]);
+  }
+  return bySpot;
+}
+
+/** Whether pins are linked, one to the next, by a common name or declared net. */
+function meantAsOne(pins: SchematicPin[], declared: (p: SchematicPin) => string[]): boolean {
+  const tags = pins.map((p) => [
+    ...(["", "~"].includes(p.name.trim()) ? [] : [`name ${p.name.trim()}`]),
+    `number ${p.number}`,
+    ...declared(p).map((n) => `net ${n}`),
+  ]);
+  const linked = new Set(tags[0]);
+  let rest = tags.slice(1);
+  for (let before = -1; before !== rest.length; ) {
+    before = rest.length;
+    rest = rest.filter((t) => {
+      if (!t.some((x) => linked.has(x))) return true;
+      for (const x of t) linked.add(x);
+      return false;
+    });
+  }
+  return rest.length === 0;
+}
+
 /** Pins that were given no position: two or more of one part at its origin, or
  *  all pins of a part on one spot. */
 function pinsWithoutPosition(sheet: SchematicSheet): Set<string> {
   const loose = new Set<string>();
   for (const comp of sheet.components) {
-    const bySpot = new Map<string, SchematicPin[]>();
-    for (const p of comp.pins) {
-      const spot = `${p.position.x} ${p.position.y}`;
-      bySpot.set(spot, [...(bySpot.get(spot) ?? []), p]);
-    }
-    for (const pins of bySpot.values()) {
-      const atOrigin = pins[0].position.x === 0 && pins[0].position.y === 0;
+    const bySpot = pinsBySpot(comp);
+    for (const [spot, pins] of bySpot) {
+      const atOrigin = spot === "0 0";
       if (pins.length < 2 || !(atOrigin || bySpot.size === 1)) continue;
       for (const p of pins) loose.add(pinKey(comp.ref, p.number));
     }
@@ -741,6 +771,7 @@ async function deriveNets(sheet: SchematicSheet): Promise<DerivedNets> {
     return where.length > 0 ? where : ["they share pins or wires"];
   };
   const conflicts: NetConflict[] = [];
+  const clashing = new Set<string>();
 
   const netByPin = new Map<string, string>();
   const nets = new Map<string, string[]>();
@@ -752,12 +783,15 @@ async function deriveNets(sheet: SchematicSheet): Promise<DerivedNets> {
     let name = explicitNames[0] ?? labelNames[0] ?? autoNames[0] ?? "NET-???";
     const distinct = [...new Set([...explicitNames, ...labelNames])];
     if (explicitNames.length > 1) {
-      const conflict = { nets: explicitNames, where: meetingPoints(root) };
+      const conflict = {
+        what:
+          `Nets ${explicitNames.map((n) => `"${n}"`).join(" and ")} are connected together, though \`nets\` declares them apart: ` +
+          meetingPoints(root).join("; "),
+        fix: ONE_NAME_FIX,
+      };
+      clashing.add(root);
       conflicts.push(conflict);
-      warnings.push(
-        `Nets ${explicitNames.map((n) => `"${n}"`).join(" and ")} are connected together, though \`nets\` declares them apart: ` +
-          `${conflict.where.join("; ")}. place_components will refuse this schematic. ${SAME_NET_HINT}`,
-      );
+      warnings.push(conflictWarning(conflict));
     } else if (distinct.length > 1) {
       warnings.push(
         `Nets ${distinct.map((n) => `"${n}"`).join(" and ")} are connected together (merged by shared pins/wires) — using "${name}". If that's not intended, check the netlist.`,
@@ -782,6 +816,35 @@ async function deriveNets(sheet: SchematicSheet): Promise<DerivedNets> {
       pinRefs.push(`${p.ref}.${p.pin}`);
     }
     nets.set(name, pinRefs.sort());
+  }
+
+  // Pins of one part on one spot can't be told apart by anything drawn there.
+  // They may share a net only if that is plainly meant: one net in `nets`, or
+  // one name (stacked GND pins). Nets that clash are already reported.
+  const drawnGroup = new Map<string, NetGroup>();
+  for (const g of groups) if (!g.explicit) for (const p of g.pins) drawnGroup.set(pinKey(p.ref, p.pin), g);
+  for (const comp of sheet.components) {
+    for (const pins of pinsBySpot(comp).values()) {
+      const byGroup = new Map<NetGroup, SchematicPin[]>();
+      for (const p of pins) {
+        const g = drawnGroup.get(pinKey(comp.ref, p.number));
+        if (g) byGroup.set(g, [...(byGroup.get(g) ?? []), p]);
+      }
+      for (const joined of byGroup.values()) {
+        if (joined.length < 2 || clashing.has(find(pinKey(comp.ref, joined[0].number)))) continue;
+        if (meantAsOne(joined, (p) => [...(declaredOf.get(pinKey(comp.ref, p.number)) ?? [])])) continue;
+        const at = pinWorldPosition(comp, joined[0]);
+        const numbers = joined.map((p) => p.number);
+        const conflict = {
+          what:
+            `Pins ${numbers.slice(0, -1).join(", ")} and ${numbers[numbers.length - 1]} of ${comp.ref} are connected together ` +
+            `at (${round2(at.x)}, ${round2(at.y)}): they share that spot on the sheet, and are neither in one net in \`nets\` nor of one name`,
+          fix: OWN_SPOT_FIX,
+        };
+        conflicts.push(conflict);
+        warnings.push(conflictWarning(conflict));
+      }
+    }
   }
 
   return { netByPin, nets, conflicts, warnings };
@@ -926,8 +989,8 @@ export const createSchematicSchema = {
               "Component pins. Optional when `part` (or `value`) names a part in " +
               "the database — pins are auto-resolved. Provide explicitly to override " +
               "the database or to define a part it doesn't cover. Without x and y, pins all " +
-              "sit at the part's own position: connect them with `nets`, because a wire or " +
-              "label there reaches all of them at once.",
+              "sit at the part's own position: connect them with `nets`. A wire or label " +
+              "there would short them, and place_components refuses that.",
             items: {
               type: "object" as const,
               properties: {
@@ -2519,7 +2582,7 @@ async function flattenSheet(sheet: SchematicSheet): Promise<FlatSheet> {
     const name = sheet.hierarchy?.sheets?.find((d) => d.body.components === body.components)?.name ?? "?";
     inSheet.set(
       name,
-      derived.conflicts.map((c) => ({ ...c, where: c.where.map((w) => `in sheet '${name}', ${w}`) })),
+      derived.conflicts.map((c) => ({ ...c, what: `In sheet '${name}': ${c.what}` })),
     );
     return derived.nets;
   });
@@ -2724,7 +2787,7 @@ async function schematicSummary(
   // visible immediately instead of after placement.
   const derived = await deriveNets(flat.sheet);
   warnings.push(
-    ...flat.conflicts.map((c) => `Nets ${conflictText(c)}. place_components will refuse this schematic. ${SAME_NET_HINT}`),
+    ...flat.conflicts.map(conflictWarning),
     ...derived.warnings,
   );
   const netsPreview: Record<string, string[]> = {};
@@ -3034,8 +3097,8 @@ export async function placeComponents(args: Record<string, unknown>) {
   const conflicts = [...flat.conflicts, ...derived.conflicts];
   if (conflicts.length > 0) {
     return ecadError(
-      `place_components REFUSED: nets that the schematic declares apart would be shorted on the board. ${conflicts.map(conflictText).join(". ")}. ` +
-        `Nothing was placed or changed. ${SAME_NET_HINT}`,
+      `place_components REFUSED: pads would be shorted on the board. ${conflictText(conflicts)}` +
+        `Nothing was placed or changed. ${conflictFix(conflicts)}`,
     );
   }
   const netByPin = derived.netByPin;
@@ -6000,9 +6063,9 @@ export async function runErc(args: Record<string, unknown>) {
     }
   }
 
-  // Nets declared apart that are one net: place_components refuses these.
+  // Shorts in the schematic: place_components refuses these.
   for (const c of [...flat.conflicts, ...derived.conflicts]) {
-    violations.push({ severity: "Error", message: `Nets ${conflictText(c)}` });
+    violations.push({ severity: "Error", message: c.what });
   }
 
   // Kernel ERC: pin-type conflicts (output driving output) and floating power
@@ -6539,8 +6602,8 @@ async function writeCheckedSchematic<T>(
     return {
       ok: false,
       error: ecadError(
-        `export_kicad REFUSED: the schematic declares nets apart that are joined. ${conflicts.map(conflictText).join(". ")}. ` +
-          `No files were written. ${SAME_NET_HINT}`,
+        `export_kicad REFUSED: the schematic has a short. ${conflictText(conflicts)}` +
+          `No files were written. ${conflictFix(conflicts)}`,
       ),
     };
   }
