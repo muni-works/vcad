@@ -735,6 +735,8 @@ fn photoreal_options(cli: &Cli) -> vcad_render::photoreal::PhotorealOptions {
         orthographic: cli.ortho,
         aperture_frac: cli.aperture,
         focus_dist: cli.focus_dist,
+        camera_distance: None,
+        camera_target: None,
         backdrop: match cli.backdrop {
             BackdropArg::Studio => Backdrop::Studio,
             BackdropArg::Shadow => Backdrop::ShadowCatcher,

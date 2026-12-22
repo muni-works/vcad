@@ -341,6 +341,16 @@ vcad render bracket.vcad hero.png --width 3840 --height 2160 --azimuth 30 --elev
 vcad render bracket.vcad thumb.png --width 512 --height 512 --background transparent
 ```
 
+With `--photoreal` (path tracing), `--azimuth`, `--elevation`, `--distance`,
+`--width` and `--height` apply too, and `--target X,Y,Z` sets the look-at point
+in mm. Combinations that can't both apply are errors:
+
+- `--photoreal` with `--background` or `--up y`
+- `--distance` with `--fill`
+- `--width` or `--height` with `--size`
+- `--azimuth` or `--elevation` with `--preset` or `--camera`
+- `--target` with `--focus-part`
+
 ## vcad slice
 
 Slice a document for 3D printing, producing G-code or 3MF output.
