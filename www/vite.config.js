@@ -94,7 +94,7 @@ export default defineConfig({
       input: {
         main: page("./index.html"),
         design: page("./design/index.html"),
-        prove: page("./prove/index.html"),
+        // ./prove is parked: not built, and /prove redirects home (public/_redirects)
         agents: page("./agents/index.html"),
         kernel: page("./kernel/index.html"),
       },

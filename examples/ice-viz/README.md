@@ -6,7 +6,7 @@ tools: Lattice iCE40UP5K-SG48 with an RP2040 as on-board USB-C programmer
 control — drag-and-drop UF2 programming, no external programmer), a 14-pin
 header matching the common 2.8" ILI9341 SPI display breakout (+ XPT2046
 touch), SWD header, and 8 spare FPGA IOs. 46×40.5 mm 2-layer (GND pour on the
-back, 3V3 pour on the front), JLCPCB-compatible rules, DRC-clean.
+back, 3V3 pour on the front), JLCPCB-compatible rules.
 
 ![top view](board-top.png)
 
