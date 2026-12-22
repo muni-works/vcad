@@ -894,7 +894,7 @@ impl App {
     pub fn export_stl(&self, path: &PathBuf) -> Result<()> {
         let mut combined_verts = Vec::new();
         let mut combined_idxs = Vec::new();
-        for mesh in &self.meshes {
+        for mesh in &evaluate_document(&self.document)? {
             let base_idx = (combined_verts.len() / 3) as u32;
             combined_verts.extend_from_slice(&mesh.vertices);
             for idx in &mesh.indices {
@@ -942,7 +942,9 @@ impl App {
 
     /// Evaluate the document to get meshes.
     pub fn evaluate(&mut self) -> Result<()> {
-        self.meshes = evaluate_document(&self.document)?;
+        // A part that failed is empty here, so the document stays editable;
+        // the exports refuse it.
+        self.meshes = scene_meshes(&self.document, evaluate_scene(&self.document)?);
         self.render_dirty = true;
         Ok(())
     }
@@ -1298,8 +1300,14 @@ impl App {
 /// `vcad_eval::evaluate_document`.)
 pub fn evaluate_document(doc: &Document) -> Result<Vec<EvaluatedMesh>> {
     let scene = evaluate_scene(doc)?;
+    vcad_eval::checked::refuse_uneven_scale(doc, &scene).map_err(anyhow::Error::msg)?;
+    Ok(scene_meshes(doc, scene))
+}
+
+/// Every mesh of an evaluated scene: root parts, then placed instances.
+fn scene_meshes(doc: &Document, scene: vcad_eval::EvaluatedScene) -> Vec<EvaluatedMesh> {
     let placed = placed_instance_meshes(doc, &scene);
-    Ok(scene
+    scene
         .parts
         .into_iter()
         .map(|p| p.mesh)
@@ -1308,7 +1316,7 @@ pub fn evaluate_document(doc: &Document) -> Result<Vec<EvaluatedMesh>> {
             vertices: m.positions,
             indices: m.indices,
         })
-        .collect())
+        .collect()
 }
 
 pub use vcad_eval::placed_instance_meshes;
@@ -1330,7 +1338,7 @@ pub fn evaluate_scene(doc: &Document) -> Result<vcad_eval::EvaluatedScene> {
         ..Default::default()
     };
     let scene = vcad_eval::timings::stage("evaluate geometry", || {
-        vcad_eval::evaluate_document_with_sheet_metal(doc, &opts)
+        vcad_eval::checked::evaluate_document_with_sheet_metal(doc, &opts)
     })
     .map_err(|e| anyhow::anyhow!("{}", e))?;
     vcad_eval::timings::record_eval(scene.timing.as_ref());
@@ -1417,7 +1425,7 @@ pub fn evaluate_document_timed(
         on_root: None,
         on_root_ready: None,
     };
-    let scene = vcad_eval::evaluate_document_with_sheet_metal(doc, &opts)
+    let scene = vcad_eval::checked::evaluate_document_with_sheet_metal(doc, &opts)
         .map_err(|e| anyhow::anyhow!("{}", e))?;
     warn_root_failures(&scene);
     report_cache(cache.as_deref());
@@ -1607,7 +1615,7 @@ fn render_raytrace(app: &App, buffer: &mut RenderBuffer) {
     for entry in &app.document.roots {
         let mut cache = std::collections::HashMap::new();
         if let Ok(Some(solid)) =
-            vcad_eval::evaluate_node(entry.root, &app.document.nodes, &mut cache)
+            vcad_eval::checked::evaluate_node(entry.root, &app.document.nodes, &mut cache)
         {
             if let Some(brep) = solid.brep() {
                 solids.push(Arc::new(brep.clone()));

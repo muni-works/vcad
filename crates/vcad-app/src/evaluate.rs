@@ -140,7 +140,11 @@ fn evaluate_node(doc: &Document, node_id: NodeId) -> Result<Option<Solid>> {
         }
         CsgOp::Scale { child, factor } => {
             let c = evaluate_node(doc, *child)?;
-            c.map(|s| s.scale(factor.x, factor.y, factor.z))
+            let t = vcad_kernel_math::Transform::scale(factor.x, factor.y, factor.z);
+            if let Some(why) = c.as_ref().and_then(|s| s.uneven_scale(&t)) {
+                anyhow::bail!("node {child} can't be scaled like this: {why}");
+            }
+            c.map(|s| s.apply_transform(&t))
         }
         CsgOp::LinearPattern {
             child,

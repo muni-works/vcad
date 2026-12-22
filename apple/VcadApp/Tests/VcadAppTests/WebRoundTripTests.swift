@@ -1,8 +1,10 @@
 import XCTest
 @testable import VcadApp
 
-/// Parity gate: the web app's own example documents (exported verbatim from
-/// packages/app/src/data/examples/*.vcad.ts into Tests/Fixtures/web-examples)
+/// Parity gate: the web app's own example documents (exported from
+/// packages/app/src/data/examples/*.vcad.ts into Tests/Fixtures/web-examples;
+/// container and mascot are the older versions with unevenly scaled round
+/// parts, kept as documents that open with an error on those parts)
 /// open natively, survive an edit + undo + save + reopen with their geometry
 /// trees unchanged, and an edit that is kept persists through the file.
 @MainActor

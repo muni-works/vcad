@@ -90,7 +90,7 @@ use vcad_kernel_tessellate::TessellationParams;
 use web_time::Instant;
 
 use crate::cache::MemoryMeshCache;
-use crate::evaluate::{evaluate_document, evaluate_document_incremental};
+use crate::checked::{evaluate_document, evaluate_document_incremental};
 use crate::incremental::IncrementalCache;
 use crate::{EvalOptions, EvaluatedScene};
 

@@ -91,6 +91,25 @@ impl Drop for FoldGuard {
     }
 }
 
+thread_local! {
+    /// Refuse a scale that gives a round face the wrong shape. Off for the
+    /// plain functions here, on for everything in [`crate::checked`].
+    static REFUSE_UNEVEN_SCALE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII guard behind [`crate::checked`] (panic-safe — restored on drop).
+pub(crate) struct RefuseUnevenScaleGuard(bool);
+impl RefuseUnevenScaleGuard {
+    pub(crate) fn enable() -> Self {
+        RefuseUnevenScaleGuard(REFUSE_UNEVEN_SCALE.with(|f| f.replace(true)))
+    }
+}
+impl Drop for RefuseUnevenScaleGuard {
+    fn drop(&mut self) {
+        REFUSE_UNEVEN_SCALE.with(|f| f.set(self.0));
+    }
+}
+
 /// Like [`evaluate_document`], but foundation-tier sheet-metal ops fold to real
 /// BRep solids (the kernel-direct path used by the native app). The default
 /// [`evaluate_document`] leaves them empty so the web/MCP engine's sheet-metal
@@ -108,6 +127,9 @@ pub fn evaluate_document_with_sheet_metal(
 /// If the document declares `parameters` or `bindings`, the pre-pass
 /// [`crate::resolve::resolve_document_cloned`] is invoked to produce a
 /// concretized copy before the kernel walk begins.
+///
+/// Round shapes scaled by different amounts per direction come out wrong
+/// here; use [`crate::checked`], which returns an error for them.
 pub fn evaluate_document(
     doc: &Document,
     options: &EvalOptions,
@@ -190,7 +212,8 @@ fn evaluate_inner(
             &doc.nodes,
             (u64::from(segments)
                 | (u64::from(fold) << 32)
-                | (u64::from(DISPLAY_PREVIEW.with(|p| p.get())) << 33))
+                | (u64::from(DISPLAY_PREVIEW.with(|p| p.get())) << 33)
+                | (u64::from(REFUSE_UNEVEN_SCALE.with(|r| r.get())) << 34))
                 ^ chord.to_bits().rotate_left(17),
         )
     });
@@ -912,6 +935,9 @@ pub struct RootSolid {
 /// Unlike [`evaluate_document`] this never tessellates, so the result is
 /// suitable for exact exports such as STEP. Roots that evaluate to no
 /// geometry (e.g. `ImportedMesh` chains) are skipped.
+///
+/// Round shapes scaled by different amounts per direction come out wrong
+/// here; use [`crate::checked`], which returns an error for them.
 pub fn evaluate_root_solids(doc: &Document) -> Result<Vec<RootSolid>, EvalError> {
     // Resolve parameters + bindings, mirroring evaluate_document.
     let resolved_owned;
@@ -1127,6 +1153,7 @@ impl Prepass {
         let fold = FOLD_SHEET_METAL.with(|f| f.get());
         let chord = DISPLAY_CHORD_TOL.with(|t| t.get());
         let preview = DISPLAY_PREVIEW.with(|t| t.get());
+        let refuse = REFUSE_UNEVEN_SCALE.with(|t| t.get());
         let workers = rayon::current_num_threads().clamp(1, roots.len());
         for _ in 0..workers {
             let (tx, next, cancel) = (tx.clone(), next.clone(), cancel.clone());
@@ -1134,6 +1161,7 @@ impl Prepass {
                 let prev_fold = FOLD_SHEET_METAL.with(|f| f.replace(fold));
                 let prev_chord = DISPLAY_CHORD_TOL.with(|t| t.replace(chord));
                 let prev_preview = DISPLAY_PREVIEW.with(|t| t.replace(preview));
+                let prev_refuse = REFUSE_UNEVEN_SCALE.with(|t| t.replace(refuse));
                 while !cancel.load(Ordering::Relaxed) {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&root) = roots.get(i) else { break };
@@ -1148,6 +1176,7 @@ impl Prepass {
                 FOLD_SHEET_METAL.with(|f| f.set(prev_fold));
                 DISPLAY_CHORD_TOL.with(|t| t.set(prev_chord));
                 DISPLAY_PREVIEW.with(|t| t.set(prev_preview));
+                REFUSE_UNEVEN_SCALE.with(|t| t.set(prev_refuse));
             });
         }
         Self {
@@ -1443,6 +1472,14 @@ fn evaluate_op_timed(
             // to avoid cloning the BRep once per transform node.
             let (composed, inner_child) = collect_transform_chain(op, nodes);
             let c = eval_child(inner_child, cache)?;
+            if let (true, Some(s)) = (REFUSE_UNEVEN_SCALE.with(|r| r.get()), &c) {
+                if let Some(why) = s.uneven_scale(&composed) {
+                    return Err(EvalError::UnevenScale {
+                        part: chain_name(op, nodes),
+                        why,
+                    });
+                }
+            }
             Ok(c.map(|s| s.apply_transform(&composed)))
         }
 
@@ -2394,6 +2431,28 @@ fn collect_transform_chain(
                 }
             }
             _ => unreachable!("collect_transform_chain called with non-transform op"),
+        }
+    }
+}
+
+/// What to call the part a transform chain scales: the nearest name at or
+/// below `op`, else the node under the chain.
+fn chain_name(op: &CsgOp, nodes: &HashMap<NodeId, vcad_ir::Node>) -> String {
+    let mut op = op;
+    loop {
+        let (CsgOp::Translate { child, .. }
+        | CsgOp::Rotate { child, .. }
+        | CsgOp::Scale { child, .. }) = op
+        else {
+            return "part".to_string();
+        };
+        match nodes.get(child) {
+            Some(n) if n.name.is_some() => {
+                return format!("'{}'", n.name.as_deref().unwrap_or_default())
+            }
+            Some(n) if is_transform_op(&n.op) => op = &n.op,
+            Some(n) => return format!("node {child} ({})", op_name(&n.op)),
+            None => return format!("node {child}"),
         }
     }
 }

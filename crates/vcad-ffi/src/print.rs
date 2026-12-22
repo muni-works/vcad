@@ -150,6 +150,7 @@ fn printer_params(p: &PrinterProfile) -> vcad_slicer::smart_defaults::PrinterPar
 /// and centred on it.
 pub(crate) fn bed_mesh(doc: &Document, bed: Option<(f64, f64)>) -> Result<TriangleMesh, String> {
     let scene = evaluate(doc)?;
+    vcad_eval::checked::refuse_uneven_scale(doc, &scene)?;
     let mut vertices: Vec<f32> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     for part in &scene.parts {
@@ -229,6 +230,7 @@ fn analyze(doc: &Document, req: &Value) -> Result<Value, String> {
     let settings = settings_of(req)?;
     let scene = evaluate(doc)?;
     let index = req.get("part").and_then(Value::as_u64).unwrap_or(0) as usize;
+    crate::analysis::part_built(doc, &scene, index)?;
     let part = scene
         .parts
         .get(index)

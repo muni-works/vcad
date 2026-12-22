@@ -215,8 +215,9 @@ pub fn check_joint_range(
 
     let targets = select_joints(&joints, &options.joints)?;
 
-    let scene = vcad_eval::evaluate_document(&zeroed, &vcad_eval::EvalOptions::default())
+    let scene = vcad_eval::checked::evaluate_document(&zeroed, &vcad_eval::EvalOptions::default())
         .map_err(|e| JointRangeError::Eval(format!("{e:?}")))?;
+    vcad_eval::checked::refuse_uneven_scale(&zeroed, &scene).map_err(JointRangeError::Eval)?;
     let instances = scene.instances.unwrap_or_default();
     let ids: Vec<String> = instances.iter().map(|i| i.instance_id.clone()).collect();
     let local: Vec<LocalMesh> = instances

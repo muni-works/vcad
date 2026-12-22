@@ -1683,11 +1683,18 @@ impl Solid {
     }
 
     /// Scale the solid by (x, y, z).
+    ///
+    /// Throws when that would give a round face the wrong shape (a sphere
+    /// scaled by different amounts in different directions).
     #[wasm_bindgen(js_name = scale)]
-    pub fn scale(&self, x: f64, y: f64, z: f64) -> Solid {
-        Solid {
-            inner: self.inner.scale(x, y, z),
+    pub fn scale(&self, x: f64, y: f64, z: f64) -> Result<Solid, JsError> {
+        let t = vcad_kernel_math::Transform::scale(x, y, z);
+        if let Some(why) = self.inner.uneven_scale(&t) {
+            return Err(JsError::new(&format!("can't be scaled like this: {why}")));
         }
+        Ok(Solid {
+            inner: self.inner.apply_transform(&t),
+        })
     }
 
     // =========================================================================
@@ -4959,7 +4966,7 @@ fn evaluate_node(doc: &vcad_ir::Document, node_id: vcad_ir::NodeId) -> Result<So
 
         vcad_ir::CsgOp::Scale { child, factor } => {
             let c = evaluate_node(doc, *child)?;
-            Ok(c.scale(factor.x, factor.y, factor.z))
+            c.scale(factor.x, factor.y, factor.z)
         }
 
         vcad_ir::CsgOp::Mirror {
@@ -7472,8 +7479,8 @@ pub(crate) fn evaluate_parsed(
     };
 
     let mut scene = match incremental {
-        Some(cache) => vcad_eval::evaluate::evaluate_document_incremental(doc, &options, cache),
-        None => vcad_eval::evaluate_document(doc, &options),
+        Some(cache) => vcad_eval::checked::evaluate_document_incremental(doc, &options, cache),
+        None => vcad_eval::checked::evaluate_document(doc, &options),
     }
     .map_err(|e| JsError::new(&format!("Evaluation error: {}", e)))?;
 
@@ -7523,7 +7530,7 @@ pub fn document_to_step_buffer(doc_json: &str) -> Result<Vec<u8>, JsError> {
     let doc: vcad_ir::Document = serde_json::from_str(doc_json)
         .map_err(|e| JsError::new(&format!("Failed to parse document: {}", e)))?;
 
-    let roots = vcad_eval::evaluate_root_solids(&doc)
+    let roots = vcad_eval::checked::evaluate_root_solids(&doc)
         .map_err(|e| JsError::new(&format!("Evaluation error: {}", e)))?;
     if roots.is_empty() {
         return Err(JsError::new(
@@ -7592,7 +7599,7 @@ pub fn inspect_document_faces(doc_json: &str) -> Result<String, JsError> {
     let doc: vcad_ir::Document = serde_json::from_str(doc_json)
         .map_err(|e| JsError::new(&format!("Failed to parse document: {}", e)))?;
 
-    let roots = vcad_eval::evaluate_root_solids(&doc)
+    let roots = vcad_eval::checked::evaluate_root_solids(&doc)
         .map_err(|e| JsError::new(&format!("Evaluation error: {}", e)))?;
 
     let parts: Vec<serde_json::Value> = roots

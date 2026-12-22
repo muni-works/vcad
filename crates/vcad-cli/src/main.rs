@@ -3238,6 +3238,7 @@ fn write_glb(doc: &vcad_ir::Document, output: &PathBuf) -> Result<usize> {
     use vcad_kernel_export::{build_glb, GlbMeshSpec, GlbSpec};
 
     let scene = crate::app::evaluate_scene(doc)?;
+    vcad_eval::checked::refuse_uneven_scale(doc, &scene).map_err(anyhow::Error::msg)?;
 
     let mut f32_data: Vec<f32> = Vec::new();
     let mut u32_data: Vec<u32> = Vec::new();
@@ -3366,7 +3367,7 @@ fn write_step_strict(
     // Evaluate the document through the kernel: booleans, transforms,
     // fillets, sweeps etc. all preserve BRep, so the result serializes to
     // AP214 with true analytic faces.
-    let roots = vcad_eval::evaluate_root_solids(doc)
+    let roots = vcad_eval::checked::evaluate_root_solids(doc)
         .map_err(|e| anyhow::anyhow!("failed to evaluate document: {e}"))?;
 
     if roots.is_empty() {
@@ -5868,6 +5869,32 @@ mod tests {
             u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize,
             bytes.len()
         );
+    }
+
+    /// Every file the CLI writes stops on an unevenly scaled ball, even next
+    /// to a good part, and leaves nothing behind.
+    #[test]
+    fn exports_refuse_an_unevenly_scaled_ball() {
+        let dir = std::env::temp_dir().join(format!("vcad-cli-uneven-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (scale, ok) in [("1 1 2", false), ("2 2 2", true)] {
+            let input = dir.join("in.loon");
+            let src = format!(
+                "[root [cube 5 5 5] \"steel\"]\n[root [scale {scale} [sphere 10]] \"steel\"]"
+            );
+            std::fs::write(&input, src).unwrap();
+            for ext in ["stl", "glb", "step"] {
+                let out = dir.join(format!("out.{ext}"));
+                let r = super::export_file(&input, &out, false, &[]);
+                assert_eq!(r.is_ok(), ok, "{ext} {scale}: {r:?}");
+                assert_eq!(out.exists(), ok, "{ext} {scale}");
+                if let Err(e) = r {
+                    let e = format!("{e:#}");
+                    assert!(e.contains("can't be scaled like this"), "{ext}: {e}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

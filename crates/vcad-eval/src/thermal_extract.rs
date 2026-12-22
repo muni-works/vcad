@@ -70,7 +70,8 @@ use vcad_kernel_thermal::spec::{
     ThermalSpec,
 };
 
-use crate::{evaluate_document, EvalError, EvalOptions, EvaluatedMesh, EvaluatedScene};
+use crate::checked::evaluate_document;
+use crate::{EvalError, EvalOptions, EvaluatedMesh, EvaluatedScene};
 
 /// Sub-columns per voxel column, per axis (4 × 4 = 16 rays per column).
 const SUB: usize = 4;

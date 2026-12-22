@@ -402,6 +402,7 @@ pub fn prepare(
     req: &SolveReq,
 ) -> Result<(fea::spec::FeaSpec, TriangleMesh, SolveResultHead), String> {
     let scene = evaluate(doc)?;
+    crate::analysis::part_built(doc, &scene, req.part_index)?;
     let roots = part_roots(doc, &scene);
     let part = scene.parts.get(req.part_index).ok_or_else(|| {
         format!(

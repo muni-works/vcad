@@ -289,8 +289,15 @@ pub(crate) fn evaluate(doc: &Document) -> Result<vcad_eval::EvaluatedScene, Tool
         skip_clash_detection: true,
         ..Default::default()
     };
-    vcad_eval::evaluate_document(doc, &opts)
+    vcad_eval::checked::evaluate_document(doc, &opts)
         .map_err(|e| ToolError::InvalidArgs(format!("evaluation failed: {e}")))
+}
+
+/// [`evaluate`] for a file: an unevenly scaled part is an error, not a gap.
+fn evaluate_whole(doc: &Document) -> Result<vcad_eval::EvaluatedScene, ToolError> {
+    let scene = evaluate(doc)?;
+    vcad_eval::checked::refuse_uneven_scale(doc, &scene).map_err(ToolError::InvalidArgs)?;
+    Ok(scene)
 }
 
 /// All evaluated triangle soups (root parts + placed instances).
@@ -895,12 +902,12 @@ pub fn core_tools(info: InfoSource) -> Vec<ToolDef> {
                     "vcad" => serde_json::to_vec(&doc)
                         .map_err(|e| ToolError::InvalidArgs(e.to_string()))?,
                     "3mf" => {
-                        let scene = evaluate(&doc)?;
+                        let scene = evaluate_whole(&doc)?;
                         threemf_bytes(&meshes(&doc, &scene))
                             .map_err(|e| ToolError::InvalidArgs(format!("3mf: {e}")))?
                     }
                     _ => {
-                        let scene = evaluate(&doc)?;
+                        let scene = evaluate_whole(&doc)?;
                         stl_bytes(&meshes(&doc, &scene))
                     }
                 };

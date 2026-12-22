@@ -85,6 +85,9 @@ pub mod sheet_fold;
 pub mod sheet_json;
 pub use sheet_fold::folded_sheet_solid;
 
+mod uneven_scale;
+pub use uneven_scale::{UnevenScale, MAX_SHAPE_ERROR_MM};
+
 mod sweep_rotate;
 pub use sweep_rotate::{DEFAULT_COVER_MM, DEFAULT_SAG_MM, MAX_SWEEP_SAMPLES};
 

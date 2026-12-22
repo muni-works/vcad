@@ -85,7 +85,8 @@ pub mod sheet;
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use vcad_eval::{evaluate_document_with_sheet_metal, EvalOptions};
+use vcad_eval::checked::evaluate_document_with_sheet_metal;
+use vcad_eval::EvalOptions;
 use vcad_ir::file_io::parse_vcad_file;
 use vcad_kernel::vcad_kernel_math::Transform;
 use vcad_kernel::Solid;
@@ -1003,7 +1004,7 @@ fn place_part(
     fallback: Option<vcad_ir::Transform3D>,
 ) -> SceneSolid {
     let placed = match world.get(&part.instance_id).cloned().or(fallback) {
-        Some(t) => part.solid.apply_transform(&transform3d_to_kernel(&t)),
+        Some(t) => part.solid.place(&transform3d_to_kernel(&t)),
         None => part.solid,
     };
     SceneSolid {
@@ -1074,7 +1075,7 @@ fn place_parts_cached(
             }
             let local = match part.stand_in {
                 true => catch_unwind(AssertUnwindSafe(|| {
-                    vcad_eval::evaluate_node(part.def_root, &doc.nodes, &mut node_cache)
+                    vcad_eval::checked::evaluate_node(part.def_root, &doc.nodes, &mut node_cache)
                 }))
                 .ok()
                 .and_then(Result::ok)
@@ -1085,7 +1086,7 @@ fn place_parts_cached(
                 false => part.solid.clone(),
             };
             let placed = match &transform {
-                Some(t) => local.apply_transform(&transform3d_to_kernel(t)),
+                Some(t) => local.place(&transform3d_to_kernel(t)),
                 None => local,
             };
             // A known-wrong solid is never cached: a hit carries no
@@ -1433,7 +1434,7 @@ fn evaluate_assembly_instances(
                     }
                 }
                 let brep = catch_unwind(AssertUnwindSafe(|| {
-                    vcad_eval::evaluate_node(def.root, &doc.nodes, &mut cache)
+                    vcad_eval::checked::evaluate_node(def.root, &doc.nodes, &mut cache)
                         .map_err(|e| e.to_string())
                 }))
                 .unwrap_or_else(|_| Err("evaluation panicked".to_string()));

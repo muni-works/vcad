@@ -1176,7 +1176,7 @@ pub fn render_drafting_animation(
         let mut frame_names: Vec<Option<String>> = names[..n_static].to_vec();
         for (k, (s, t)) in part_solids.iter().zip(pose).enumerate() {
             if vis[k] {
-                frame_solids.push(s.apply_transform(t));
+                frame_solids.push(s.place(t));
                 frame_tints.push(tints[n_static + k]);
                 frame_names.push(names[n_static + k].clone());
             }
@@ -1339,7 +1339,7 @@ pub fn render_raytrace_animation(
                 .zip(vis)
                 .filter(|(_, on)| **on)
                 .map(|((s, t), _)| crate::SceneSolid {
-                    solid: s.solid.apply_transform(t),
+                    solid: s.solid.place(t),
                     tint: s.tint,
                     material: s.material.clone(),
                     name: s.name.clone(),

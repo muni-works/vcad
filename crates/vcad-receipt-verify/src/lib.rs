@@ -191,7 +191,9 @@ pub fn verify(doc: &vcad_ir::Document) -> Result<ReceiptReport, String> {
     // when a document actually has one.
     let fit_scene = if specs.iter().any(|s| s.is_fit()) {
         Some(
-            vcad_eval::evaluate_document(doc, &fit_eval_options())
+            vcad_eval::checked::evaluate_document(doc, &fit_eval_options())
+                .map_err(|e| e.to_string())
+                .and_then(|s| vcad_eval::checked::refuse_uneven_scale(doc, &s).map(|()| s))
                 .map_err(|e| format!("evaluation for fit assertions failed: {e}")),
         )
     } else {

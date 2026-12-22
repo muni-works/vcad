@@ -19,6 +19,7 @@
 pub mod antenna_extract;
 pub mod cache;
 pub mod cavity_extract;
+pub mod checked;
 pub mod convert;
 pub mod diff;
 pub mod empty_difference;
@@ -250,6 +251,16 @@ pub enum EvalError {
     /// Loft operation failed.
     #[error("loft error: {0}")]
     Loft(vcad_kernel_sweep::LoftError),
+
+    /// A scale would give a round face the wrong shape. Only the functions
+    /// in [`checked`] report this.
+    #[error("{part} can't be scaled like this: {why}")]
+    UnevenScale {
+        /// The scaled part, by name where it has one.
+        part: String,
+        /// The face that can't follow, and what to do instead.
+        why: vcad_kernel::UnevenScale,
+    },
 
     /// Unknown font name.
     #[error("unknown font: {0}")]

@@ -17,7 +17,8 @@
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use vcad_eval::{evaluate_document, EvalOptions};
+use vcad_eval::checked::evaluate_document;
+use vcad_eval::EvalOptions;
 use vcad_ir::Document;
 use vcad_kernel::vcad_kernel_stocksim::{verify_stock_against_mesh, Stock, VerifyOptions};
 use vcad_kernel_cam::post::{GrblPost, PostProcessor};
@@ -209,6 +210,7 @@ fn check_backend(b: &dyn MachineBackend) -> Result<(), JobError> {
 
 fn doc_mesh(doc: &Document) -> Result<(Vec<f32>, Vec<u32>), String> {
     let scene = evaluate_document(doc, &EvalOptions::default()).map_err(|e| e.to_string())?;
+    vcad_eval::checked::refuse_uneven_scale(doc, &scene)?;
     let mut v: Vec<f32> = Vec::new();
     let mut idx: Vec<u32> = Vec::new();
     for part in &scene.parts {

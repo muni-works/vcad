@@ -385,7 +385,7 @@ pub fn evaluation_errors(doc: &DocumentApi) -> String {
     let mut out = String::new();
     for p in &state.parts {
         let mut cache = std::collections::HashMap::new();
-        let why = match vcad_eval::evaluate::evaluate_node(
+        let why = match vcad_eval::checked::evaluate_node(
             p.root_node_id(),
             &state.document.nodes,
             &mut cache,
@@ -499,11 +499,10 @@ fn inspect(id: &str, doc: &DocumentApi) -> Result<String, CommandError> {
             }
         })?;
     let mut cache = std::collections::HashMap::new();
-    let solid =
-        vcad_eval::evaluate::evaluate_node(part.root_node_id(), &resolved.nodes, &mut cache)
-            .map_err(|e| CommandError::Invalid {
-                message: format!("part {id} could not be evaluated: {e}"),
-            })?;
+    let solid = vcad_eval::checked::evaluate_node(part.root_node_id(), &resolved.nodes, &mut cache)
+        .map_err(|e| CommandError::Invalid {
+            message: format!("part {id} could not be evaluated: {e}"),
+        })?;
     let Some(solid) = solid else {
         return Ok(format!("{id}: empty (no volume)"));
     };

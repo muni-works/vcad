@@ -66,6 +66,7 @@ pub(crate) fn call(req: &Value) -> Result<String, String> {
 pub(crate) fn flatten(doc: &vcad_ir::Document, req: &Value) -> Result<Value, String> {
     let scene = evaluate(doc)?;
     let index = req.get("part").and_then(Value::as_u64).unwrap_or(0) as usize;
+    crate::analysis::part_built(doc, &scene, index)?;
     let part = scene.parts.get(index).ok_or_else(|| {
         format!(
             "flatten: part {index} out of range ({} parts)",

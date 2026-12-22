@@ -56,8 +56,9 @@ pub(crate) fn named_meshes(doc: &Document) -> Result<Vec<(String, EvaluatedMesh)
         mesh_segments: 0,
         ..Default::default()
     };
-    let scene = vcad_eval::evaluate_document_with_sheet_metal(doc, &opts)
+    let scene = vcad_eval::checked::evaluate_document_with_sheet_metal(doc, &opts)
         .map_err(|e| format!("evaluate: {e}"))?;
+    vcad_eval::checked::refuse_uneven_scale(doc, &scene)?;
     let placed = vcad_eval::placed_instance_meshes(doc, &scene);
     // In an assembly the instances replace their part definitions' roots
     // (what the viewport and clearance draw). Exporting both left a second,
@@ -179,6 +180,7 @@ fn assembly_step_roots(doc: &Document) -> Result<Option<Vec<vcad_eval::RootSolid
         return Ok(None);
     }
     let scene = vcad_receipt_verify::bodies::evaluate(doc)?;
+    vcad_eval::checked::refuse_uneven_scale(doc, &scene)?;
     Ok(Some(
         vcad_receipt_verify::bodies::keyed_bodies(doc, &scene)
             .into_iter()
@@ -202,7 +204,9 @@ fn assembly_step_roots(doc: &Document) -> Result<Option<Vec<vcad_eval::RootSolid
 pub fn export_step(doc: &Document) -> Result<(Vec<u8>, usize), String> {
     let roots = match assembly_step_roots(doc)? {
         Some(r) => r,
-        None => vcad_eval::evaluate_root_solids(doc).map_err(|e| format!("evaluate: {e}"))?,
+        None => {
+            vcad_eval::checked::evaluate_root_solids(doc).map_err(|e| format!("evaluate: {e}"))?
+        }
     };
     if roots.is_empty() {
         return Err("document has no geometry to export".into());
@@ -562,6 +566,44 @@ mod tests {
         assert!(text.starts_with("ISO-10303-21;"));
         assert!(text.contains("MANIFOLD_SOLID_BREP"));
         assert!(text.contains("Block"));
+    }
+
+    /// A good block and a ball scaled by (1, 1, `z`), the ball `visible`.
+    fn block_and_ball(z: f64, visible: bool) -> Document {
+        let json = format!(
+            r#"{{ "version": "0.1", "materials": {{}}, "part_materials": {{}},
+              "nodes": {{
+                "1": {{ "id": 1, "name": "Block", "op": {{ "type": "Cube", "size": {{ "x": 10, "y": 20, "z": 5 }} }} }},
+                "2": {{ "id": 2, "name": "Ball", "op": {{ "type": "Sphere", "radius": 10, "segments": 32 }} }},
+                "3": {{ "id": 3, "op": {{ "type": "Scale", "child": 2, "factor": {{ "x": 1, "y": 1, "z": {z} }} }} }}
+              }},
+              "roots": [{{ "root": 1, "material": "default" }},
+                        {{ "root": 3, "material": "default", "visible": {visible} }}] }}"#
+        );
+        load_document(&json, None).expect("fixture parses")
+    }
+
+    /// An unevenly scaled ball stops every file the app writes, even next to
+    /// a good part; evenly scaled or hidden it stops none.
+    #[test]
+    fn every_export_refuses_an_unevenly_scaled_ball() {
+        type Export = fn(&Document) -> Result<usize, String>;
+        let exports: [(&str, Export); 5] = [
+            ("stl", |d| export_stl(d, "t").map(|(_, n)| n)),
+            ("glb", |d| export_glb(d, "t").map(|(_, n)| n)),
+            ("step", |d| export_step(d).map(|(_, n)| n)),
+            ("drawing", |d| named_meshes(d).map(|m| m.len())),
+            ("print", |d| crate::print::bed_mesh(d, None).map(|_| 2)),
+        ];
+        for (name, export) in exports {
+            let e = export(&block_and_ball(2.0, true)).expect_err(name);
+            assert!(
+                e.contains("'Ball' can't be scaled like this"),
+                "{name}: {e}"
+            );
+            assert!(export(&block_and_ball(2.5, false)).is_ok(), "{name}");
+            assert_eq!(export(&block_and_ball(1.0, true)), Ok(2), "{name}");
+        }
     }
 
     /// A URDF-style assembly: one part def, its root ALSO listed as a scene

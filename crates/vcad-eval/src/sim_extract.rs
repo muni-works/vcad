@@ -54,7 +54,8 @@ use vcad_kernel_neutronics::spec::{
 use vcad_kernel_particle::spec::{DeviceSpec, ParamValue as PParam, RingSpec};
 use vcad_kernel_topo::{FaceId, Orientation};
 
-use crate::{evaluate_document, EvalError, EvalOptions, EvaluatedScene};
+use crate::checked::evaluate_document;
+use crate::{EvalError, EvalOptions, EvaluatedScene};
 
 pub mod em;
 pub mod tolerance;

@@ -507,6 +507,7 @@ pub extern "C" fn vcad_pcb_length_match(
 
 fn part_features(doc: &vcad_ir::Document, part: usize) -> Result<encl::EnclosureFeatures, String> {
     let scene = evaluate(doc)?;
+    crate::analysis::part_built(doc, &scene, part)?;
     let p = scene
         .parts
         .get(part)
