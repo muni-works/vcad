@@ -10095,9 +10095,14 @@ export function addZone(args: Record<string, unknown>) {
 // no way to take a bad pour, trace, or via back out, so one wrong add_zone
 // forced a full session rebuild (re-sending the large create_schematic), which
 // violates the "never re-send the document" contract. These remove a single
-// element by index (or by an unambiguous net/layer match) and report a compact
-// `changed` diff of what left the board, mirroring the other mutators. For a
-// "take back the very last thing I did" the `undo` tool is the broader hammer.
+// element and report a compact `changed` diff of what left the board, mirroring
+// the other mutators. For a "take back the very last thing I did" the `undo`
+// tool is the broader hammer.
+//
+// An index alone never picks the element: every delete moves the later ones
+// down by one, so a number from an earlier listing silently names other copper.
+// The call repeats what get_copper said about the element (net, place, layer)
+// and nothing is deleted unless all of it still holds.
 
 /** A removed (or, for undo, re-added) board element, for the `changed` diff.
  *  For `netTie` entries `net` is the joined nets as "A+B+C" (a tie has no
@@ -10116,9 +10121,33 @@ function elementLayer(kind: PcbElementChange["kind"], el: Zone | Trace | Via): s
   return kind === "via" ? undefined : (el as Zone | Trace).layer;
 }
 
+/** Where a board element is, as get_copper reports it and delete_* checks it:
+ *  a via's position, a trace's midpoint, the middle of a zone's bounding box. */
+function elementAt(kind: "zone" | "trace" | "via", el: Zone | Trace | Via): Vec2 {
+  const mid = (a: Vec2, b: Vec2): Vec2 => ({
+    x: round3((a.x + b.x) / 2),
+    y: round3((a.y + b.y) / 2),
+  });
+  if (kind === "via") return mid((el as Via).position, (el as Via).position);
+  if (kind === "trace") return mid((el as Trace).start, (el as Trace).end);
+  const box = copperElementBbox("zone", el);
+  return mid(box.min, box.max);
+}
+
+/** "net 'GND' on BCu at (12.5, 4)" */
+function describeElement(kind: "zone" | "trace" | "via", el: Zone | Trace | Via): string {
+  const at = elementAt(kind, el);
+  const layer =
+    kind === "via"
+      ? `${(el as Via).startLayer}-${(el as Via).endLayer}`
+      : (el as Zone | Trace).layer;
+  return `net '${el.net}' on ${layer} at (${at.x}, ${at.y})`;
+}
+
 /** Shared body for delete_zone / delete_trace / delete_via. Resolves the target
- *  element (by `index`, or by an unambiguous net[/layer] match), splices it out,
- *  and returns the standard result with a `changed: [{action:'removed', …}]`. */
+ *  element (by `index` plus the net, place and layer it must have, or by an
+ *  unambiguous net[/layer] match), splices it out, and returns the standard
+ *  result with a `changed: [{action:'removed', …}]`. */
 async function deletePcbElement(args: Record<string, unknown>, kind: "zone" | "trace" | "via") {
   const ctx = resolveDocInput(args);
   const pcb = getDocPcb(ctx.doc);
@@ -10139,7 +10168,8 @@ async function deletePcbElement(args: Record<string, unknown>, kind: "zone" | "t
 
   const wantNet = args.net != null ? String(args.net) : undefined;
   const wantLayer = args.layer != null ? String(args.layer) : undefined;
-  const hasIndex = typeof args.index === "number";
+  const wantLayers = Array.isArray(args.layers) ? args.layers.map(String) : undefined;
+  const hasIndex = args.index != null;
   const matchesFilter = (el: Zone | Trace | Via): boolean =>
     (wantNet === undefined || el.net === wantNet) &&
     (wantLayer === undefined || elementLayer(kind, el) === wantLayer);
@@ -10147,15 +10177,50 @@ async function deletePcbElement(args: Record<string, unknown>, kind: "zone" | "t
   let index: number;
   if (hasIndex) {
     index = args.index as number;
+    const listAgain =
+      `Nothing was deleted. Numbers move when copper is added or deleted: call get_copper ` +
+      `(kind '${kind}') again and use the number it gives now`;
     if (!Number.isInteger(index) || index < 0 || index >= coll.length) {
-      return fail(`index ${index} out of range — board has ${coll.length} ${plural} (0..${coll.length - 1})`);
+      return fail(
+        `there is no ${kind} number ${String(args.index)}: the board has ${coll.length} ${plural} ` +
+          `(0..${coll.length - 1}). ${listAgain}`,
+      );
     }
-    // When a net/layer is also given, it's a guard against deleting the wrong
-    // element — confirm the indexed element actually matches.
-    if (!matchesFilter(coll[index]!)) {
-      const el = coll[index]!;
-      const got = elementLayer(kind, el) ? `${el.net}/${elementLayer(kind, el)}` : el.net;
-      return fail(`${kind} at index ${index} is on ${got}, not the net/layer you specified`);
+    const at = args.at as Partial<Vec2> | null | undefined;
+    const hasAt = typeof at?.x === "number" && typeof at?.y === "number";
+    const el = coll[index]!;
+    // A through via needs no layers; stacked blind/micro vias share net and place.
+    const throughVia =
+      kind === "via" && (el as Via).startLayer === "FCu" && (el as Via).endLayer === "BCu";
+    const missing = [
+      ...(wantNet === undefined ? ["net"] : []),
+      ...(hasAt ? [] : ["at"]),
+      ...(kind !== "via" && wantLayer === undefined ? ["layer"] : []),
+      ...(kind === "via" && !throughVia && !wantLayers ? ["layers"] : []),
+    ];
+    if (missing.length > 0) {
+      return fail(
+        `\`index\` alone does not say which ${kind} you mean. Also pass ` +
+          `${missing.map((m) => `\`${m}\``).join(", ")} exactly as get_copper lists ` +
+          `${missing.length > 1 ? "them" : "it"} for that ${kind}. Number ${index} is now ` +
+          `${describeElement(kind, el)}. Nothing was deleted`,
+      );
+    }
+    const isIt = (e: Zone | Trace | Via): boolean => {
+      const p = elementAt(kind, e);
+      const layers = kind === "via" ? [(e as Via).startLayer, (e as Via).endLayer] : [];
+      return (
+        matchesFilter(e) &&
+        Math.abs(p.x - at!.x!) < 0.0015 &&
+        Math.abs(p.y - at!.y!) < 0.0015 &&
+        (kind !== "via" || !wantLayers || layers.join() === wantLayers.join())
+      );
+    };
+    if (!isIt(el)) {
+      return fail(
+        `${kind} number ${index} is now ${describeElement(kind, el)}, not the ${kind} you ` +
+          `described. ${listAgain}`,
+      );
     }
   } else if (wantNet !== undefined || wantLayer !== undefined) {
     const matches = coll.flatMap((el, i) => (matchesFilter(el) ? [i] : []));
@@ -10163,12 +10228,16 @@ async function deletePcbElement(args: Record<string, unknown>, kind: "zone" | "t
     if (matches.length === 0) return fail(`no ${kind} matches ${sel}`);
     if (matches.length > 1) {
       return fail(
-        `${matches.length} ${plural} match ${sel} (indices ${matches.join(", ")}) — pass \`index\` to pick one`,
+        `${matches.length} ${plural} match ${sel} — list them with get_copper and pass the \`index\`, ` +
+          `\`net\`, \`at\` and layer of the one to delete`,
       );
     }
     index = matches[0]!;
   } else {
-    return fail(`pass \`index\` (0..${coll.length - 1}) or a \`net\` to identify the ${kind} to delete`);
+    return fail(
+      `say which ${kind} to delete: \`index\`, \`net\`, \`at\` and layer from get_copper, or a \`net\` ` +
+        `that has only one ${kind}`,
+    );
   }
 
   // Removing copper can't create clearance faults, but it CAN sever a net
@@ -10186,6 +10255,10 @@ async function deletePcbElement(args: Record<string, unknown>, kind: "zone" | "t
         : boundsOfPoints([(target as Via).position], (target as Via).diameter / 2);
   const drcCap = await beginDrcDelta(pcb, bounds);
 
+  // The check above ran before an await, and another call may have moved the
+  // numbers since: remove the element that was checked, wherever it is now.
+  index = coll.indexOf(target);
+  if (index < 0) return fail(`that ${kind} was already deleted by another call`);
   const [removed] = coll.splice(index, 1);
   const change: PcbElementChange = {
     action: "removed",
@@ -10203,6 +10276,13 @@ async function deletePcbElement(args: Record<string, unknown>, kind: "zone" | "t
           success: true,
           deleted: change,
           [`${plural}_total`]: coll.length,
+          ...(index < coll.length
+            ? {
+                note:
+                  `${plural} after number ${index} have moved down by one: call get_copper again ` +
+                  `before deleting another by number`,
+              }
+            : {}),
           changed: [change],
           drc_delta: await drcCap.finish(),
           ...docResultPayload(ctx),
@@ -10217,13 +10297,27 @@ const deleteElementProps = {
   ...docInputProperties,
   index: {
     type: "number" as const,
-    description: "Zero-based position in the board's collection (the order add_* appended them).",
+    description:
+      "The element's number from get_copper. Never enough alone: pass its `net`, `at` and layer with it. Numbers move after every add or delete, so list again before the next one.",
   },
   net: {
     type: "string" as const,
     description:
-      "Net filter. With `index`, a guard (the indexed element must be on this net); without it, identifies the element when exactly one matches.",
+      "The element's net. Required with `index`; without it, identifies the element when exactly one matches.",
   },
+  at: {
+    type: "object" as const,
+    description:
+      "The element's `at` from get_copper, board-local mm. Required with `index`: if that number is now something else, nothing is deleted.",
+    properties: { x: { type: "number" as const }, y: { type: "number" as const } },
+    required: ["x", "y"],
+  },
+};
+
+const deleteLayerProp = {
+  type: "string" as const,
+  description:
+    "The element's copper layer (e.g. 'FCu', 'BCu'). Required with `index`; without it, narrows the `net` match.",
 };
 
 /** JSON Schema for delete_zone. */
@@ -10231,7 +10325,7 @@ export const deleteZoneSchema = {
   type: "object" as const,
   properties: {
     ...deleteElementProps,
-    layer: { type: "string" as const, description: "Copper-layer filter (e.g. 'FCu', 'BCu')." },
+    layer: deleteLayerProp,
   },
   required: ["document_id"],
 };
@@ -10247,7 +10341,7 @@ export const deleteTraceSchema = {
   type: "object" as const,
   properties: {
     ...deleteElementProps,
-    layer: { type: "string" as const, description: "Copper-layer filter (e.g. 'FCu', 'BCu')." },
+    layer: deleteLayerProp,
   },
   required: ["document_id"],
 };
@@ -10260,7 +10354,15 @@ export function deleteTrace(args: Record<string, unknown>) {
 /** JSON Schema for delete_via. */
 export const deleteViaSchema = {
   type: "object" as const,
-  properties: { ...deleteElementProps },
+  properties: {
+    ...deleteElementProps,
+    layers: {
+      type: "array" as const,
+      items: { type: "string" as const },
+      description:
+        "The via's `layers` from get_copper, [start, end]. Required with `index` for a via that does not go through the whole board.",
+    },
+  },
   required: ["document_id"],
 };
 
@@ -10274,11 +10376,12 @@ export function deleteVia(args: Record<string, unknown>) {
 // ============================================================================
 //
 // add_trace/add_via/add_zone write copper and delete_trace/delete_via/
-// delete_zone remove it by index — but nothing let an agent SEE what copper
+// delete_zone remove it — but nothing let an agent SEE what copper
 // exists: describe_pcb only aggregates counts, so finding "the trace shorting
 // GND to PHA near the star point" meant exporting the whole document. This is
 // the read companion: filter by layer/net/bbox/kind and get each element back
-// with the same `index` (per-collection, add order) the delete_* tools accept.
+// with the `index` (per-collection, add order), `net`, `at` and layer the
+// delete_* tools ask for.
 
 /** The queryable copper collections, in report order. */
 type CopperKind = "trace" | "traceArc" | "via" | "zone";
@@ -10393,8 +10496,8 @@ export const getCopperSchema = {
 /**
  * Query the board's routed copper — traces, trace arcs, vias, zones — with
  * optional layer/net/bbox/kind filters. Each element is returned with its
- * `kind` and `index`: the exact addressing delete_trace / delete_via /
- * delete_zone accept, so a query result can drive a surgical delete without
+ * `kind`, `index`, `net`, `at` and layer: the exact addressing delete_trace /
+ * delete_via / delete_zone ask for, so a query result can drive a surgical delete without
  * ever exporting the document. Read-only.
  */
 export function getCopper(args: Record<string, unknown>) {
@@ -10468,7 +10571,7 @@ export function getCopper(args: Record<string, unknown>) {
       case "trace": {
         const t = el as Trace;
         return {
-          kind, index, net: t.net, layer: t.layer,
+          kind, index, net: t.net, layer: t.layer, at: elementAt(kind, t),
           start: rv(t.start), end: rv(t.end), width: t.width,
           ...(t.source ? { source: t.source } : {}),
         };
@@ -10484,17 +10587,17 @@ export function getCopper(args: Record<string, unknown>) {
       case "via": {
         const v = el as Via;
         return {
-          kind, index, net: v.net, layers: [v.startLayer, v.endLayer],
+          kind, index, net: v.net, layers: [v.startLayer, v.endLayer], at: elementAt(kind, v),
           position: rv(v.position), diameter: v.diameter, drill: v.drill,
           ...(v.source ? { source: v.source } : {}),
         };
       }
       case "zone": {
         // A pour's outline can run to hundreds of vertices (board fills) —
-        // report its bbox + vertex count; the index is enough to delete it.
+        // report its bbox + vertex count.
         const z = el as Zone;
         return {
-          kind, index, net: z.net, layer: z.layer,
+          kind, index, net: z.net, layer: z.layer, at: elementAt(kind, z),
           bbox: rbox(copperElementBbox("zone", z)), vertices: z.outline.length,
           ...(z.holes && z.holes.length > 0 ? { holes: z.holes.length } : {}),
           clearance: z.clearance, priority: z.priority ?? 0,
@@ -16033,7 +16136,7 @@ export const toolDefs: ToolDef[] = [
     name: "delete_zone",
     pack: "ecad",
     description:
-      "Remove a copper pour from the board \u2014 the take-back for a bad add_zone, without rebuilding the session. Target by `index` (0-based, the add order) or by `net`/`layer` when exactly one zone matches. Returns a `changed` diff of what was removed. To undo the very last mutation of any kind, use `undo` instead. Mutates the session document. Verify-on-write: the result carries `drc_delta` \u2014 the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
+      "Remove a copper pour from the board \u2014 the take-back for a bad add_zone, without rebuilding the session. Target by the `index`, `net`, `at` and `layer` get_copper lists for it, or by `net`/`layer` when exactly one zone matches. Example: `{index: 0, net: \"GND\", at: {x: 25, y: 15}, layer: \"BCu\"}`. A bare `index` is refused, and nothing is deleted when that number is now another zone; list again after each delete. Returns a `changed` diff of what was removed. To undo the very last mutation of any kind, use `undo` instead. Mutates the session document. Verify-on-write: the result carries `drc_delta` \u2014 the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
     inputSchema: deleteZoneSchema,
     handler: (a) => deleteZone(a) as ToolResult | Promise<ToolResult>,
     behavior: behavior({ writesDoc: true, geometry: true }),
@@ -16042,7 +16145,7 @@ export const toolDefs: ToolDef[] = [
     name: "delete_trace",
     pack: "ecad",
     description:
-      "Remove a single routed trace segment by `index` (0-based, the add order) or by an unambiguous `net`/`layer` match. The take-back for a stray add_trace. Returns a `changed` diff. Mutates the session document. Verify-on-write: the result carries `drc_delta` \u2014 the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
+      "Remove a single routed trace segment by the `index`, `net`, `at` and `layer` get_copper lists for it, or by an unambiguous `net`/`layer` match. Example: `{index: 3, net: \"GND\", at: {x: 12.5, y: 4}, layer: \"FCu\"}`. A bare `index` is refused, and nothing is deleted when that number is now another trace; list again after each delete. The take-back for a stray add_trace. Returns a `changed` diff. Mutates the session document. Verify-on-write: the result carries `drc_delta` \u2014 the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
     inputSchema: deleteTraceSchema,
     handler: (a) => deleteTrace(a) as ToolResult | Promise<ToolResult>,
     behavior: behavior({ writesDoc: true, geometry: true }),
@@ -16051,7 +16154,7 @@ export const toolDefs: ToolDef[] = [
     name: "delete_via",
     pack: "ecad",
     description:
-      "Remove a single via by `index` (0-based, the add order) or by an unambiguous `net` match. The take-back for a stray add_via. Returns a `changed` diff. Mutates the session document. Verify-on-write: the result carries `drc_delta` \u2014 the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
+      "Remove a single via by the `index`, `net` and `at` (plus `layers` unless it goes through the whole board) get_copper lists for it, or by an unambiguous `net` match. Example: `{index: 7, net: \"GND\", at: {x: 12.5, y: 4}}`. A bare `index` is refused, and nothing is deleted when that number is now another via; list again after each delete. The take-back for a stray add_via. Returns a `changed` diff. Mutates the session document. Verify-on-write: the result carries `drc_delta` \u2014 the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
     inputSchema: deleteViaSchema,
     handler: (a) => deleteVia(a) as ToolResult | Promise<ToolResult>,
     behavior: behavior({ writesDoc: true, geometry: true }),
@@ -16062,9 +16165,10 @@ export const toolDefs: ToolDef[] = [
     description:
       "Query the board's routed copper — traces, trace arcs, vias, zones — " +
       "with optional `layer`/`net`/`bbox`/`kind` filters. Each element comes " +
-      "back with its `kind` + `index`: exactly the addressing delete_trace / " +
-      "delete_via / delete_zone accept, so a query can drive a surgical " +
-      "delete without exporting the document. describe_pcb aggregates " +
+      "back with its `kind`, `index`, `net`, `at` and layer: exactly what " +
+      "delete_trace / delete_via / delete_zone ask for, so a query can drive a " +
+      "surgical delete without exporting the document. The numbers hold only " +
+      "until copper is added or deleted. describe_pcb aggregates " +
       "counts; this returns the elements themselves (geometry, width, net, " +
       "layer), capped at 200 per page with `offset` pagination and a `total`. " +
       "Read-only.",

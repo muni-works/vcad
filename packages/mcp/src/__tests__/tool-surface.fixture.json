@@ -12513,7 +12513,7 @@
   {
     "name": "delete_zone",
     "title": "Delete Zone",
-    "description": "Remove a copper pour from the board — the take-back for a bad add_zone, without rebuilding the session. Target by `index` (0-based, the add order) or by `net`/`layer` when exactly one zone matches. Returns a `changed` diff of what was removed. To undo the very last mutation of any kind, use `undo` instead. Mutates the session document. Verify-on-write: the result carries `drc_delta` — the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
+    "description": "Remove a copper pour from the board — the take-back for a bad add_zone, without rebuilding the session. Target by the `index`, `net`, `at` and `layer` get_copper lists for it, or by `net`/`layer` when exactly one zone matches. Example: `{index: 0, net: \"GND\", at: {x: 25, y: 15}, layer: \"BCu\"}`. A bare `index` is refused, and nothing is deleted when that number is now another zone; list again after each delete. Returns a `changed` diff of what was removed. To undo the very last mutation of any kind, use `undo` instead. Mutates the session document. Verify-on-write: the result carries `drc_delta` — the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -12527,15 +12527,31 @@
         },
         "index": {
           "type": "number",
-          "description": "Zero-based position in the board's collection (the order add_* appended them)."
+          "description": "The element's number from get_copper. Never enough alone: pass its `net`, `at` and layer with it. Numbers move after every add or delete, so list again before the next one."
         },
         "net": {
           "type": "string",
-          "description": "Net filter. With `index`, a guard (the indexed element must be on this net); without it, identifies the element when exactly one matches."
+          "description": "The element's net. Required with `index`; without it, identifies the element when exactly one matches."
+        },
+        "at": {
+          "type": "object",
+          "description": "The element's `at` from get_copper, board-local mm. Required with `index`: if that number is now something else, nothing is deleted.",
+          "properties": {
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ]
         },
         "layer": {
           "type": "string",
-          "description": "Copper-layer filter (e.g. 'FCu', 'BCu')."
+          "description": "The element's copper layer (e.g. 'FCu', 'BCu'). Required with `index`; without it, narrows the `net` match."
         }
       },
       "required": [
@@ -12550,7 +12566,7 @@
   {
     "name": "delete_trace",
     "title": "Delete Trace",
-    "description": "Remove a single routed trace segment by `index` (0-based, the add order) or by an unambiguous `net`/`layer` match. The take-back for a stray add_trace. Returns a `changed` diff. Mutates the session document. Verify-on-write: the result carries `drc_delta` — the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
+    "description": "Remove a single routed trace segment by the `index`, `net`, `at` and `layer` get_copper lists for it, or by an unambiguous `net`/`layer` match. Example: `{index: 3, net: \"GND\", at: {x: 12.5, y: 4}, layer: \"FCu\"}`. A bare `index` is refused, and nothing is deleted when that number is now another trace; list again after each delete. The take-back for a stray add_trace. Returns a `changed` diff. Mutates the session document. Verify-on-write: the result carries `drc_delta` — the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -12564,15 +12580,31 @@
         },
         "index": {
           "type": "number",
-          "description": "Zero-based position in the board's collection (the order add_* appended them)."
+          "description": "The element's number from get_copper. Never enough alone: pass its `net`, `at` and layer with it. Numbers move after every add or delete, so list again before the next one."
         },
         "net": {
           "type": "string",
-          "description": "Net filter. With `index`, a guard (the indexed element must be on this net); without it, identifies the element when exactly one matches."
+          "description": "The element's net. Required with `index`; without it, identifies the element when exactly one matches."
+        },
+        "at": {
+          "type": "object",
+          "description": "The element's `at` from get_copper, board-local mm. Required with `index`: if that number is now something else, nothing is deleted.",
+          "properties": {
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ]
         },
         "layer": {
           "type": "string",
-          "description": "Copper-layer filter (e.g. 'FCu', 'BCu')."
+          "description": "The element's copper layer (e.g. 'FCu', 'BCu'). Required with `index`; without it, narrows the `net` match."
         }
       },
       "required": [
@@ -12587,7 +12619,7 @@
   {
     "name": "delete_via",
     "title": "Delete Via",
-    "description": "Remove a single via by `index` (0-based, the add order) or by an unambiguous `net` match. The take-back for a stray add_via. Returns a `changed` diff. Mutates the session document. Verify-on-write: the result carries `drc_delta` — the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
+    "description": "Remove a single via by the `index`, `net` and `at` (plus `layers` unless it goes through the whole board) get_copper lists for it, or by an unambiguous `net` match. Example: `{index: 7, net: \"GND\", at: {x: 12.5, y: 4}}`. A bare `index` is refused, and nothing is deleted when that number is now another via; list again after each delete. The take-back for a stray add_via. Returns a `changed` diff. Mutates the session document. Verify-on-write: the result carries `drc_delta` — the DRC violations this call introduced (shorts/clearance/connectivity/manufacturing, capped sample with positions) with `clean` to branch on in one step.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -12601,11 +12633,34 @@
         },
         "index": {
           "type": "number",
-          "description": "Zero-based position in the board's collection (the order add_* appended them)."
+          "description": "The element's number from get_copper. Never enough alone: pass its `net`, `at` and layer with it. Numbers move after every add or delete, so list again before the next one."
         },
         "net": {
           "type": "string",
-          "description": "Net filter. With `index`, a guard (the indexed element must be on this net); without it, identifies the element when exactly one matches."
+          "description": "The element's net. Required with `index`; without it, identifies the element when exactly one matches."
+        },
+        "at": {
+          "type": "object",
+          "description": "The element's `at` from get_copper, board-local mm. Required with `index`: if that number is now something else, nothing is deleted.",
+          "properties": {
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ]
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The via's `layers` from get_copper, [start, end]. Required with `index` for a via that does not go through the whole board."
         }
       },
       "required": [
@@ -12620,7 +12675,7 @@
   {
     "name": "get_copper",
     "title": "Get Copper",
-    "description": "Query the board's routed copper — traces, trace arcs, vias, zones — with optional `layer`/`net`/`bbox`/`kind` filters. Each element comes back with its `kind` + `index`: exactly the addressing delete_trace / delete_via / delete_zone accept, so a query can drive a surgical delete without exporting the document. describe_pcb aggregates counts; this returns the elements themselves (geometry, width, net, layer), capped at 200 per page with `offset` pagination and a `total`. Read-only.",
+    "description": "Query the board's routed copper — traces, trace arcs, vias, zones — with optional `layer`/`net`/`bbox`/`kind` filters. Each element comes back with its `kind`, `index`, `net`, `at` and layer: exactly what delete_trace / delete_via / delete_zone ask for, so a query can drive a surgical delete without exporting the document. The numbers hold only until copper is added or deleted. describe_pcb aggregates counts; this returns the elements themselves (geometry, width, net, layer), capped at 200 per page with `offset` pagination and a `total`. Read-only.",
     "inputSchema": {
       "type": "object",
       "properties": {

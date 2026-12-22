@@ -207,7 +207,9 @@ describe("drc_delta — mutations that break the board say so", () => {
     });
     expect(best).toBeGreaterThanOrEqual(0);
 
-    const res = out(await deleteTrace({ document_id: id, index: best, net: "SIG2" }));
+    const { start, end, layer } = pcb.traces[best]!;
+    const at = { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 };
+    const res = out(await deleteTrace({ document_id: id, index: best, net: "SIG2", at, layer }));
     expect(res.success).toBe(true);
     const delta = res.drc_delta;
     expect(delta.clean).toBe(false);

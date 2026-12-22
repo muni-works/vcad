@@ -5034,6 +5034,13 @@ describe("add_zone", () => {
   });
 });
 
+/** What get_copper says about one element, as the arguments delete_* asks for. */
+async function pick(id: string, kind: "zone" | "trace" | "via", index: number) {
+  const listed = out(await getCopper({ document_id: id, kind })).elements[index];
+  const { net, at, layer, layers } = listed;
+  return { document_id: id, index, net, at, ...(layer ? { layer } : { layers }) };
+}
+
 describe("delete_zone / delete_trace / delete_via", () => {
   it("deletes a zone by index and reports a changed diff", async () => {
     const id = await boardWithTwoResistors();
@@ -5041,7 +5048,7 @@ describe("delete_zone / delete_trace / delete_via", () => {
     out(await addZone({ document_id: id, net: "VBAT", layer: "FCu", fill_board: true }));
     expect(getPcbBoard(getSession(id)).zones).toHaveLength(2);
 
-    const res = out(await deleteZone({ document_id: id, index: 0 }));
+    const res = out(await deleteZone(await pick(id, "zone", 0)));
     expect(res.success).toBe(true);
     expect(res.deleted).toMatchObject({
       action: "removed",
@@ -5090,7 +5097,8 @@ describe("delete_zone / delete_trace / delete_via", () => {
     const id = await boardWithTwoResistors();
     out(await addZone({ document_id: id, net: "GND", fill_board: true }));
     // Index 0 IS the GND zone — asking to delete a 'VBAT' one there is a mistake.
-    expect(isErr(await deleteZone({ document_id: id, index: 0, net: "VBAT" }))).toBe(true);
+    const zone = await pick(id, "zone", 0);
+    expect(isErr(await deleteZone({ ...zone, net: "VBAT" }))).toBe(true);
     expect(getPcbBoard(getSession(id)).zones).toHaveLength(1);
   });
 
@@ -5110,13 +5118,112 @@ describe("delete_zone / delete_trace / delete_via", () => {
     expect(getPcbBoard(getSession(id)).traces.length).toBeGreaterThanOrEqual(1);
     expect(getPcbBoard(getSession(id)).vias).toHaveLength(1);
 
-    const dt = out(await deleteTrace({ document_id: id, index: 0 }));
+    const dt = out(await deleteTrace(await pick(id, "trace", 0)));
     expect(dt.deleted).toMatchObject({ kind: "trace", net: "MID" });
     expect(getPcbBoard(getSession(id)).traces).toHaveLength(0);
 
-    const dv = out(await deleteVia({ document_id: id, index: 0 }));
+    const dv = out(await deleteVia(await pick(id, "via", 0)));
     expect(dv.deleted).toMatchObject({ kind: "via", net: "MID" });
     expect(getPcbBoard(getSession(id)).vias).toHaveLength(0);
+  });
+
+  /** Six parallel tracks, alternating between two nets, 2 mm apart. */
+  async function boardWithSixTraces(): Promise<string> {
+    const id = await boardWithTwoResistors();
+    for (let i = 0; i < 6; i++) {
+      const y = 1 + 2 * i;
+      const points = [
+        { x: 1, y },
+        { x: 5, y },
+      ];
+      out(await addTrace({ document_id: id, net: i % 2 ? "B" : "A", layer: "FCu", points }));
+    }
+    return id;
+  }
+  const traces = (id: string) => getPcbBoard(getSession(id)).traces;
+  const errText = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]!.text;
+
+  it("refuses a bare index and says what else to pass", async () => {
+    const id = await boardWithSixTraces();
+    const res = await deleteTrace({ document_id: id, index: 2 });
+    expect(isErr(res)).toBe(true);
+    expect(errText(res)).toMatch(/`net`, `at`, `layer`/);
+    expect(errText(res)).toMatch(/net 'A' on FCu at \(3, 5\)/);
+    const { at: _at, ...noPlace } = await pick(id, "trace", 2);
+    expect(isErr(await deleteTrace(noPlace))).toBe(true);
+    const { layer: _layer, ...noLayer } = await pick(id, "trace", 2);
+    expect(isErr(await deleteTrace(noLayer))).toBe(true);
+    expect(traces(id)).toHaveLength(6);
+  });
+
+  it("deleting 0, 1, 2, 3 from one listing never removes other copper", async () => {
+    const id = await boardWithSixTraces();
+    const before = [...traces(id)];
+    const picks = await Promise.all([0, 1, 2, 3].map((i) => pick(id, "trace", i)));
+    const results = [];
+    for (const p of picks) results.push(await deleteTrace(p));
+    expect(results.map((r) => isErr(r))).toEqual([false, true, true, true]);
+    // number 1 is now the trace that was number 2, and the refusal says so
+    expect(errText(results[1])).toMatch(/number 1 is now net 'A' on FCu at \(3, 5\)/);
+    expect(errText(results[1])).toMatch(/Nothing was deleted.*get_copper/);
+    expect(traces(id)).toEqual(before.slice(1));
+  });
+
+  it("the same net at another place is still another trace", async () => {
+    const id = await boardWithSixTraces();
+    const second = await pick(id, "trace", 2); // net A
+    out(await deleteTrace(await pick(id, "trace", 0)));
+    out(await deleteTrace(await pick(id, "trace", 0)));
+    // number 2 is net A again, but not the A that was listed
+    expect(traces(id)[2]!.net).toBe("A");
+    expect(isErr(await deleteTrace(second))).toBe(true);
+    expect(traces(id)).toHaveLength(4);
+  });
+
+  it("repeating a delete does not take the same pour off the other side", async () => {
+    const id = await boardWithTwoResistors();
+    out(await addZone({ document_id: id, net: "GND", layer: "FCu", fill_board: true }));
+    out(await addZone({ document_id: id, net: "GND", layer: "BCu", fill_board: true }));
+    const front = await pick(id, "zone", 0);
+    out(await deleteZone(front));
+    expect(isErr(await deleteZone(front))).toBe(true);
+    expect(getPcbBoard(getSession(id)).zones.map((z) => z.layer)).toEqual(["BCu"]);
+  });
+
+  it("deletes only the numbered one when several share net and place", async () => {
+    const id = await boardWithTwoResistors();
+    for (const width of [0.2, 0.5]) {
+      const points = [
+        { x: 1, y: 1 },
+        { x: 5, y: 1 },
+      ];
+      out(await addTrace({ document_id: id, net: "A", layer: "FCu", points, width }));
+    }
+    out(await deleteTrace(await pick(id, "trace", 1)));
+    expect(traces(id).map((t) => t.width)).toEqual([0.2]);
+  });
+
+  it("stacked vias need their layers", async () => {
+    const id = await boardWithTwoResistors();
+    const vias = getPcbBoard(getSession(id)).vias;
+    const via = { position: { x: 3, y: 3 }, diameter: 0.3, drill: 0.1, net: "A" };
+    vias.push({ ...via, startLayer: "FCu", endLayer: "In1Cu" });
+    vias.push({ ...via, startLayer: "In1Cu", endLayer: "In2Cu" });
+    const top = await pick(id, "via", 0);
+    const { layers: _layers, ...noLayers } = top as Record<string, unknown>;
+    expect(isErr(await deleteVia(noLayers))).toBe(true);
+    out(await deleteVia(top));
+    expect(isErr(await deleteVia(top))).toBe(true);
+    expect(getPcbBoard(getSession(id)).vias.map((v) => v.startLayer)).toEqual(["In1Cu"]);
+  });
+
+  it("two deletes sent at once each remove the copper they named", async () => {
+    const id = await boardWithSixTraces();
+    const before = [...traces(id)];
+    const picks = [await pick(id, "trace", 0), await pick(id, "trace", 1)];
+    await Promise.all(picks.map((p) => deleteTrace(p)));
+    // each call either removed exactly its own trace or refused
+    expect(traces(id)).toEqual(expect.arrayContaining(before.slice(2)));
   });
 });
 
@@ -5235,7 +5342,15 @@ describe("get_copper", () => {
     const id = await boardWithCopper();
     const aux = out(await getCopper({ document_id: id, kind: "trace", net: "AUX" }));
     expect(aux.total).toBe(1);
-    const del = out(await deleteTrace({ document_id: id, index: aux.elements[0].index }));
+    const del = out(
+      await deleteTrace({
+        document_id: id,
+        index: aux.elements[0].index,
+        net: "AUX",
+        at: aux.elements[0].at,
+        layer: aux.elements[0].layer,
+      }),
+    );
     expect(del.deleted).toMatchObject({ kind: "trace", net: "AUX" });
     expect(out(await getCopper({ document_id: id, kind: "trace" })).total).toBe(1);
   });

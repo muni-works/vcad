@@ -71,6 +71,18 @@ Receipts are fail-closed: a claim is **Holds**, **Stale** (the geometry changed
 since it was checked) or **Violated**. Predicted values from simulation are
 *provisional* until measured. Report the receipt verdict, not your own summary.
 
+## Removing copper from a board
+
+List it with `get_copper`, then repeat what the listing says about the piece:
+its `index`, `net`, `at` and `layer`. A number alone is refused.
+
+    get_copper   {document_id, kind: "trace", net: "GND"}
+    delete_trace {document_id, index: 3, net: "GND", at: {x: 12.5, y: 4}, layer: "FCu"}
+
+`delete_zone` works the same way. `delete_via` needs no layer for a via through
+the whole board; any other via needs `layers`, as listed. Numbers move after
+every add or delete, so list again before the next one.
+
 ## When something looks broken
 
 Call `server_info` first.
