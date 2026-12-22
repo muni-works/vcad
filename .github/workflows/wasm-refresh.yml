@@ -2,12 +2,24 @@ name: WASM refresh
 
 # Single writer for the generated kernel-wasm artifacts.
 #
-# wasm-pack output is not byte-reproducible, so two branches that each
-# rebuilt packages/kernel-wasm/vcad_kernel_wasm* conflict on every merge
-# even when their Rust changes don't overlap. Feature branches therefore
-# never commit those files (ci.yml's wasm-artifact-guard enforces it);
-# instead this workflow rebuilds them on main after any kernel-source
-# merge and lands the refresh itself, once CI has verified it.
+# Two branches that each rebuilt packages/kernel-wasm/vcad_kernel_wasm*
+# conflict on every merge even when their Rust changes don't overlap. Feature
+# branches therefore never commit those files (ci.yml's wasm-artifact-guard
+# enforces it); instead this workflow rebuilds them on main after any
+# kernel-source merge and leaves the commit on bot/wasm-refresh. It lands
+# through a normal PR that a person or session opens: Actions may not create
+# PRs in this repo, and this job gets no rights to change that.
+#
+# It does not push to main. Branch protection wants Rust (stable), TypeScript
+# and Swift (macOS) on the commit, and GitHub doesn't count checks from a
+# workflow_dispatch run, the only kind this job can start. The old version
+# pushed anyway, read every refusal (GH006) as "main moved", restarted itself
+# and reported success.
+#
+# On the same kind of runner the build is byte-reproducible from the vcad
+# commit and the Rust version; other hosts and toolchains give other bytes.
+# Both are recorded in the commit message, and wasm-artifact-guard rebuilds
+# from them and compares before the PR's check passes.
 #
 # The refresh commit only touches packages/kernel-wasm/**, which does not
 # match the paths filter below — so it can never re-trigger itself.
@@ -18,50 +30,33 @@ on:
       - "crates/**"
       # loon stdlib is include_str! into crates/vcad-loon
       - "lib/**"
+      - "third_party/**"
       - "Cargo.toml"
       - "Cargo.lock"
-  # Manual re-fire for the rare push race (a merge landing between this
-  # workflow's checkout and its push makes the push fail cleanly).
+      - "packages/kernel-wasm/scripts/**"
+  # Manual re-fire, e.g. when the Rust version changed but the kernel did not.
   workflow_dispatch: {}
 
 permissions:
   contents: write
-  # dispatch + watch the CI run that gates the refresh commit
-  actions: write
 
 concurrency:
   group: wasm-refresh-main
-  # Never cancel a run in flight: a refresh takes ~1h+ and main gets kernel
-  # pushes more often than that, so cancel-in-progress meant no run ever
-  # reached its fast-forward (0 successes in 40 runs by 2026-11-18) and the
-  # checked-in WASM, which mcp-publish ships to npm, went 11 days stale.
-  # With this off, a new push waits behind the running refresh; GitHub keeps
-  # only the newest pending run, so intermediate states are still skipped.
-  # The fast-forward below still fails if main moved during CI.
+  # Let a run in flight finish; GitHub keeps only the newest pending run. A
+  # run that main has overtaken publishes nothing (see "Publish" below), and
+  # the merge that overtook it has already queued the next one.
   cancel-in-progress: false
 
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    # mac CI on the refresh commit can take ~90 min
-    timeout-minutes: 180
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
-        with:
-          # main is protected by required status checks (Rust, TypeScript,
-          # Swift), which a bot commit can never carry, so GITHUB_TOKEN's push
-          # is rejected with GH006. Every refresh from 2026-10-21 to
-          # 2026-11-07 failed that way and the published WASM froze at
-          # 558f059, two and a half weeks of boolean fixes behind main (the
-          # launch page's bracket lost its drilled bottom face to it). Push
-          # with WASM_REFRESH_TOKEN, a fine-grained token (contents: write)
-          # from an account on main's bypass list; falls back to GITHUB_TOKEN.
-          token: ${{ secrets.WASM_REFRESH_TOKEN || github.token }}
-      - name: Clone sibling repos
-        run: |
-          git clone --depth 1 https://github.com/ecto/tang.git ../tang
-          git clone --depth 1 https://github.com/ecto/phyz.git ../phyz
-          git clone --depth 1 https://github.com/ecto/loon.git ../loon
+      # No sibling clones: tang and phyz come from crates.io, loon-lang from a
+      # git rev, all fixed by Cargo.lock. vcad-eval's build script hashes
+      # ../tang into the build when it exists, so a clone of its newest commit
+      # would make the bytes depend on something the vcad commit doesn't record.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
@@ -76,10 +71,6 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-          cache: npm
-      # node_modules is needed for the builtin font include_bytes! in
-      # vcad-kernel-text; --ignore-scripts skips native builds we don't use.
-      - run: npm ci --prefer-offline --no-audit --no-fund --ignore-scripts
       # build.mjs (not raw wasm-pack): it also re-applies the trap-recovery
       # hook to the wasm-bindgen glue, which the checked-in artifacts carry.
       - name: Rebuild kernel WASM artifacts
@@ -87,6 +78,7 @@ jobs:
       - name: Commit refreshed artifacts
         id: commit
         run: |
+          rust=$(rustc --version | cut -d' ' -f2)
           git add packages/kernel-wasm/vcad_kernel_wasm.js \
                   packages/kernel-wasm/vcad_kernel_wasm.d.ts \
                   packages/kernel-wasm/vcad_kernel_wasm_bg.wasm \
@@ -98,7 +90,10 @@ jobs:
           fi
           git config user.name  "vcad-agent[bot]"
           git config user.email "vcad-agent@users.noreply.github.com"
-          git commit -m "chore(wasm): refresh kernel artifacts for ${GITHUB_SHA:0:7}"
+          git commit -m "chore(wasm): refresh kernel artifacts for ${GITHUB_SHA:0:7}" \
+            -m "Built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            -m "Wasm-Source: $GITHUB_SHA
+          Wasm-Rust: $rust"
           # The build can dirty tracked files this job doesn't own — most
           # commonly Cargo.lock, when a PR pinned a sibling-repo version from
           # a stale local checkout. Single-writer policy: this job only ever
@@ -111,41 +106,47 @@ jobs:
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      # main's branch protection requires Rust (stable), TypeScript and
-      # Swift (macOS) to pass on a commit before it can land, so a bare
-      # `git push origin HEAD:main` is rejected (GH006 — every run failed
-      # from 2026-11-07 until this change). Instead: park the commit on a
-      # bot branch, run the full CI workflow against it (workflow_dispatch
-      # runs report the same required check names), and only fast-forward
-      # main to that exact SHA once CI is green. No protection bypass, and
-      # no PR needed (Actions may not create PRs in this repo).
-      - name: Verify refresh with CI, then fast-forward main
+      - name: Publish to bot/wasm-refresh
         if: steps.commit.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.commit.outputs.sha }}
+          # Same list as wasm-artifact-guard in ci.yml.
+          INPUTS: crates lib third_party Cargo.toml Cargo.lock packages/kernel-wasm/scripts
         run: |
-          git push --force origin "$SHA:refs/heads/bot/wasm-refresh"
-          gh workflow run ci.yml --ref bot/wasm-refresh
-          run_id=""
-          for _ in $(seq 1 30); do
-            run_id=$(gh run list --workflow ci.yml --branch bot/wasm-refresh \
-                       --event workflow_dispatch --json databaseId,headSha \
-                       --jq "map(select(.headSha == \"$SHA\")) | .[0].databaseId // empty")
-            [ -n "$run_id" ] && break
-            sleep 10
-          done
-          if [ -z "$run_id" ]; then
-            echo "::error::CI run for $SHA never appeared"; exit 1
-          fi
-          echo "verifying via CI run $run_id"
-          gh run watch "$run_id" --exit-status --interval 60 > /dev/null
-          # Fast-forward only. If a merge landed on main meanwhile, this
-          # rebuild is stale anyway — that merge's own push event re-fires
-          # this workflow if it touched kernel sources; otherwise re-dispatch.
-          if ! git push origin "$SHA:refs/heads/main"; then
-            echo "::warning::main moved during verification — re-dispatching a fresh refresh"
-            gh workflow run wasm-refresh.yml --ref main
+          set -o pipefail
+          # Main moved: these files are already out of date. The merge that
+          # changed the kernel has queued its own run, so no restart here.
+          git fetch --depth 1 origin main
+          main=$(git rev-parse FETCH_HEAD)
+          if ! git diff --quiet "$GITHUB_SHA" "$main" -- $INPUTS; then
+            echo "::notice::main moved: the kernel changed between ${GITHUB_SHA:0:9} and ${main:0:9}. Nothing published; the run for the newer commit takes over."
+            {
+              echo "### Not published: main moved"
+              echo "The kernel changed between \`$GITHUB_SHA\` and \`$main\` during the build. The run for the newer commit takes over."
+            } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          git push origin --delete bot/wasm-refresh || true
+          # Refused: an error with GitHub's own words, and no restart.
+          if ! git push --force origin "$SHA:refs/heads/bot/wasm-refresh" 2>&1 | tee push.log; then
+            reason=$(grep -E '^remote: |rejected|^fatal:|^error:' push.log | tr '\n' ' ' || true)
+            echo "::error::GitHub refused the push to bot/wasm-refresh: ${reason:-see the log}"
+            {
+              echo "### Failed: the push to bot/wasm-refresh was refused"
+              echo '```'
+              cat push.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          {
+            echo "### Ready for a PR"
+            echo "Commit \`$SHA\` on \`bot/wasm-refresh\` holds the kernel WASM for \`$GITHUB_SHA\`."
+            echo
+            echo "1. Open the PR:"
+            echo '   ```'
+            echo "   gh pr create --repo $GITHUB_REPOSITORY --base main --head bot/wasm-refresh --fill"
+            echo '   ```'
+            echo "   If one is already open, close and reopen it: GitHub starts no CI for a push made by this job."
+            echo "2. Wait for \"No committed WASM artifacts\". It rebuilds the files from \`${GITHUB_SHA:0:9}\` and compares them."
+            echo "3. Merge before the next kernel merge. If main's kernel changes first, the check fails when re-run; use the next refresh instead."
+          } >> "$GITHUB_STEP_SUMMARY"

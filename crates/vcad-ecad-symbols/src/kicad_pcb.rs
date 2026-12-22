@@ -378,7 +378,40 @@ fn convert_pcb(root: &SExpr<'_>) -> Result<(Pcb, Vec<String>), ParseError> {
     for line in infer_rule_areas(&mut pcb) {
         ctx.warn(line);
     }
+    for line in floor_zone_clearances(&mut pcb) {
+        ctx.warn(line);
+    }
     Ok((pcb, ctx.finish()))
+}
+
+/// KiCad fills a zone at the larger of its own clearance and its net class's,
+/// so `(connect_pads (clearance 0))` is an ordinary setting there. vcad's fill
+/// reads only the zone's value, so store the larger one: the clearance of the
+/// zone net's class, else the board's default rule. The other net's class is
+/// not considered here.
+fn floor_zone_clearances(pcb: &mut Pcb) -> Vec<String> {
+    let rules = &pcb.rules;
+    let class_clearance = |net: &str| -> f64 {
+        rules
+            .net_class_assignments
+            .iter()
+            .find(|(_, nets)| nets.iter().any(|n| n == net))
+            .and_then(|(class, _)| rules.class_rules.iter().find(|c| &c.name == class))
+            .map_or(rules.default_rules.clearance, |c| c.clearance)
+    };
+    let mut warnings = Vec::new();
+    for zone in &mut pcb.zones {
+        let floor = class_clearance(&zone.net);
+        if zone.clearance < floor {
+            warnings.push(format!(
+                "zone of net '{}' on {:?}: clearance {} mm is below the net's rule, \
+                 using {floor} mm (KiCad fills at the larger of the two)",
+                zone.net, zone.layer, zone.clearance
+            ));
+            zone.clearance = floor;
+        }
+    }
+    warnings
 }
 
 /// Via floors when the file authors none: the board's own non-micro vias are
@@ -1435,7 +1468,32 @@ fn parse_zone(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Vec<Zone> {
 fn parse_zone_on(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Zone> {
     let net = read_net_str(node, ctx.net_map);
     let layer = PcbLayer::FCu; // placeholder; parse_zone stamps each real layer
-    let clearance_val = child_f64(node, "min_thickness").unwrap_or(0.2);
+
+    // `(connect_pads [yes|no|thru_hole_only] (clearance X))`: the pad
+    // connection style and the zone's clearance (what `kicad_write` emits).
+    // Older files without it fall back to min_thickness, as before.
+    let connect = node.find("connect_pads");
+    let clearance_val = connect
+        .and_then(|c| child_f64(c, "clearance"))
+        .or_else(|| child_f64(node, "min_thickness"))
+        .unwrap_or(0.2);
+    let style = connect
+        .and_then(|c| c.children())
+        .and_then(|c| c.get(1))
+        .and_then(|v| v.as_str());
+    // No keyword is KiCad's default, thermal relief for every pad.
+    // `thru_hole_only` relieves through-hole pads and connects SMD pads
+    // solidly; vcad's zone has one style for all pads, so it imports as
+    // Relief and SMD pads get spokes where KiCad joins them solidly.
+    let thermal_relief = match style {
+        Some("yes") => ThermalReliefStyle::Direct,
+        Some("no") => ThermalReliefStyle::None,
+        _ => ThermalReliefStyle::Relief,
+    };
+    let fill = node.find("fill");
+    let thermal_gap = fill.and_then(|f| child_f64(f, "thermal_gap"));
+    let thermal_spoke_width = fill.and_then(|f| child_f64(f, "thermal_bridge_width"));
+    let priority = child_f64(node, "priority").map_or(0, |p| p.max(0.0) as u32);
 
     // Parse polygon outline
     let mut outline = Vec::new();
@@ -1466,10 +1524,10 @@ fn parse_zone_on(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Zone> {
         clearance: clearance_val,
         min_area: 0.0,
         fill_type: ZoneFillType::Solid,
-        thermal_relief: ThermalReliefStyle::Relief,
-        thermal_gap: None,
-        thermal_spoke_width: None,
-        priority: 0,
+        thermal_relief,
+        thermal_gap,
+        thermal_spoke_width,
+        priority,
     })
 }
 
@@ -1607,6 +1665,94 @@ mod tests {
         assert_eq!(layers, vec![PcbLayer::FCu, PcbLayer::BCu, PcbLayer::In1Cu]);
         assert!(pcb.zones.iter().all(|z| z.net == "GND"));
         assert!(warnings.iter().any(|w| w.contains("keepout")));
+    }
+
+    /// A zone's priority, pad connection, clearance and thermal settings
+    /// come through (they decide how the pours fill against each other).
+    #[test]
+    fn zone_priority_connection_and_thermals_import() {
+        let input = FOUR_LAYER_THT.replace(
+            "  (segment (start 10 10)",
+            r#"  (zone (net 2) (net_name "GND") (layer "F.Cu") (priority 3)
+    (connect_pads yes (clearance 0.3)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.4) (thermal_bridge_width 0.6))
+    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 20) (xy 0 20))))
+  (zone (net 2) (net_name "GND") (layer "B.Cu")
+    (connect_pads (clearance 0.2)) (min_thickness 0.25)
+    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 20) (xy 0 20))))
+  (zone (net 2) (net_name "GND") (layer "In1.Cu")
+    (connect_pads no (clearance 0.5)) (min_thickness 0.25)
+    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 20) (xy 0 20))))
+  (zone (net 2) (net_name "GND") (layer "In2.Cu")
+    (connect_pads thru_hole_only (clearance 0.35)) (min_thickness 0.25)
+    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 20) (xy 0 20))))
+  (zone (net 1) (net_name "SIG") (layer "F.Cu")
+    (min_thickness 0.25)
+    (polygon (pts (xy 0 0) (xy 5 0) (xy 5 5) (xy 0 5))))
+  (segment (start 10 10)"#,
+        );
+        let pcb = parse_kicad_pcb(&input).unwrap();
+        assert_eq!(pcb.zones.len(), 5);
+        let (a, b) = (&pcb.zones[0], &pcb.zones[1]);
+        assert_eq!(a.priority, 3);
+        assert_eq!(a.thermal_relief, ThermalReliefStyle::Direct);
+        assert!((a.clearance - 0.3).abs() < 1e-9);
+        assert_eq!(a.thermal_gap, Some(0.4));
+        assert_eq!(a.thermal_spoke_width, Some(0.6));
+        assert_eq!(b.priority, 0);
+        assert_eq!(b.thermal_relief, ThermalReliefStyle::Relief);
+        assert!((b.clearance - 0.2).abs() < 1e-9);
+        let (c, d, e) = (&pcb.zones[2], &pcb.zones[3], &pcb.zones[4]);
+        assert_eq!(c.thermal_relief, ThermalReliefStyle::None);
+        assert!((c.clearance - 0.5).abs() < 1e-9);
+        // no per-pad-type style in vcad: through-hole-only relief imports as Relief
+        assert_eq!(d.thermal_relief, ThermalReliefStyle::Relief);
+        assert!((d.clearance - 0.35).abs() < 1e-9);
+        // no connect_pads at all: clearance falls back to min_thickness
+        assert_eq!(e.thermal_relief, ThermalReliefStyle::Relief);
+        assert!((e.clearance - 0.25).abs() < 1e-9);
+        assert_eq!(e.thermal_gap, None);
+    }
+
+    /// KiCad fills at the larger of the zone's clearance and its net's rule;
+    /// vcad's fill reads only the zone, so a smaller value is raised on import.
+    #[test]
+    fn zone_clearance_is_never_below_the_nets_rule() {
+        let zone = |net: u32, name: &str, layer: &str, clearance: &str| {
+            format!(
+                "  (zone (net {net}) (net_name \"{name}\") (layer \"{layer}\")\n    \
+                 (connect_pads (clearance {clearance})) (min_thickness 0.25)\n    \
+                 (polygon (pts (xy 0 0) (xy 40 0) (xy 40 20) (xy 0 20))))\n"
+            )
+        };
+        let zones = [
+            zone(2, "GND", "F.Cu", "0"),
+            zone(2, "GND", "B.Cu", "0.05"),
+            zone(2, "GND", "In1.Cu", "0.5"),
+            zone(1, "SIG", "In2.Cu", "0"),
+        ]
+        .concat();
+        let input = FOUR_LAYER_THT.replace(
+            "  (segment (start 10 10)",
+            &format!(
+                "  (net_class \"Default\" \"\" (clearance 0.2))\n  (net_class \"Power\" \"\" (clearance 0.4) (add_net \"GND\"))\n{zones}  (segment (start 10 10)"
+            ),
+        );
+        let (pcb, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
+        let rule = pcb.rules.default_rules.clearance;
+        let got: Vec<f64> = pcb.zones.iter().map(|z| z.clearance).collect();
+        assert_eq!(got.len(), 4);
+        // GND is in class Power (0.4): 0 and 0.05 come in as 0.4, 0.5 stays
+        assert!((got[0] - 0.4).abs() < 1e-9, "{got:?}");
+        assert!((got[1] - 0.4).abs() < 1e-9, "{got:?}");
+        assert!((got[2] - 0.5).abs() < 1e-9, "{got:?}");
+        // SIG has no class: the board's default rule
+        assert!((got[3] - rule).abs() < 1e-9, "{got:?} vs default {rule}");
+        let raised = warnings
+            .iter()
+            .filter(|w| w.contains("below the net's rule"))
+            .count();
+        assert_eq!(raised, 3, "{warnings:?}");
     }
 
     #[test]
