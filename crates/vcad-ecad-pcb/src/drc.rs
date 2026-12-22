@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use vcad_ir::ecad::{Footprint, FootprintGraphic, Pad, PadShape, PadType, Pcb, PcbLayer};
+use vcad_ir::ecad::{
+    CopperSource, Footprint, FootprintGraphic, Pad, PadShape, PadType, Pcb, PcbLayer,
+};
 use vcad_ir::Vec2;
 
 #[cfg(feature = "gpu")]
@@ -2854,10 +2856,22 @@ pub(crate) fn dangling_copper_mask(pcb: &Pcb) -> (Vec<bool>, Vec<bool>) {
 /// "copper only, no pads" are removed. Returns `(traces_removed,
 /// vias_removed)`.
 ///
+/// Hand-placed copper ([`CopperSource::Manual`]: an `EcadVia` / `EcadTrace`)
+/// is never removed. It is the author's, and it may be joined by copper this
+/// model cannot see from here (an outer-layer pour the caller set aside: the
+/// attach via in a busbar's exit tab).
+///
 /// Galvanic islands are disjoint by construction, so dropping a whole unanchored
 /// island can never disconnect copper that stays — one pass reaches the fixpoint.
 pub fn prune_dangling_copper(pcb: &mut Pcb) -> (usize, usize) {
-    let (keep_trace, keep_via) = dangling_copper_mask(pcb);
+    let (mut keep_trace, mut keep_via) = dangling_copper_mask(pcb);
+    let manual = |s: &Option<CopperSource>| matches!(s, Some(CopperSource::Manual));
+    for (k, t) in keep_trace.iter_mut().zip(&pcb.traces) {
+        *k |= manual(&t.source);
+    }
+    for (k, v) in keep_via.iter_mut().zip(&pcb.vias) {
+        *k |= manual(&v.source);
+    }
 
     let mut ti = 0;
     pcb.traces.retain(|_| {
@@ -6928,5 +6942,38 @@ mod tests {
                 .any(|t| t.net == "A" && t.start == Vec2::new(10.0, 10.0)),
             "A's routed trace runs pad to pad and must survive"
         );
+    }
+
+    /// Hand-placed copper survives the prune even when this model sees it
+    /// joined to nothing: the attach via in a pour's exit tab is connected by
+    /// a pour the router's clean-up sets aside (pour_pad_in_keepout repro).
+    #[test]
+    fn hand_placed_copper_is_never_pruned() {
+        let mut pcb = clean_pcb();
+        pcb.traces.clear();
+        pcb.vias.clear();
+        pcb.footprints.push(one_pad_footprint(
+            "U1",
+            Vec2::new(10.0, 10.0),
+            0.0,
+            Vec2::new(0.0, 0.0),
+            "P",
+        ));
+        let via = |x: f64, source: Option<CopperSource>| vcad_ir::ecad::Via {
+            via_type: None,
+            position: Vec2::new(x, 30.0),
+            diameter: 0.6,
+            drill: 0.3,
+            start_layer: PcbLayer::FCu,
+            end_layer: PcbLayer::BCu,
+            net: "P".into(),
+            source,
+        };
+        pcb.vias.push(via(20.0, Some(CopperSource::Manual)));
+        pcb.vias.push(via(40.0, Some(CopperSource::Autoroute)));
+        let (_, dv) = prune_dangling_copper(&mut pcb);
+        assert_eq!(dv, 1, "only the router's dead via goes");
+        assert_eq!(pcb.vias.len(), 1);
+        assert_eq!(pcb.vias[0].position, Vec2::new(20.0, 30.0));
     }
 }

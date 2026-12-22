@@ -2068,6 +2068,34 @@ fn route_file(
             &route_pcb,
             pcb.rules.default_rules.clearance,
         ));
+    // A pad under a no-tracks rule area is unreachable, but its outer-layer
+    // pour may run out of the area: route to the pour (or a hand via on it)
+    // instead. Needs the outer pours, so before they are set aside below.
+    // The pours that make those joins: the clean-up below counts on them.
+    let mut held_pours: Vec<vcad_ir::ecad::Zone> = Vec::new();
+    for t in vcad_ecad_pcb::router::pour_reach::retarget_pour_pads(&mut route_pcb) {
+        match t.target {
+            Some(p) => println!(
+                "{} {} in a rule area: routing to its {:?} pour at ({:.2},{:.2})",
+                t.net,
+                t.pads.join(" "),
+                t.layer,
+                p.x,
+                p.y
+            ),
+            None => println!(
+                "{} {} in a rule area: joined by its {:?} pour",
+                t.net,
+                t.pads.join(" "),
+                t.layer
+            ),
+        }
+        for z in t.zones {
+            if !held_pours.contains(&z) {
+                held_pours.push(z);
+            }
+        }
+    }
     for z in &route_pcb.zones {
         opts.pour_policy
             .net_current_a
@@ -2142,7 +2170,9 @@ fn route_file(
     }
     // Outer-layer pours are reinforcement the router ignored; KiCad's fill
     // carves overlapping ones and drops islands, so they can't be counted on
-    // to connect anything. Judge the clean-up below without them.
+    // to connect anything. Judge the clean-up below without them - except the
+    // pours a rule-area pad was routed through (`held_pours`), which are the
+    // only copper joining it.
     let outer_zones: Vec<_> = pcb
         .zones
         .iter()
@@ -2150,7 +2180,7 @@ fn route_file(
             matches!(
                 z.layer,
                 vcad_ir::ecad::PcbLayer::FCu | vcad_ir::ecad::PcbLayer::BCu
-            )
+            ) && !held_pours.contains(z)
         })
         .cloned()
         .collect();
@@ -2158,7 +2188,7 @@ fn route_file(
         !matches!(
             z.layer,
             vcad_ir::ecad::PcbLayer::FCu | vcad_ir::ecad::PcbLayer::BCu
-        )
+        ) || held_pours.contains(z)
     });
     // the router's own leftovers: copper islands reaching no pad (spur
     // pruning is left out: it cut live links in multi-hop routes)
@@ -4613,6 +4643,97 @@ mod route_pour_tests {
             missing_declared_pours(&declared, &written),
             vec!["pour GND on BCu", "pour VB on In2Cu"]
         );
+    }
+
+    /// pour_pad_in_keepout: a pad under a tracks/vias rule area, its pour
+    /// running out through an exit tab. The router must reach the pad through
+    /// the tab (the hand via in it, or the tab itself), the clean-up must keep
+    /// that trace, and the hand-placed via must survive.
+    #[test]
+    fn route_reaches_a_rule_area_pad_through_its_pour() {
+        for with_via in [true, false] {
+            let mut pcb = board();
+            pcb.footprints = vec![
+                smd("TP1", 8.0, 10.0, "P", false),
+                smd("R1", 30.0, 10.0, "P", false),
+            ];
+            pcb.zones = vec![
+                zone("P", PcbLayer::FCu, 2.0, 2.0, 15.0, 18.0),
+                zone("P", PcbLayer::FCu, 14.5, 8.0, 18.0, 12.0),
+            ];
+            pcb.keepouts = vec![Keepout {
+                outline: zone("P", PcbLayer::FCu, 2.0, 2.0, 15.0, 18.0).outline,
+                layers: vec![PcbLayer::FCu],
+                no_tracks: true,
+                no_vias: true,
+                no_pour: false,
+                no_components: false,
+            }];
+            if with_via {
+                pcb.vias = vec![Via {
+                    via_type: None,
+                    position: Vec2::new(17.0, 10.0),
+                    diameter: 0.6,
+                    drill: 0.3,
+                    start_layer: PcbLayer::FCu,
+                    end_layer: PcbLayer::BCu,
+                    net: "P".into(),
+                    source: Some(CopperSource::Manual),
+                }];
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("b.vcad");
+            let output = dir.path().join("b.kicad_pcb");
+            let mut doc = vcad_ir::Document::new();
+            doc.pcb = Some(pcb);
+            std::fs::write(&input, serde_json::to_string(&doc).unwrap()).unwrap();
+            route_file(
+                &input,
+                &output,
+                None,
+                &[],
+                false,
+                false,
+                None,
+                false,
+                0.1,
+                vec![],
+                vec![],
+                None,
+                None,
+            )
+            .unwrap();
+            let routed =
+                vcad_ecad_symbols::parse_kicad_pcb(&std::fs::read_to_string(&output).unwrap())
+                    .unwrap();
+            if with_via {
+                assert!(
+                    routed
+                        .vias
+                        .iter()
+                        .any(|v| (v.position.x - 17.0).abs() < 1e-6 && v.net == "P"),
+                    "the hand-placed via is kept: {:?}",
+                    routed.vias
+                );
+            }
+            // a P trace runs from R1 onto the tab, outside the rule area
+            let on_tab = |p: Vec2| (14.5..=18.0).contains(&p.x) && (8.0..=12.0).contains(&p.y);
+            assert!(
+                routed
+                    .traces
+                    .iter()
+                    .any(|t| t.net == "P" && (on_tab(t.start) || on_tab(t.end))),
+                "with_via={with_via}: R1 is routed to the tab: {:?}",
+                routed.traces
+            );
+            assert!(
+                !routed
+                    .traces
+                    .iter()
+                    .any(|t| t.net == "P" && [t.start, t.end].iter().any(|p| p.x < 15.0 - 1e-6)),
+                "with_via={with_via}: no P track enters the rule area"
+            );
+        }
     }
 }
 
