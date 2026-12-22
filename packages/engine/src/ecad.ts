@@ -13,6 +13,7 @@ import type {
   Vec2,
   PcbLayer,
   DerivedPart,
+  Footprint,
   Receipt,
   ReceiptStatus,
   Zone,
@@ -1412,6 +1413,49 @@ export async function resolveFootprint(
   } catch (e) {
     console.warn("[ECAD] resolveFootprint failed:", e);
     return null;
+  }
+}
+
+/** Where {@link placePart} puts a part. Omitted fields keep what it has. */
+export interface PartMove {
+  position?: Vec2;
+  rotation?: number;
+  /** true for the front, false for the back. */
+  front?: boolean;
+}
+
+export interface PlacedPart {
+  footprint: Footprint;
+  keepouts: NonNullable<Pcb["keepouts"]>;
+  /** "repaired": the part's flag and its pads were on different sides. */
+  change: "none" | "flipped" | "repaired";
+}
+
+/**
+ * Move a placed part, including to the other side: pads and drawings are
+ * mirrored and change layers as in KiCad. The board passed in is not changed.
+ * "unavailable" when the kernel is missing or too old to do this.
+ */
+export async function placePart(
+  pcb: Pcb,
+  ref: string,
+  move: PartMove,
+): Promise<EcadProbe<PlacedPart>> {
+  const wasm = await loadEcadWasm();
+  if (!wasm || typeof wasm.ecadPlacePart !== "function") {
+    return {
+      ok: false,
+      reason: "unavailable",
+      message: "this kernel build can't move a part to the other side",
+    };
+  }
+  try {
+    return {
+      ok: true,
+      value: wasm.ecadPlacePart(JSON.stringify(pcb), ref, JSON.stringify(move)) as PlacedPart,
+    };
+  } catch (e) {
+    return { ok: false, reason: "error", message: e instanceof Error ? e.message : String(e) };
   }
 }
 

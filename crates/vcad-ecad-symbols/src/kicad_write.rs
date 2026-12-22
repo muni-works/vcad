@@ -693,7 +693,7 @@ fn write_library_body(e: &mut Emitter, fp: &Footprint, src: &str, nets: &NetTabl
         .collect();
     // A back-side footprint keeps its library source but is written flipped,
     // as KiCad stores one: front layers become back layers, local y mirrors
-    // and local angles negate (`kicad_board::flip_to_back` does the same to
+    // and local angles negate (`kicad_board::flip_side` does the same to
     // the IR the router sees).
     let flipped: Vec<SExpr<'_>>;
     let children: &[SExpr<'_>] = if fp.front {

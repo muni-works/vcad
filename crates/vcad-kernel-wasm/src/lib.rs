@@ -7226,6 +7226,39 @@ mod ecad_wasm {
         serde_wasm_bindgen::to_value(&resolution).map_err(|e| JsError::new(&e.to_string()))
     }
 
+    /// Move a placed part: position, rotation and side
+    /// (`vcad_ecad_symbols::side::place_part`). A part that changes sides is
+    /// mirrored and changes layers as in KiCad.
+    ///
+    /// # Arguments
+    /// * `pcb_json` - JSON-serialized `Pcb` struct
+    /// * `reference` - Reference designator of the part
+    /// * `move_json` - `{ position?: {x, y}, rotation?, front? }`
+    ///
+    /// # Returns
+    /// `{ footprint, keepouts, change }`, `change` being `none`, `flipped` or
+    /// `repaired`.
+    #[wasm_bindgen(js_name = ecadPlacePart)]
+    pub fn ecad_place_part(
+        pcb_json: &str,
+        reference: &str,
+        move_json: &str,
+    ) -> Result<JsValue, JsError> {
+        use vcad_ecad_symbols::side::{place_part, Move};
+        let mut pcb: Pcb =
+            serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let to: Move = serde_json::from_str(move_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let change = place_part(&mut pcb, reference, to).map_err(|e| JsError::new(&e))?;
+        let footprint = pcb.footprints.iter().find(|f| f.reference == reference);
+        serde_json::json!({
+            "footprint": footprint,
+            "keepouts": pcb.keepouts,
+            "change": change,
+        })
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(|e| JsError::new(&e.to_string()))
+    }
+
     /// Compute ratsnest lines for unrouted net connections.
     ///
     /// # Arguments

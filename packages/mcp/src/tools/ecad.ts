@@ -78,6 +78,8 @@ import {
   runFabPrep as kernelRunFabPrep,
   tryPcbPreviewMeshes,
   resolveFootprint,
+  placePart as kernelPlacePart,
+  type PlacedPart,
   generateNetlist,
   isEcadAvailable,
   routeAll,
@@ -9360,21 +9362,19 @@ function localCourtyardAabb(
 }
 
 /** Map a footprint-local point into the board frame: rotate CCW by `rotDeg`
- *  about the origin, then translate to `origin`. Back-side mirrors local X
- *  first (KiCad convention) so a flipped connector lands correctly. */
+ *  about the origin, then translate to `origin`. Pads of a part on the back are
+ *  stored mirrored, so both sides project alike. */
 function toBoardFrame(
   local: Vec2,
   origin: Vec2,
   rotDeg: number,
-  front: boolean,
 ): Vec2 {
   const theta = (rotDeg * Math.PI) / 180;
   const cos = Math.cos(theta);
   const sin = Math.sin(theta);
-  const lx = front ? local.x : -local.x;
   return {
-    x: round3(origin.x + lx * cos - local.y * sin),
-    y: round3(origin.y + lx * sin + local.y * cos),
+    x: round3(origin.x + local.x * cos - local.y * sin),
+    y: round3(origin.y + local.x * sin + local.y * cos),
   };
 }
 
@@ -9384,7 +9384,6 @@ function boardCourtyardAabb(
   local: { min: Vec2; max: Vec2 } | null,
   origin: Vec2,
   rotDeg: number,
-  front: boolean,
 ): { min: Vec2; max: Vec2 } | null {
   if (!local) return null;
   const corners: Vec2[] = [
@@ -9392,7 +9391,7 @@ function boardCourtyardAabb(
     { x: local.max.x, y: local.min.y },
     { x: local.max.x, y: local.max.y },
     { x: local.min.x, y: local.max.y },
-  ].map((c) => toBoardFrame(c, origin, rotDeg, front));
+  ].map((c) => toBoardFrame(c, origin, rotDeg));
   return {
     min: { x: Math.min(...corners.map((c) => c.x)), y: Math.min(...corners.map((c) => c.y)) },
     max: { x: Math.max(...corners.map((c) => c.x)), y: Math.max(...corners.map((c) => c.y)) },
@@ -9450,7 +9449,33 @@ export const getFootprintSchema = {
 const ROTATION_CONVENTION =
   "Rotation is in degrees, counter-clockwise about the footprint origin. " +
   "board = origin + R(rotation)·(localX, localY), where " +
-  "R(θ) = [[cosθ, -sinθ], [sinθ, cosθ]]. Back-side placements mirror local X first.";
+  "R(θ) = [[cosθ, -sinθ], [sinθ, cosθ]]. A part on the back is mirrored in local Y, as in KiCad; the local " +
+  "coordinates given here are already mirrored.";
+
+/** A template as it would be on the back of a two-layer board. */
+function onTheBack(template: Pick<Footprint, "pads" | "graphics">, name: string) {
+  const footprint: Footprint = {
+    ref: "?",
+    value: "",
+    footprintName: name,
+    position: { x: 0, y: 0 },
+    rotation: 0,
+    front: true,
+    pads: template.pads,
+    graphics: template.graphics,
+  };
+  const board: Pcb = {
+    outline: { vertices: [], thickness: 1.6 },
+    stackup: { layers: [{ layer: "FCu" }, { layer: "BCu" }] },
+    nets: [],
+    rules: defaultDesignRules(),
+    footprints: [footprint],
+    traces: [],
+    vias: [],
+    zones: [],
+  };
+  return kernelPlacePart(board, "?", { front: false });
+}
 
 /**
  * Introspect a footprint's land pattern in BOTH the footprint-local frame and
@@ -9493,7 +9518,7 @@ export async function getFootprint(args: Record<string, unknown>) {
     const localCy = localCourtyardAabb(fp.pads, fp.graphics);
     const pads = fp.pads.map((pad) => {
       const local = { x: round3(pad.position.x), y: round3(pad.position.y) };
-      const board = toBoardFrame(pad.position, origin, rotation, front);
+      const board = toBoardFrame(pad.position, origin, rotation);
       const copper = pad.layers.filter((l) => /Cu$/.test(l));
       return {
         pin: pad.number,
@@ -9526,7 +9551,7 @@ export async function getFootprint(args: Record<string, unknown>) {
             },
             courtyard: {
               local: localCy,
-              board: boardCourtyardAabb(localCy, origin, rotation, front),
+              board: boardCourtyardAabb(localCy, origin, rotation),
             },
             count: pads.length,
             pads,
@@ -9548,14 +9573,20 @@ export async function getFootprint(args: Record<string, unknown>) {
         `could not resolve footprint '${fpArg}' (kernel unavailable, or no pins to synthesize from — pass \`pins\`)`,
     );
   }
-  const template = resolution.template;
+  let template: Pick<Footprint, "pads"> & Pick<typeof resolution.template, "graphics" | "name"> =
+    resolution.template;
   const at = (args.at as Vec2 | undefined) ?? { x: 0, y: 0 };
   const rotation = typeof args.rotation === "number" ? (args.rotation as number) : 0;
   const front = args.side !== "back";
+  if (!front) {
+    const back = await onTheBack(resolution.template, fpArg!);
+    if (!back.ok) return ecadError(`get_footprint: ${back.message}; nothing was resolved`);
+    template = { ...template, pads: back.value.footprint.pads, graphics: back.value.footprint.graphics ?? [] };
+  }
   const localCy = localCourtyardAabb(template.pads, template.graphics);
   const pads = template.pads.map((pad) => {
     const local = { x: round3(pad.position.x), y: round3(pad.position.y) };
-    const board = toBoardFrame(pad.position, at, rotation, front);
+    const board = toBoardFrame(pad.position, at, rotation);
     const copper = pad.layers.filter((l) => /Cu$/.test(l));
     return {
       pin: pad.number,
@@ -9589,7 +9620,7 @@ export async function getFootprint(args: Record<string, unknown>) {
           },
           courtyard: {
             local: localCy,
-            board: boardCourtyardAabb(localCy, at, rotation, front),
+            board: boardCourtyardAabb(localCy, at, rotation),
           },
           count: pads.length,
           pads,
@@ -10196,7 +10227,7 @@ export const setPlacementSchema = {
           rotation: { type: "number" as const, description: "Absolute rotation, degrees CCW" },
           side: {
             type: "string" as const,
-            description: "'top' (default) or 'bottom' — 'bottom' mirrors the footprint to the back copper",
+            description: "'top' or 'bottom'; omit to keep the side. 'bottom' mirrors the part and moves its pads and drawings to the back layers, as in KiCad",
           },
         },
         required: ["ref"],
@@ -10241,8 +10272,72 @@ export async function setPlacement(args: Record<string, unknown>) {
   const moved: string[] = [];
   const rotated: string[] = [];
   const flipped: string[] = [];
+  const repaired: string[] = [];
   const unknownRefs: string[] = [];
   const warnings: string[] = [];
+
+  // The kernel moves a part to the other side, and takes along the keepouts
+  // that come with its library footprint. Ask for all of it before anything is
+  // touched, so a call that can't be done leaves the board as it was.
+  const placed = new Map<Record<string, unknown>, PlacedPart>();
+  const work: Pcb = { ...pcb, footprints: [...pcb.footprints] };
+  let sidesNamed = 0;
+  for (const p of placements) {
+    const i = work.footprints.findIndex((f) => f.ref === String(p.ref ?? ""));
+    if (i < 0) continue;
+    const fp = work.footprints[i];
+    const side = p.side != null ? String(p.side).toLowerCase() : undefined;
+    const front = side === "top" ? true : side === "bottom" ? false : undefined;
+    if (front !== undefined) sidesNamed++;
+    const ownKeepouts = (work.keepouts?.length ?? 0) > 0 && fp.properties?.kicad_mod !== undefined;
+    if (front === undefined && !ownKeepouts) continue;
+    const result = await kernelPlacePart(work, fp.ref, {
+      ...(typeof p.x === "number" && typeof p.y === "number"
+        ? { position: { x: round3(p.x), y: round3(p.y) } }
+        : {}),
+      ...(typeof p.rotation === "number" ? { rotation: p.rotation } : {}),
+      ...(front !== undefined ? { front } : {}),
+    });
+    if (result.ok) {
+      placed.set(p, result.value);
+      work.footprints[i] = result.value.footprint;
+      work.keepouts = result.value.keepouts;
+    } else if (result.reason === "error" || front === false || (front && fp.front === false)) {
+      return fail(
+        `${fp.ref} can't be put on the ${front === false ? "bottom" : "top"}: ${result.message}. ` +
+          "Nothing was changed.",
+      );
+    }
+  }
+
+  // Other keepouts have no owner on record. Name a part that sits on one.
+  const onKeepout = (fp: Footprint): boolean => {
+    if (fp.properties?.kicad_mod !== undefined) return false;
+    const box = boardCourtyardAabb(
+      localCourtyardAabb(fp.pads, fp.graphics ?? []),
+      fp.position,
+      fp.rotation ?? 0,
+    );
+    return (pcb.keepouts ?? []).some(
+      (k) =>
+        pointInPolygon(fp.position, k.outline) ||
+        (box !== null &&
+          k.outline.some(
+            (v) => v.x >= box.min.x && v.x <= box.max.x && v.y >= box.min.y && v.y <= box.max.y,
+          )),
+    );
+  };
+  const leftKeepout = placements
+    .map((p) => byRef.get(String(p.ref ?? "")))
+    .filter((fp): fp is Footprint => fp !== undefined && onKeepout(fp))
+    .map((fp) => fp.ref);
+  if (leftKeepout.length > 0) {
+    warnings.push(
+      `${[...new Set(leftKeepout)].join(", ")}: there is a keepout area where this part was. The board ` +
+        "doesn't record whether it belongs to the part, so it stayed in place.",
+    );
+  }
+  if (placed.size > 0 && work.keepouts) pcb.keepouts = work.keepouts;
 
   for (const p of placements) {
     const ref = String(p.ref ?? "");
@@ -10277,10 +10372,13 @@ export async function setPlacement(args: Record<string, unknown>) {
     }
     const side = p.side != null ? String(p.side).toLowerCase() : undefined;
     if (side === "bottom" || side === "top") {
-      const front = side === "top";
-      if (fp.front !== front) {
-        fp.front = front;
-        flipped.push(ref);
+      const part = placed.get(p);
+      if (part && part.change !== "none") {
+        fp.pads = part.footprint.pads;
+        if (part.footprint.graphics) fp.graphics = part.footprint.graphics;
+        if (part.footprint.properties) fp.properties = part.footprint.properties;
+        fp.front = part.footprint.front;
+        (part.change === "repaired" ? repaired : flipped).push(ref);
       }
     } else if (side != null) {
       warnings.push(`${ref}: side "${String(p.side)}" — use 'top' or 'bottom'`);
@@ -10304,7 +10402,14 @@ export async function setPlacement(args: Record<string, unknown>) {
         `refs come from the schematic via place_components`,
     );
   }
-  if (moved.length === 0 && rotated.length === 0 && flipped.length === 0) {
+  if (repaired.length > 0) {
+    warnings.push(
+      `${repaired.join(", ")}: the pads were on the other side than the part; both now agree. ` +
+        "Route its connections again and re-run run_drc.",
+    );
+  }
+  // Naming the side a part is already on is a valid, empty change.
+  if (moved.length + rotated.length + flipped.length + repaired.length + sidesNamed === 0) {
     return fail(
       `no footprints updated${unknownRefs.length ? ` — all refs unknown: ${unknownRefs.join(", ")}` : ""}`,
     );
@@ -10329,6 +10434,7 @@ export async function setPlacement(args: Record<string, unknown>) {
           moved: moved.length,
           rotated: rotated.length,
           flipped: flipped.length,
+          ...(repaired.length > 0 ? { repaired: repaired.length } : {}),
           placement_drc: placementDrc,
           ...(unknownRefs.length > 0 ? { unknown_refs: unknownRefs } : {}),
           ...(warnings.length > 0 ? { warnings } : {}),
@@ -14826,7 +14932,7 @@ async function componentKeepouts(
       continue;
     }
     const local = localCourtyardAabb(fp.pads, fp.graphics ?? []);
-    const board = boardCourtyardAabb(local, fp.position, fp.rotation ?? 0, fp.front ?? true);
+    const board = boardCourtyardAabb(local, fp.position, fp.rotation ?? 0);
     if (!board) {
       warnings.push(`${fp.ref}: no 3D body, pads, or courtyard — keep-out skipped`);
       continue;

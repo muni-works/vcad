@@ -40,6 +40,7 @@ pub mod kicad_sym;
 pub mod kicad_write;
 
 mod sexpr;
+pub mod side;
 
 use serde::{Deserialize, Serialize};
 
