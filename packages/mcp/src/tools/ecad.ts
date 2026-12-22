@@ -10833,14 +10833,14 @@ export const deleteNetTieSchema = {
     index: {
       type: "number" as const,
       description:
-        "Zero-based position in pcb.netTies (as reported by add_net_tie / get_document).",
+        "The tie's number in `net_ties`, as add_net_tie lists it. Never enough alone: pass its `nets`, and its `position` if it has one. Numbers move after every delete.",
     },
     nets: {
       type: "array" as const,
       items: { type: "string" as const },
       description:
-        "Match ties joining exactly this net set (order-insensitive). With " +
-        "`index`, a guard; without it, identifies the tie when exactly one matches.",
+        "Match ties joining exactly this net set (order-insensitive). Required with " +
+        "`index`; without it, identifies the tie when exactly one matches.",
     },
     position: {
       ...vec2Schema,
@@ -10900,18 +10900,34 @@ export async function deleteNetTie(args: Record<string, unknown>) {
   };
 
   let index: number;
-  if (typeof args.index === "number") {
+  if (args.index != null) {
     index = args.index as number;
     if (!Number.isInteger(index) || index < 0 || index >= ties.length) {
-      return fail(`index ${index} out of range — board has ${ties.length} net ties (0..${ties.length - 1})`);
-    }
-    // A nets/position given alongside the index is a guard against deleting
-    // the wrong tie — confirm the indexed tie actually matches.
-    if (!matchesFilter(ties[index]!)) {
       return fail(
-        `net tie at index ${index} joins [${ties[index]!.nets.join(", ")}]` +
-          `${ties[index]!.position ? ` at (${ties[index]!.position!.x}, ${ties[index]!.position!.y})` : ""}, ` +
-          "not the nets/position you specified",
+        `there is no net tie number ${String(args.index)}: the board has ${ties.length} ` +
+          `(0..${ties.length - 1}). Nothing was deleted`,
+      );
+    }
+    // An index alone never picks the tie: a delete moves the later ones down,
+    // so an old number names another tie (see the delete_* tools above).
+    const tie = ties[index]!;
+    const now =
+      `net tie number ${index} now joins [${tie.nets.join(", ")}]` +
+      (tie.position ? ` at (${tie.position.x}, ${tie.position.y})` : "");
+    const missing = [
+      ...(wantNets ? [] : ["nets"]),
+      ...(tie.position && !wantPos ? ["position"] : []),
+    ];
+    if (missing.length > 0) {
+      return fail(
+        `\`index\` alone does not say which net tie you mean. Also pass its ` +
+          `${missing.map((m) => `\`${m}\``).join(" and ")}. The ${now}. Nothing was deleted`,
+      );
+    }
+    if (!matchesFilter(tie)) {
+      return fail(
+        `${now}, not the nets/position you gave. Nothing was deleted. Numbers move when a tie ` +
+          `is deleted: use the \`net_ties\` list from the last call`,
       );
     }
   } else if (wantNets || wantPos) {
@@ -10925,13 +10941,13 @@ export async function deleteNetTie(args: Record<string, unknown>) {
     if (matches.length === 0) return fail(`no net tie matches ${sel}`);
     if (matches.length > 1) {
       return fail(
-        `${matches.length} net ties match ${sel} (indices ${matches.join(", ")}) — pass \`index\` or \`position\` to pick one`,
+        `${matches.length} net ties match ${sel} (numbers ${matches.join(", ")}) — add the \`position\` or \`index\` of the one to delete`,
       );
     }
     index = matches[0]!;
   } else {
     return fail(
-      `pass \`index\` (0..${ties.length - 1}), \`nets\`, or \`position\` to identify the tie to delete`,
+      "say which tie to delete: its `nets`, and its `position` if it has one",
     );
   }
 
@@ -10946,6 +10962,9 @@ export async function deleteNetTie(args: Record<string, unknown>) {
       : "full",
   );
 
+  // Another call may have moved the numbers during the await above.
+  index = ties.indexOf(target);
+  if (index < 0) return fail("that net tie was already deleted by another call");
   const [removed] = ties.splice(index, 1);
   const change: PcbElementChange = {
     action: "removed",
@@ -16189,7 +16208,7 @@ export const toolDefs: ToolDef[] = [
     name: "delete_net_tie",
     pack: "ecad",
     description:
-      "Remove a net tie by `index`, or by matching `nets` (set equality, order-insensitive) and/or `position` \u2014 the take-back for a bad add_net_tie. Any junction copper stays on the board; DRC will report it as a short again. Returns the deleted tie and the updated tie list. Mutates the session document. Verify-on-write: the result carries `drc_delta` \u2014 the DRC violations this call introduced or resolved (a tie edit changes short/clearance exemptions) with `clean` to branch on in one step.",
+      "Remove a net tie by its `nets` (order-insensitive), plus its `position` if several join the same nets. Example: `{nets: [\"GND\", \"AGND\"]}`. An `index` is accepted only together with the `nets` and `position` of that tie, because numbers move after every delete; if they don't match, nothing is deleted. This is the take-back for a bad add_net_tie. Any junction copper stays on the board; DRC will report it as a short again. Returns the deleted tie and the updated tie list. Mutates the session document. Verify-on-write: the result carries `drc_delta` \u2014 the DRC violations this call introduced or resolved (a tie edit changes short/clearance exemptions) with `clean` to branch on in one step.",
     inputSchema: deleteNetTieSchema,
     handler: (a) => deleteNetTie(a) as ToolResult | Promise<ToolResult>,
     behavior: behavior({ writesDoc: true, geometry: true }),

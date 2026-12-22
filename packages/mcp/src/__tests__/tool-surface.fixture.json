@@ -12795,7 +12795,7 @@
   {
     "name": "delete_net_tie",
     "title": "Delete Net Tie",
-    "description": "Remove a net tie by `index`, or by matching `nets` (set equality, order-insensitive) and/or `position` — the take-back for a bad add_net_tie. Any junction copper stays on the board; DRC will report it as a short again. Returns the deleted tie and the updated tie list. Mutates the session document. Verify-on-write: the result carries `drc_delta` — the DRC violations this call introduced or resolved (a tie edit changes short/clearance exemptions) with `clean` to branch on in one step.",
+    "description": "Remove a net tie by its `nets` (order-insensitive), plus its `position` if several join the same nets. Example: `{nets: [\"GND\", \"AGND\"]}`. An `index` is accepted only together with the `nets` and `position` of that tie, because numbers move after every delete; if they don't match, nothing is deleted. This is the take-back for a bad add_net_tie. Any junction copper stays on the board; DRC will report it as a short again. Returns the deleted tie and the updated tie list. Mutates the session document. Verify-on-write: the result carries `drc_delta` — the DRC violations this call introduced or resolved (a tie edit changes short/clearance exemptions) with `clean` to branch on in one step.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -12809,14 +12809,14 @@
         },
         "index": {
           "type": "number",
-          "description": "Zero-based position in pcb.netTies (as reported by add_net_tie / get_document)."
+          "description": "The tie's number in `net_ties`, as add_net_tie lists it. Never enough alone: pass its `nets`, and its `position` if it has one. Numbers move after every delete."
         },
         "nets": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Match ties joining exactly this net set (order-insensitive). With `index`, a guard; without it, identifies the tie when exactly one matches."
+          "description": "Match ties joining exactly this net set (order-insensitive). Required with `index`; without it, identifies the tie when exactly one matches."
         },
         "position": {
           "type": "object",

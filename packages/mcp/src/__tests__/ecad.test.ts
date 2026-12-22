@@ -5512,7 +5512,15 @@ describe("add_net_tie / delete_net_tie", () => {
 
     const bySet = out(await deleteNetTie({ document_id: id, nets: ["AGND", "GND"] }));
     expect(bySet.deleted.nets).toEqual(["GND", "AGND"]);
-    const byIndex = out(await deleteNetTie({ document_id: id, index: 0 }));
+    // The number alone is refused; with what the tie joins, and where, it works.
+    const last = getPcbBoard(getSession(id)).netTies![0]!;
+    expect(isErr(await deleteNetTie({ document_id: id, index: 0 }))).toBe(true);
+    if (last.position) {
+      expect(isErr(await deleteNetTie({ document_id: id, index: 0, nets: last.nets }))).toBe(true);
+    }
+    const byIndex = out(
+      await deleteNetTie({ document_id: id, index: 0, nets: last.nets, position: last.position }),
+    );
     expect(byIndex.net_ties_total).toBe(0);
     expect(getPcbBoard(getSession(id)).netTies).toHaveLength(0);
   });
