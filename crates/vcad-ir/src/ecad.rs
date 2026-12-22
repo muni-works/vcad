@@ -1324,6 +1324,20 @@ pub enum CopperSource {
     Autoroute,
     /// Hand-placed by a user or agent (`add_trace`, `add_via`, coil tools).
     Manual,
+    /// Copper the board source itself carries, as loaded by `vcad route`:
+    /// never deleted, moved, shortened or resized. Lives only in memory —
+    /// written as `manual` (so older readers still open the file) and
+    /// re-derived on every load.
+    #[serde(rename(serialize = "manual"), skip_deserializing)]
+    #[cfg_attr(feature = "ts-rs", ts(skip))]
+    Input,
+}
+
+impl CopperSource {
+    /// Copper the router must not rip: hand-placed or from the board source.
+    pub fn is_fixed(source: Option<Self>) -> bool {
+        matches!(source, Some(Self::Manual | Self::Input))
+    }
 }
 
 /// A straight routed copper trace segment.
@@ -1789,6 +1803,29 @@ impl Pcb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Input copper is written as `manual`, so a reader that only knows the
+    /// two old values (every vcad before this one) still opens the file.
+    #[test]
+    fn input_copper_is_written_as_manual() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(rename_all = "lowercase")]
+        enum OldCopperSource {
+            Autoroute,
+            Manual,
+        }
+        let json = serde_json::to_string(&CopperSource::Input).unwrap();
+        assert_eq!(json, "\"manual\"");
+        let old: OldCopperSource = serde_json::from_str(&json).unwrap();
+        assert_eq!(old, OldCopperSource::Manual);
+        let back: CopperSource = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, CopperSource::Manual);
+        assert!(serde_json::from_str::<CopperSource>("\"input\"").is_err());
+        assert!(CopperSource::is_fixed(Some(CopperSource::Input)));
+        assert!(CopperSource::is_fixed(Some(CopperSource::Manual)));
+        assert!(!CopperSource::is_fixed(Some(CopperSource::Autoroute)));
+        assert!(!CopperSource::is_fixed(None));
+    }
 
     #[test]
     fn pcb_roundtrip() {

@@ -895,6 +895,11 @@ pub(crate) fn trace_options(pr: &PhotorealOptions, png: bool) -> PathTraceOption
         // Adaptive sampling is a property of the integrator, and the
         // integrator is kosm-render's; `--no-adaptive` turns off its knob.
         adaptive: pr.adaptive,
+        // The softbox rig is studio equipment, not part of the picture: it
+        // lights the subject and shows in its reflections, but a camera that
+        // happens to face a panel sees the backdrop. The GPU tracer drops
+        // panels from camera rays by default; this is the same rule here.
+        camera_visible_lights: false,
         ..PathTraceOptions::default()
     }
 }
@@ -974,7 +979,7 @@ pub(crate) fn check_raster_opts(opts: &RasterOptions) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(super) fn cube_doc() -> String {
@@ -1395,6 +1400,85 @@ mod tests {
             ..RasterOptions::default()
         };
         assert!(frame_scene(&solids, &objects, &bad, &pr).is_err());
+    }
+
+    /// Pixels a rig panel would cover if it were drawn, sampled on a grid
+    /// across each panel in front of the camera. Ignores occlusion.
+    pub(crate) fn panels_in_frame(f: &Framing, lights: &[AreaLight]) -> Vec<(usize, usize)> {
+        let (w, h) = (f.canvas.w as f64, f.canvas.h as f64);
+        let half = (f.camera.fov_deg.to_radians() * 0.5).tan();
+        let mut out = Vec::new();
+        for l in lights {
+            for k in 0..441 {
+                let (a, b) = ((k % 21) as f64 / 10.0 - 1.0, (k / 21) as f64 / 10.0 - 1.0);
+                // Stay off the rim, where a pixel is only partly panel.
+                let d = l.center + l.u * (a * 0.9) + l.v * (b * 0.9) - f.camera.eye;
+                let z = d.dot(f.camera.forward);
+                let x = d.dot(f.camera.right) / (z * half * w / h);
+                let y = d.dot(f.camera.up) / (z * half);
+                if z > 0.0 && x.abs() < 1.0 && y.abs() < 1.0 {
+                    out.push((
+                        ((x + 1.0) * 0.5 * w) as usize,
+                        ((1.0 - y) * 0.5 * h) as usize,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// The level side view the lymb T2 renders use, at their aspect. It looks
+    /// across the subject into the key and fill softboxes.
+    pub(crate) fn side_opts(w: u32) -> RasterOptions {
+        RasterOptions {
+            view: crate::View::Orbit {
+                azimuth: 90.0,
+                elevation: 0.0,
+            },
+            size_px: w,
+            height_px: Some(w * 9 / 14),
+            ..RasterOptions::default()
+        }
+    }
+
+    /// A panel in frame must not be drawn: its pixels are the ones the same
+    /// scene gives with no rig at all. Needs no GPU, so it runs in CI.
+    #[test]
+    fn studio_lights_are_not_drawn_in_frame() {
+        let solids = crate::evaluate_vcad(&cube_doc()).unwrap();
+        let pr = PhotorealOptions {
+            spp: 4,
+            denoise: false,
+            adaptive: false,
+            ..PhotorealOptions::default()
+        };
+        let trace = |keep_rig: bool| {
+            let objects = build_objects(&solids, pr.mesh_segments()).unwrap();
+            let f = frame_scene(&solids, &objects, &side_opts(112), &pr).unwrap();
+            let mut scene = dress_scene(objects, &f, &pr).unwrap();
+            let panels = panels_in_frame(&f, &scene.lights);
+            if !keep_rig {
+                scene.lights.clear();
+            }
+            (trace_frame(&scene, &f, &pr, false), panels)
+        };
+        let ((lit, panels), (unlit, _)) = (trace(true), trace(false));
+        assert!(!panels.is_empty(), "this view must have a panel in frame");
+        let mut checked = 0;
+        for (x, y) in panels {
+            let i = (y * lit.canvas.w + x) * 3;
+            // Beside the subject and above the horizon, so what is behind the
+            // panel is noise-free sky.
+            let beside = x.abs_diff(lit.canvas.w / 2) > lit.canvas.h * 2 / 5;
+            if beside && y < lit.canvas.h / 3 {
+                assert_eq!(lit.rgb[i..i + 3], unlit.rgb[i..i + 3], "panel at {x},{y}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no panel against the sky to check");
+        // The rig is hidden, not gone: it still lights the picture.
+        let sum = |f: &Frame| f.rgb.iter().map(|&v| v as u64).sum::<u64>();
+        assert!(sum(&lit) > sum(&unlit) * 11 / 10);
     }
 
     /// `--focus-dist` moves the plane of focus; without it the camera

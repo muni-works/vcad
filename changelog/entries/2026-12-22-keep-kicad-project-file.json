@@ -1,0 +1,12 @@
+{
+  "id": "2026-12-22-keep-kicad-project-file",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "vcad route/export keep an existing KiCad project file",
+  "summary": "A .kicad_pro next to the written board is kept unless vcad wrote it and it is unchanged; vcad names where its rules and net classes differ, and says when a fresh file holds vcad's rules.",
+  "features": [
+    "pcb",
+    "kicad"
+  ]
+}

@@ -467,6 +467,9 @@ enum Commands {
     /// stripped of all routing, because absolute zero is not achievable on an
     /// imported fixture. If the loop does not converge, the offenders are
     /// reported, no fabrication files are written, and the exit code is 1.
+    ///
+    /// Unlike `vcad route`, fab-prep doesn't protect hand-laid copper yet: it
+    /// can still remove or re-route it.
     FabPrep {
         /// Routed board (.pcb.json)
         input: PathBuf,
@@ -1482,7 +1485,10 @@ fn export_file(
             output,
             stamp_board(&vcad_ecad_symbols::write_kicad_pcb_for_project(pcb)),
         )?;
-        write_board_project(output, pcb)?;
+        for c in empty_net_classes(pcb) {
+            eprintln!("warning: net class {c} has no nets");
+        }
+        write_board_project(output, input, pcb)?;
         println!(
             "Exported board ({} footprints, {} nets) to {}",
             pcb.footprints.len(),
@@ -1858,6 +1864,10 @@ fn route_file(
         .pcb
         .clone()
         .ok_or_else(|| anyhow::anyhow!("{} has no board (EcadBoard)", input.display()))?;
+    // the copper the source itself lays is never deleted, moved, shortened or
+    // resized below: the clean-up reports what it objects to instead
+    vcad_ecad_pcb::input_copper::mark_input(&mut pcb);
+    let mut input_notes = vcad_ecad_pcb::drc::input_copper_in_keepouts(&pcb);
     if let Some(spec) = fanout {
         // before everything else: the via-in-pad pad growth, the pour
         // bookkeeping, the escape's skips and the written board all see it
@@ -1987,7 +1997,7 @@ fn route_file(
         let manual: Vec<&vcad_ir::ecad::Via> = route_pcb
             .vias
             .iter()
-            .filter(|v| matches!(v.source, Some(CopperSource::Manual)))
+            .filter(|v| CopperSource::is_fixed(v.source))
             .collect::<Vec<_>>()
             .into_iter()
             .collect();
@@ -2146,9 +2156,18 @@ fn route_file(
             stamp_board(&vcad_ecad_symbols::write_kicad_pcb_for_project(&pcb)),
         )?;
     }
+    // the router's own leftovers: copper islands reaching no pad (spur
+    // pruning is left out: it cut live links in multi-hop routes). Judged
+    // with every pour in place: a via joining two pours of its net is not
+    // dead copper, even when the pours are outer ones (below).
+    let (dt, dv, kept) = vcad_ecad_pcb::drc::prune_dangling_copper_noting_input(&mut pcb);
+    if dt + dv > 0 {
+        println!("pruned dead copper: {dt} traces, {dv} vias");
+    }
+    input_notes.extend(kept);
     // Outer-layer pours are reinforcement the router ignored; KiCad's fill
     // carves overlapping ones and drops islands, so they can't be counted on
-    // to connect anything. Judge the clean-up below without them.
+    // to connect anything. Judge whether nets are connected without them.
     let outer_zones: Vec<_> = pcb
         .zones
         .iter()
@@ -2166,12 +2185,6 @@ fn route_file(
             vcad_ir::ecad::PcbLayer::FCu | vcad_ir::ecad::PcbLayer::BCu
         )
     });
-    // the router's own leftovers: copper islands reaching no pad (spur
-    // pruning is left out: it cut live links in multi-hop routes)
-    let (dt, dv) = vcad_ecad_pcb::drc::prune_dangling_copper(&mut pcb);
-    if dt + dv > 0 {
-        println!("pruned dead copper: {dt} traces, {dv} vias");
-    }
     let anchored = anchor_track_ends(&mut pcb);
     if anchored > 0 {
         println!("anchored {anchored} track ends into their pads");
@@ -2219,7 +2232,7 @@ fn route_file(
             let keep = |n: &str| !ripped.iter().any(|r| r.as_str() == n);
             // copper laid by hand (EcadVia / EcadTrace: a BGA's microvia fanout) is
             // never ripped - the second pass routes to it like the first
-            let manual = |s: &Option<CopperSource>| matches!(s, Some(CopperSource::Manual));
+            let manual = |s: &Option<CopperSource>| CopperSource::is_fixed(*s);
             again.traces = pcb
                 .traces
                 .iter()
@@ -2312,7 +2325,7 @@ fn route_file(
     }
     pcb.traces.extend(st);
     pcb.vias.extend(sv);
-    dedupe_copper(&mut pcb);
+    input_notes.extend(dedupe_copper(&mut pcb));
     // KiCad joins a track only where its end lies on copper; land the ends
     // whose copper merely grazes their target (a tangent T, a custom pad's
     // bounding box) before the leaf trim judges them.
@@ -2327,11 +2340,15 @@ fn route_file(
             q.x, q.y
         );
     }
-    let (lt, lv) = trim_leaf_copper(&mut pcb);
+    input_notes.extend(land.kept_input);
+    // the leaf trim judges with every pour back in place: an end or a via on a
+    // pour of its net is not a leaf
+    pcb.zones.extend(outer_zones);
+    let (lt, lv, kept) = trim_leaf_copper(&mut pcb);
     if lt + lv > 0 {
         println!("trimmed leaf copper: {lt} traces, {lv} vias");
     }
-    pcb.zones.extend(outer_zones);
+    input_notes.extend(kept);
     // Router vias one dielectric deep from an outer layer are microvias: the
     // maze cleared them at the microvia size, so write them at it.
     if let Some((md, mdrill)) = microvia {
@@ -2346,6 +2363,16 @@ fn route_file(
         for v in pcb.vias.iter_mut() {
             if let (Some(a), Some(b)) = (idx(v.start_layer), idx(v.end_layer)) {
                 if vcad_ecad_pcb::router::maze::is_microvia_span(&copper, a, b) {
+                    if vcad_ecad_pcb::input_copper::is_input(v.source) {
+                        if (v.diameter - md).abs() > 1e-9 || (v.drill - mdrill).abs() > 1e-9 {
+                            input_notes.push(vcad_ecad_pcb::input_copper::InputNote::via(
+                                "microvia resize",
+                                v,
+                                format!("would resize it to {md} mm / {mdrill} mm drill"),
+                            ));
+                        }
+                        continue;
+                    }
                     v.diameter = md;
                     v.drill = mdrill;
                 }
@@ -2358,11 +2385,17 @@ fn route_file(
     for m in missing_declared_pours(&declared_pours, &pcb.zones) {
         eprintln!("warning: declared {m} is missing from the routed board");
     }
+    for n in &input_notes {
+        eprintln!("warning: {n}");
+    }
+    if let Some(s) = vcad_ecad_pcb::input_copper::summary(&input_notes) {
+        eprintln!("warning: {s}");
+    }
     std::fs::write(
         output,
         stamp_board(&vcad_ecad_symbols::write_kicad_pcb_for_project(&pcb)),
     )?;
-    write_board_project(output, &pcb)?;
+    write_board_project(output, input, &pcb)?;
     println!("vcad {}", vcad_build_info::BUILD);
     println!(
         "Routed {:.1}% of connections in {:.1} s: {} traces, {} vias, {} synthesized pours -> {}",
@@ -2444,9 +2477,332 @@ fn missing_declared_pours(
         .collect()
 }
 
+/// The text variable holding a digest of the project vcad wrote, so a later
+/// run can tell its own untouched file from one edited since.
+const PROJECT_DIGEST_VAR: &str = "VCAD_PROJECT_DIGEST";
+
+/// FNV-1a, 64 bit: a stable digest with no extra dependency.
+fn fnv64(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// `project` (already stamped) with its digest filled in: the digest is of
+/// the text with the digest's own value left empty.
+fn seal_project(project: &str) -> String {
+    let blank = format!("\"{PROJECT_DIGEST_VAR}\": \"\"");
+    let unsealed = project.replacen(
+        "\"text_variables\": {",
+        &format!("\"text_variables\": {{\n    {blank},"),
+        1,
+    );
+    let digest = format!("{:016x}", fnv64(&unsealed));
+    unsealed.replacen(
+        &blank,
+        &format!("\"{PROJECT_DIGEST_VAR}\": \"{digest}\""),
+        1,
+    )
+}
+
+/// Who wrote an existing project file.
+#[derive(Debug, PartialEq)]
+enum ProjectOrigin {
+    /// vcad, and it is byte for byte what vcad wrote.
+    VcadUnchanged,
+    /// vcad, but changed since.
+    VcadEdited,
+    /// An earlier vcad build that left no digest: edits can't be ruled out.
+    VcadUnsealed,
+    /// Not vcad.
+    Other,
+}
+
+fn project_origin(text: &str) -> ProjectOrigin {
+    let key = format!("\"{PROJECT_DIGEST_VAR}\": \"");
+    let Some(at) = text.find(&key) else {
+        return if text.contains("\"VCAD_BUILD\"") {
+            ProjectOrigin::VcadUnsealed
+        } else {
+            ProjectOrigin::Other
+        };
+    };
+    let start = at + key.len();
+    let Some(len) = text[start..].find('"') else {
+        return ProjectOrigin::VcadEdited;
+    };
+    let digest = &text[start..start + len];
+    let unsealed = format!("{}{}", &text[..start], &text[start + len..]);
+    if format!("{:016x}", fnv64(&unsealed)) == digest {
+        ProjectOrigin::VcadUnchanged
+    } else {
+        ProjectOrigin::VcadEdited
+    }
+}
+
+/// Where the rules in an existing project file differ from the ones vcad
+/// worked with: the board rules and each net class, one entry per value.
+fn project_rule_differences(existing: &str, vcad: &str, nets: &[String]) -> Vec<String> {
+    let (Ok(have), Ok(ours)) = (
+        serde_json::from_str::<serde_json::Value>(existing),
+        serde_json::from_str::<serde_json::Value>(vcad),
+    ) else {
+        return vec!["it isn't JSON vcad can read".into()];
+    };
+    let num = |v: &serde_json::Value| v.as_f64();
+    let mut out = Vec::new();
+    let rules = |p: &serde_json::Value| p["board"]["design_settings"]["rules"].clone();
+    let (hr, or) = (rules(&have), rules(&ours));
+    if let Some(o) = or.as_object() {
+        for (k, ov) in o {
+            match (num(&hr[k]), num(ov)) {
+                (Some(h), Some(v)) if (h - v).abs() > 1e-9 => {
+                    out.push(format!("{k} {h} (vcad {v})"))
+                }
+                (None, Some(v)) => out.push(format!("{k} not set (vcad {v})")),
+                _ => {}
+            }
+        }
+    }
+    let classes = |p: &serde_json::Value| -> Vec<serde_json::Value> {
+        p["net_settings"]["classes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (hc, oc) = (classes(&have), classes(&ours));
+    let named = |cs: &[serde_json::Value], n: &str| {
+        cs.iter().find(|c| c["name"].as_str() == Some(n)).cloned()
+    };
+    for c in &hc {
+        let n = c["name"].as_str().unwrap_or("");
+        let Some(o) = named(&oc, n) else {
+            out.push(format!("net class {n} (vcad has none)"));
+            continue;
+        };
+        for k in [
+            "clearance",
+            "track_width",
+            "via_diameter",
+            "via_drill",
+            "diff_pair_width",
+            "diff_pair_gap",
+        ] {
+            if let (Some(h), Some(v)) = (num(&c[k]), num(&o[k])) {
+                if (h - v).abs() > 1e-9 {
+                    out.push(format!("net class {n} {k} {h} (vcad {v})"));
+                }
+            }
+        }
+    }
+    for c in &oc {
+        let n = c["name"].as_str().unwrap_or("");
+        if named(&hc, n).is_none() {
+            out.push(format!("net class {n} missing (vcad has it)"));
+        }
+    }
+    for line in net_class_differences(&have, &ours, nets) {
+        out.push(line);
+    }
+    out
+}
+
+/// Whether `name` matches a KiCad wildcard pattern (`*` any run, `?` one
+/// character), the whole name.
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    // classic two-pointer glob with backtracking on the last `*`
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < n.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == n[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(s) = star {
+            i = s + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|c| *c == '*')
+}
+
+/// Whether a KiCad net-class pattern matches `net`, as KiCad 10.0.9 does:
+/// the whole name as a wildcard (`*`, `?`, all else literal) or the whole
+/// name as a regular expression, case-sensitive. A pattern whose regular
+/// expression vcad can't evaluate (lookaround, back-references) and that
+/// doesn't match as a wildcard gives `None`; one that isn't a valid
+/// expression at all (`+5V`) is a wildcard only, as in KiCad.
+fn kicad_pattern_match(pattern: &str, net: &str) -> Option<bool> {
+    if wildcard_match(pattern, net) {
+        return Some(true);
+    }
+    match regex::Regex::new(&format!("^(?:{pattern})$")) {
+        Ok(re) => Some(re.is_match(net)),
+        Err(_) => {
+            let beyond = ["(?=", "(?!", "(?<=", "(?<!"]
+                .iter()
+                .any(|t| pattern.contains(t))
+                || (1..=9).any(|d| pattern.contains(&format!("\\{d}")));
+            (!beyond).then_some(false)
+        }
+    }
+}
+
+/// The classes a project file puts `net` in: its explicit
+/// `netclass_assignments`, then every `netclass_patterns` entry that matches,
+/// in file order. `Err` names a pattern vcad can't evaluate.
+fn project_classes_of(project: &serde_json::Value, net: &str) -> Result<Vec<String>, String> {
+    let ns = &project["net_settings"];
+    let mut classes: Vec<String> = Vec::new();
+    let mut add = |c: &str| {
+        if !classes.iter().any(|x| x == c) {
+            classes.push(c.to_string());
+        }
+    };
+    match &ns["netclass_assignments"][net] {
+        serde_json::Value::String(c) => add(c),
+        serde_json::Value::Array(cs) => cs.iter().filter_map(|c| c.as_str()).for_each(&mut add),
+        _ => {}
+    }
+    for p in ns["netclass_patterns"].as_array().into_iter().flatten() {
+        let (Some(pat), Some(class)) = (p["pattern"].as_str(), p["netclass"].as_str()) else {
+            continue;
+        };
+        match kicad_pattern_match(pat, net) {
+            Some(true) => add(class),
+            Some(false) => {}
+            None => return Err(pat.to_string()),
+        }
+    }
+    Ok(classes)
+}
+
+/// Net by net, where the kept project's class membership differs from the
+/// one vcad worked with: a net in another class, in no class (so the
+/// default), or matched by several classes, which vcad doesn't compare.
+fn net_class_differences(
+    have: &serde_json::Value,
+    ours: &serde_json::Value,
+    nets: &[String],
+) -> Vec<String> {
+    const SHOWN: usize = 12;
+    let class_of = |cs: Vec<String>| cs.into_iter().next().unwrap_or_else(|| "Default".into());
+    let mut moved = Vec::new();
+    let mut classless = Vec::new();
+    let mut several = Vec::new();
+    let mut unreadable: Option<String> = None;
+    for net in nets.iter().filter(|n| !n.is_empty()) {
+        let theirs = match project_classes_of(have, net) {
+            Ok(cs) => cs,
+            Err(pat) => {
+                unreadable.get_or_insert(pat);
+                continue;
+            }
+        };
+        let vcad = class_of(project_classes_of(ours, net).unwrap_or_default());
+        if theirs.len() > 1 {
+            several.push(format!("{net} ({})", theirs.join(", ")));
+            continue;
+        }
+        let theirs = class_of(theirs);
+        if theirs == "Default" && vcad != "Default" {
+            classless.push(net.clone());
+        } else if theirs != vcad {
+            moved.push(format!("{net} in {theirs} (vcad {vcad})"));
+        }
+    }
+    let list = |v: &[String]| {
+        let mut s = v.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+        if v.len() > SHOWN {
+            s += &format!(" and {} more", v.len() - SHOWN);
+        }
+        s
+    };
+    let mut out = Vec::new();
+    if !classless.is_empty() {
+        out.push(format!("these nets have no class: {}", list(&classless)));
+    }
+    if !moved.is_empty() {
+        out.push(format!(
+            "net classes of {} nets: {}",
+            moved.len(),
+            list(&moved)
+        ));
+    }
+    if !several.is_empty() {
+        out.push(format!(
+            "{} nets match several classes, not compared: {}",
+            several.len(),
+            list(&several)
+        ));
+    }
+    if let Some(p) = unreadable {
+        out.push(format!(
+            "net classes not compared: vcad can't evaluate the pattern {p:?}"
+        ));
+    }
+    out
+}
+
+/// The checks vcad writes as "error" in a fresh project that an existing
+/// one leaves at "warning" or "ignore", with that setting. A check the file
+/// doesn't set gets KiCad's own default. The old key `hole_near_hole` counts
+/// for `hole_to_hole`, as in KiCad: the new key wins when both are there.
+fn weaker_severities(project: &str) -> Vec<String> {
+    // KiCad's defaults for these checks (KiCad 10)
+    const DEFAULTS: [(&str, &str); 5] = [
+        ("hole_to_hole", "warning"),
+        ("holes_co_located", "warning"),
+        ("connection_width", "warning"),
+        ("hole_clearance", "error"),
+        ("copper_edge_clearance", "error"),
+    ];
+    let Ok(p) = serde_json::from_str::<serde_json::Value>(project) else {
+        return Vec::new();
+    };
+    let sev = &p["board"]["design_settings"]["rule_severities"];
+    vcad_ecad_symbols::kicad_write::ERROR_SEVERITY_RULES
+        .iter()
+        .filter_map(|key| {
+            let set = sev[*key].as_str().or_else(|| {
+                (*key == "hole_to_hole")
+                    .then(|| sev["hole_near_hole"].as_str())
+                    .flatten()
+            });
+            let (level, how) = match set {
+                Some(s) => (s.to_string(), "set"),
+                None => (
+                    DEFAULTS
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map_or("error", |(_, d)| *d)
+                        .to_string(),
+                    "KiCad's default",
+                ),
+            };
+            (level != "error").then(|| format!("{key} is {level} ({how})"))
+        })
+        .collect()
+}
+
 /// Write `<board>.kicad_pro` next to a standalone `.kicad_pcb`, so KiCad (and
-/// `kicad-cli pcb drc`) checks the board against its own design rules.
-fn write_board_project(board: &std::path::Path, pcb: &vcad_ir::ecad::Pcb) -> Result<()> {
+/// `kicad-cli pcb drc`) checks the board against the rules vcad worked with —
+/// unless a project file is already there. One vcad wrote and nobody has
+/// changed since is replaced; any other is kept byte for byte, with a line
+/// naming where its rules differ. A fresh file says its rules are vcad's,
+/// and names a project file nearby (the input's, or another in the output
+/// folder) that may hold the design's own.
+fn write_board_project(
+    board: &std::path::Path,
+    input: &std::path::Path,
+    pcb: &vcad_ir::ecad::Pcb,
+) -> Result<()> {
     if board.as_os_str() == "/dev/null" {
         return Ok(());
     }
@@ -2454,11 +2810,118 @@ fn write_board_project(board: &std::path::Path, pcb: &vcad_ir::ecad::Pcb) -> Res
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("board");
-    std::fs::write(
-        board.with_extension("kicad_pro"),
-        stamp_project(&vcad_ecad_symbols::write_kicad_pro_for_board(name, pcb)),
-    )?;
+    let path = board.with_extension("kicad_pro");
+    let ours = seal_project(&stamp_project(
+        &vcad_ecad_symbols::write_kicad_pro_for_board(name, pcb),
+    ));
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let why = match project_origin(&existing) {
+            ProjectOrigin::VcadUnchanged => None,
+            ProjectOrigin::VcadEdited => Some("vcad wrote it, but it has been changed since"),
+            ProjectOrigin::VcadUnsealed => Some(
+                "an earlier vcad build wrote it and changes to it can't be ruled out \
+                 (delete it to have vcad write its rules again)",
+            ),
+            ProjectOrigin::Other => Some("vcad didn't write it"),
+        };
+        if let Some(why) = why {
+            let nets: Vec<String> = pcb.nets.iter().map(|n| n.name.clone()).collect();
+            let diffs = project_rule_differences(&existing, &ours, &nets);
+            if diffs.is_empty() {
+                eprintln!(
+                    "warning: kept {} ({why}); its rules match the ones vcad worked with",
+                    path.display()
+                );
+            } else {
+                eprintln!(
+                    "warning: kept {} ({why}), but it doesn't match: {}",
+                    path.display(),
+                    diffs.join("; ")
+                );
+            }
+            eprintln!(
+                "warning: {} contains vcad's net classes; KiCad uses them before the project's",
+                board.display()
+            );
+            let weak = weaker_severities(&existing);
+            if !weak.is_empty() {
+                eprintln!(
+                    "warning: {} doesn't treat these checks as errors: {}",
+                    path.display(),
+                    weak.join(", ")
+                );
+            }
+            return Ok(());
+        }
+    } else if path.exists() {
+        // there, but not readable as text: leave it be
+        eprintln!("warning: kept {}: vcad couldn't read it", path.display());
+        return Ok(());
+    }
+    std::fs::write(&path, &ours)?;
+    let mut note = format!(
+        "warning: wrote {} with vcad's rules, not the design's: check them before relying on them",
+        path.display()
+    );
+    if pcb.rules.class_rules.is_empty() {
+        note += "; the board names no net classes, so every net is in the default class";
+    }
+    eprintln!("{note}");
+    for other in nearby_projects(board, input) {
+        eprintln!(
+            "warning: {} exists: if it holds the design's rules, copy it to {}",
+            other.display(),
+            path.display()
+        );
+    }
     Ok(())
+}
+
+/// Project files that may hold the design's rules for a board written to
+/// `board` from `input`: the input's own `.kicad_pro`, and any other
+/// `.kicad_pro` in the output folder that vcad didn't write.
+fn nearby_projects(board: &std::path::Path, input: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let own = board.with_extension("kicad_pro");
+    let not_vcad = |p: &std::path::Path| {
+        std::fs::read_to_string(p).is_ok_and(|t| project_origin(&t) == ProjectOrigin::Other)
+    };
+    let mut found = Vec::new();
+    let from_input = input.with_extension("kicad_pro");
+    if from_input != own && from_input.is_file() && not_vcad(&from_input) {
+        found.push(from_input);
+    }
+    let dir = board
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+        let mut more: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "kicad_pro"))
+            .filter(|p| canon(p) != canon(&own) && !found.iter().any(|f| canon(f) == canon(p)))
+            .filter(|p| not_vcad(p))
+            .collect();
+        more.sort();
+        found.extend(more);
+    }
+    found
+}
+
+/// Net classes the board declares that no net is in, one name each.
+fn empty_net_classes(pcb: &vcad_ir::ecad::Pcb) -> Vec<String> {
+    pcb.rules
+        .class_rules
+        .iter()
+        .filter(|c| {
+            pcb.rules
+                .net_class_assignments
+                .get(&c.name)
+                .is_none_or(|nets| nets.iter().all(|n| n.is_empty()))
+        })
+        .map(|c| c.name.clone())
+        .collect()
 }
 
 fn export_loon(doc: &vcad_ir::Document, output: &PathBuf) -> Result<()> {
@@ -4683,15 +5146,421 @@ mod route_pour_tests {
     fn written_project_names_the_build_that_wrote_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("b.kicad_pcb");
-        write_board_project(&path, &board()).unwrap();
+        write_board_project(&path, &dir.path().join("b.vcad"), &board()).unwrap();
         let project: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(path.with_extension("kicad_pro")).unwrap(),
         )
         .unwrap();
         assert_eq!(
-            project["text_variables"],
-            serde_json::json!({ "VCAD_BUILD": vcad_build_info::BUILD })
+            project["text_variables"]["VCAD_BUILD"],
+            serde_json::json!(vcad_build_info::BUILD)
         );
+    }
+
+    /// A user's project file, with a net class of its own: what a KiCad
+    /// designer would have beside the board.
+    const USER_PROJECT: &str = r#"{
+  "board": { "design_settings": { "rules": { "min_clearance": 0.2, "min_copper_edge_clearance": 0.5 } } },
+  "net_settings": {
+    "classes": [
+      { "name": "Default", "clearance": 0.2, "track_width": 0.25, "via_diameter": 0.6, "via_drill": 0.3 },
+      { "name": "HV", "clearance": 1.5, "track_width": 1.0, "via_diameter": 0.8, "via_drill": 0.4 }
+    ],
+    "netclass_patterns": [ { "netclass": "HV", "pattern": "VA" } ]
+  },
+  "text_variables": {}
+}
+"#;
+
+    /// The files a KiCad project keeps beside its board, as a user left them.
+    fn user_files(dir: &std::path::Path, stem: &str) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let files = [
+            ("kicad_pro", USER_PROJECT.as_bytes().to_vec()),
+            (
+                "kicad_dru",
+                b"(version 1)\n(rule hv (constraint clearance (min 1.5mm)))\n".to_vec(),
+            ),
+            (
+                "kicad_prl",
+                b"{ \"board\": { \"active_layer\": 0 } }\n".to_vec(),
+            ),
+        ];
+        files
+            .into_iter()
+            .map(|(ext, bytes)| {
+                let p = dir.join(format!("{stem}.{ext}"));
+                std::fs::write(&p, &bytes).unwrap();
+                (p, bytes)
+            })
+            .collect()
+    }
+
+    fn unchanged(files: &[(std::path::PathBuf, Vec<u8>)]) {
+        for (p, bytes) in files {
+            assert_eq!(&std::fs::read(p).unwrap(), bytes, "{} changed", p.display());
+        }
+    }
+
+    fn board_doc(dir: &std::path::Path) -> PathBuf {
+        let mut doc = vcad_ir::Document::new();
+        doc.pcb = Some(board());
+        let input = dir.join("in.vcad");
+        std::fs::write(&input, doc.to_json().unwrap()).unwrap();
+        input
+    }
+
+    #[test]
+    fn export_keeps_the_project_files_beside_the_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = board_doc(dir.path());
+        let files = user_files(dir.path(), "b");
+        export_file(&input, &dir.path().join("b.kicad_pcb"), false, &[]).unwrap();
+        unchanged(&files);
+    }
+
+    #[test]
+    fn route_keeps_the_project_files_beside_the_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = board_doc(dir.path());
+        let files = user_files(dir.path(), "b");
+        route_file(
+            &input,
+            &dir.path().join("b.kicad_pcb"),
+            None,
+            &[],
+            false,
+            false,
+            None,
+            true,
+            0.1,
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        unchanged(&files);
+    }
+
+    #[test]
+    fn a_missing_project_is_written_as_vcads_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        write_board_project(&path, &dir.path().join("b.vcad"), &board()).unwrap();
+        let text = std::fs::read_to_string(path.with_extension("kicad_pro")).unwrap();
+        assert_eq!(project_origin(&text), ProjectOrigin::VcadUnchanged);
+        serde_json::from_str::<serde_json::Value>(&text).unwrap();
+    }
+
+    #[test]
+    fn an_unchanged_project_vcad_wrote_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        let pro = path.with_extension("kicad_pro");
+        let input = dir.path().join("b.vcad");
+        write_board_project(&path, &input, &board()).unwrap();
+        let first = std::fs::read_to_string(&pro).unwrap();
+        let mut wider = board();
+        wider.rules.default_rules.clearance += 0.1;
+        write_board_project(&path, &input, &wider).unwrap();
+        let second = std::fs::read_to_string(&pro).unwrap();
+        assert_ne!(first, second, "vcad's own untouched file follows the board");
+        assert_eq!(project_origin(&second), ProjectOrigin::VcadUnchanged);
+    }
+
+    #[test]
+    fn a_project_vcad_wrote_and_someone_edited_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        let pro = path.with_extension("kicad_pro");
+        let input = dir.path().join("b.vcad");
+        write_board_project(&path, &input, &board()).unwrap();
+        let edited = std::fs::read_to_string(&pro).unwrap().replacen(
+            "\"min_clearance\": ",
+            "\"min_clearance\": 1",
+            1,
+        );
+        std::fs::write(&pro, &edited).unwrap();
+        assert_eq!(project_origin(&edited), ProjectOrigin::VcadEdited);
+        let mut other = board();
+        other.rules.default_rules.clearance += 0.1;
+        write_board_project(&path, &input, &other).unwrap();
+        assert_eq!(std::fs::read_to_string(&pro).unwrap(), edited);
+    }
+
+    #[test]
+    fn a_project_from_a_build_without_a_digest_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        let pro = path.with_extension("kicad_pro");
+        let old = stamp_project(&vcad_ecad_symbols::write_kicad_pro_for_board("b", &board()));
+        std::fs::write(&pro, &old).unwrap();
+        assert_eq!(project_origin(&old), ProjectOrigin::VcadUnsealed);
+        write_board_project(&path, &dir.path().join("b.vcad"), &board()).unwrap();
+        assert_eq!(std::fs::read_to_string(&pro).unwrap(), old);
+    }
+
+    #[test]
+    fn rule_differences_name_the_values() {
+        let ours = seal_project(&stamp_project(
+            &vcad_ecad_symbols::write_kicad_pro_for_board("b", &board()),
+        ));
+        let nets: Vec<String> = board().nets.iter().map(|n| n.name.clone()).collect();
+        let d = project_rule_differences(USER_PROJECT, &ours, &nets).join("; ");
+        assert!(d.contains("net class HV (vcad has none)"), "{d}");
+        assert!(d.contains("VA in HV (vcad Default)"), "{d}");
+        assert!(project_rule_differences(&ours, &ours, &nets).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_project_raises_the_hole_and_width_checks_to_error() {
+        let pro: serde_json::Value =
+            serde_json::from_str(&vcad_ecad_symbols::write_kicad_pro_for_board("b", &board()))
+                .unwrap();
+        let ds = &pro["board"]["design_settings"];
+        for k in [
+            "hole_to_hole",
+            "holes_co_located",
+            "connection_width",
+            "hole_clearance",
+            "copper_edge_clearance",
+        ] {
+            assert_eq!(ds["rule_severities"][k], "error", "{k}");
+        }
+        assert_eq!(
+            ds["rules"]["min_connection"],
+            serde_json::json!(board().rules.default_rules.trace_width)
+        );
+        assert!(weaker_severities(&pro.to_string()).is_empty());
+    }
+
+    #[test]
+    fn a_kept_projects_weaker_checks_are_named_old_key_included() {
+        // nothing set: KiCad's defaults leave the first three at warning
+        let none = weaker_severities(USER_PROJECT).join(", ");
+        assert_eq!(
+            none,
+            "hole_to_hole is warning (KiCad's default), holes_co_located is warning \
+             (KiCad's default), connection_width is warning (KiCad's default)"
+        );
+        let old_key = serde_json::json!({ "board": { "design_settings": { "rule_severities": {
+            "hole_near_hole": "error", "holes_co_located": "error",
+            "connection_width": "error", "hole_clearance": "ignore"
+        }}}});
+        assert_eq!(
+            weaker_severities(&old_key.to_string()),
+            ["hole_clearance is ignore (set)"]
+        );
+        // the new key wins over the old one
+        let both = serde_json::json!({ "board": { "design_settings": { "rule_severities": {
+            "hole_near_hole": "error", "hole_to_hole": "warning", "holes_co_located": "error",
+            "connection_width": "error"
+        }}}});
+        assert_eq!(
+            weaker_severities(&both.to_string()),
+            ["hole_to_hole is warning (set)"]
+        );
+    }
+
+    /// What KiCad 10.0.9 itself put in a class for each pattern, on a
+    /// made-up board (`kicad-cli pcb drc`, one pattern per run).
+    #[test]
+    fn patterns_match_as_kicad_10_0_9_matched_them() {
+        let nets = [
+            "+5V",
+            "/sheet/SIG",
+            "D[0]",
+            "A*B",
+            "AxB",
+            "VBUS",
+            "VBUS2",
+            "X.Y",
+            "XzY",
+            "CLK_P",
+            "clk_p2",
+            "GND",
+        ];
+        let cases: [(&str, &[&str]); 17] = [
+            ("+5V", &["+5V"]),
+            ("/sheet/SIG", &["/sheet/SIG"]),
+            ("D[0]", &["D[0]"]),
+            ("A*B", &["A*B", "AxB"]),
+            ("VBUS", &["VBUS"]),
+            ("V*", &["VBUS", "VBUS2"]),
+            ("X.Y", &["X.Y", "XzY"]),
+            ("^CLK", &[]),
+            ("clk_p", &[]),
+            ("CLK_P", &["CLK_P"]),
+            ("CLK.*", &["CLK_P"]),
+            ("(VBUS|GND)", &["VBUS", "GND"]),
+            ("VB.S2?", &["VBUS", "VBUS2"]),
+            ("vbus", &[]),
+            ("D\\[0\\]", &["D[0]"]),
+            ("A\\*B", &["A*B"]),
+            ("[XA].[YB]", &["A*B", "AxB", "X.Y", "XzY"]),
+        ];
+        for (pat, want) in cases {
+            let got: Vec<&str> = nets
+                .iter()
+                .copied()
+                .filter(|n| kicad_pattern_match(pat, n) == Some(true))
+                .collect();
+            assert_eq!(got, want, "pattern {pat:?}");
+        }
+        assert_eq!(kicad_pattern_match("(?=V)V.", "VA"), None);
+    }
+
+    #[test]
+    fn class_membership_follows_kicads_patterns() {
+        assert!(wildcard_match("V*", "VA"));
+        assert!(wildcard_match("?A", "VA"));
+        assert!(wildcard_match("*", ""));
+        assert!(!wildcard_match("V?", "VAB"));
+        assert!(wildcard_match("PACK_*_SENSE", "PACK_P1_SENSE"));
+        let project = serde_json::json!({ "net_settings": {
+            "netclass_assignments": { "SIG": "Fast" },
+            "netclass_patterns": [
+                { "netclass": "Power", "pattern": "V*" },
+                { "netclass": "Ground", "pattern": "GND" },
+                { "netclass": "Power", "pattern": "VA" }
+            ]
+        }});
+        assert_eq!(project_classes_of(&project, "VB").unwrap(), ["Power"]);
+        assert_eq!(project_classes_of(&project, "SIG").unwrap(), ["Fast"]);
+        assert!(project_classes_of(&project, "OTHER").unwrap().is_empty());
+        let regex = serde_json::json!({ "net_settings": {
+            "netclass_patterns": [ { "netclass": "P", "pattern": "(?=V)V." } ]
+        }});
+        assert!(project_classes_of(&regex, "VA").is_err());
+        // a net in vcad's class but missing from the kept file's, one in two
+        // classes, and a pattern vcad can't read are each named
+        let ours = serde_json::json!({ "net_settings": {
+            "netclass_patterns": [
+                { "netclass": "Power", "pattern": "VA" },
+                { "netclass": "Power", "pattern": "VB" }
+            ]
+        }});
+        let have = serde_json::json!({ "net_settings": {
+            "netclass_patterns": [
+                { "netclass": "Power", "pattern": "VA" },
+                { "netclass": "Power", "pattern": "G*" },
+                { "netclass": "Ground", "pattern": "GND" }
+            ]
+        }});
+        let nets: Vec<String> = ["VA", "VB", "GND"].map(String::from).to_vec();
+        let d = net_class_differences(&have, &ours, &nets).join("; ");
+        assert!(d.contains("these nets have no class: VB"), "{d}");
+        assert!(d.contains("GND (Power, Ground)"), "{d}");
+        assert!(!d.contains("VA in"), "{d}");
+        let d = net_class_differences(&regex, &ours, &nets).join("; ");
+        assert!(d.contains("can't evaluate the pattern"), "{d}");
+    }
+
+    /// A made-up Loon board with a net class, end to end: `vcad export` and
+    /// `vcad route` each write a fresh project carrying every class with its
+    /// values and its nets.
+    #[test]
+    fn loon_net_classes_reach_the_written_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Test.pretty");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(
+            lib.join("Two.kicad_mod"),
+            "(footprint \"Two\" (layer \"F.Cu\")\n\
+             \t(pad \"1\" smd rect (at -1 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\"))\n\
+             \t(pad \"2\" smd rect (at 1 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\"))\n)\n",
+        )
+        .unwrap();
+        // footprint lookup reads this once per process; only this test sets it
+        std::env::set_var("VCAD_KICAD_FOOTPRINTS", dir.path());
+        let src = dir.path().join("cls.loon");
+        std::fs::write(
+            &src,
+            "[EcadComponent \"R1\" \"1k\" \"Test:Two\" 10 10 0]\n\
+             [EcadComponent \"R2\" \"1k\" \"Test:Two\" 20 10 0]\n\
+             [EcadConn \"HV\" \"R1.1\"]\n[EcadConn \"HV\" \"R2.1\"]\n\
+             [EcadConn \"SIG\" \"R1.2\"]\n[EcadConn \"SIG\" \"R2.2\"]\n\
+             [EcadClass \"Power\" 1.0 1.5 0.8 0.4]\n\
+             [EcadInClass \"HV\" \"Power\"]\n\
+             [EcadBoard 0 0 30 20 0 1.6 2]\n\
+             [EcadPlace \"R1\" 10 10 0]\n[EcadPlace \"R2\" 20 10 0]\n",
+        )
+        .unwrap();
+        let check = |pro: &std::path::Path| {
+            let p: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(pro).unwrap()).unwrap();
+            let classes = p["net_settings"]["classes"].as_array().unwrap();
+            let power = classes
+                .iter()
+                .find(|c| c["name"] == "Power")
+                .unwrap_or_else(|| panic!("no Power class in {}: {classes:?}", pro.display()));
+            assert_eq!(power["track_width"], 1.0);
+            assert_eq!(power["clearance"], 1.5);
+            assert_eq!(power["via_diameter"], 0.8);
+            assert_eq!(power["via_drill"], 0.4);
+            assert_eq!(project_classes_of(&p, "HV").unwrap(), ["Power"]);
+            assert!(project_classes_of(&p, "SIG").unwrap().is_empty());
+        };
+        let exported = dir.path().join("exp").join("cls.kicad_pcb");
+        std::fs::create_dir_all(exported.parent().unwrap()).unwrap();
+        export_file(&src, &exported, false, &[]).unwrap();
+        check(&exported.with_extension("kicad_pro"));
+        let routed = dir.path().join("rt").join("cls.kicad_pcb");
+        std::fs::create_dir_all(routed.parent().unwrap()).unwrap();
+        route_file(
+            &src,
+            &routed,
+            None,
+            &[],
+            false,
+            false,
+            None,
+            true,
+            0.1,
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        check(&routed.with_extension("kicad_pro"));
+    }
+
+    #[test]
+    fn a_project_under_another_name_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("out")).unwrap();
+        let input = dir.path().join("src").join("a.vcad");
+        std::fs::write(input.with_extension("kicad_pro"), USER_PROJECT).unwrap();
+        let board_path = dir.path().join("out").join("b.kicad_pcb");
+        std::fs::write(dir.path().join("out").join("c.kicad_pro"), USER_PROJECT).unwrap();
+        let names: Vec<String> = nearby_projects(&board_path, &input)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.kicad_pro", "c.kicad_pro"]);
+        // a project vcad wrote for another board is not the design's
+        write_board_project(
+            &dir.path().join("out").join("d.kicad_pcb"),
+            &input,
+            &board(),
+        )
+        .unwrap();
+        assert_eq!(nearby_projects(&board_path, &input).len(), 2);
+    }
+
+    #[test]
+    fn net_classes_without_nets_are_named() {
+        let mut pcb = board();
+        let mut hv = pcb.rules.default_rules.clone();
+        hv.name = "HV".into();
+        pcb.rules.class_rules.push(hv);
+        assert_eq!(empty_net_classes(&pcb), ["HV"]);
+        pcb.rules
+            .net_class_assignments
+            .insert("HV".into(), vec!["VA".into()]);
+        assert!(empty_net_classes(&pcb).is_empty());
     }
 
     /// Not a check of its own: one route for the thread-count test below.
@@ -4893,6 +5762,74 @@ mod tests {
         assert_eq!(joint.state, 45.0);
     }
 
+    /// Hand-laid copper the board source carries comes out of `vcad route`
+    /// exactly as drawn: no via joining only two outer pours is pruned, no
+    /// stub with a free end is trimmed, no source via is resized under
+    /// `--microvia`, no duplicate is dropped, and no stub is added on top of
+    /// an end that already lies on its pad.
+    #[test]
+    fn route_keeps_every_piece_of_source_copper() {
+        let src = vcad_ecad_symbols::kicad_pcb::parse_kicad_pcb(include_str!(
+            "../testdata/hand_copper.kicad_pcb"
+        ))
+        .unwrap();
+        // a keepout over the two vias that join only the outer pours: the
+        // source asks for them there, so they stay (and are reported)
+        let mut src = src;
+        src.keepouts.push(vcad_ir::ecad::Keepout {
+            outline: vec![
+                vcad_ir::Vec2::new(9.0, 6.0),
+                vcad_ir::Vec2::new(15.0, 6.0),
+                vcad_ir::Vec2::new(15.0, 8.0),
+                vcad_ir::Vec2::new(9.0, 8.0),
+            ],
+            layers: vec![vcad_ir::ecad::PcbLayer::FCu, vcad_ir::ecad::PcbLayer::BCu],
+            no_tracks: false,
+            no_vias: true,
+            no_pour: false,
+            no_components: false,
+        });
+        let mut doc = Document::new();
+        doc.pcb = Some(src.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("hand.vcad");
+        let output = dir.path().join("hand.kicad_pcb");
+        std::fs::write(&input, doc.to_json().unwrap()).unwrap();
+        route_file(
+            &input,
+            &output,
+            None,
+            &[],
+            false,
+            false,
+            Some("0.25,0.10"),
+            true,
+            1.0,
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let routed = vcad_ecad_symbols::kicad_pcb::parse_kicad_pcb(
+            &std::fs::read_to_string(&output).unwrap(),
+        )
+        .unwrap();
+        let report = vcad_ecad_pcb::input_copper::compare_hand_copper(&src, &routed);
+        assert!(
+            report.source_intact(),
+            "source copper changed: traces {:?}, vias {:?}",
+            report.changed_traces,
+            report.changed_vias
+        );
+        assert!(
+            report.added_traces.is_empty() && report.added_vias.is_empty(),
+            "copper added on nets the source already connects: traces {:?}, vias {:?}",
+            report.added_traces,
+            report.added_vias
+        );
+    }
+
     fn cube_doc() -> Document {
         let mut doc = Document::new();
         doc.nodes.insert(
@@ -4982,10 +5919,21 @@ fn anchor_track_ends(pcb: &mut vcad_ir::ecad::Pcb) -> usize {
             if hits.clone().any(|((inside, _), _)| inside) {
                 continue;
             }
+            // a source end that lies on its pad (edge included) is joined as
+            // the source drew it: no stub on top
+            if vcad_ecad_pcb::input_copper::is_input(t.source)
+                && pads
+                    .iter()
+                    .filter(|p| p.0 == t.net && p.1.contains(&t.layer))
+                    .any(|p| test(q, p.2, p.3, p.4, p.5, 1e-6).1)
+            {
+                continue;
+            }
             if let Some((_, c)) = hits.find(|((_, touch), _)| *touch) {
                 let mut seg = t.clone();
                 seg.start = q;
                 seg.end = c;
+                seg.source = Some(vcad_ir::ecad::CopperSource::Autoroute);
                 extra.push(seg);
             }
         }
@@ -5477,7 +6425,11 @@ fn dangling_ends(
 /// that reach copper of their net on fewer than two layers, repeatedly. A
 /// trace on a layer its net pours is never free (the pour picks it up). A net
 /// whose continuity would get worse keeps its copper.
-fn trim_leaf_copper(pcb: &mut vcad_ir::ecad::Pcb) -> (usize, usize) {
+fn trim_leaf_copper(
+    pcb: &mut vcad_ir::ecad::Pcb,
+) -> (usize, usize, Vec<vcad_ecad_pcb::input_copper::InputNote>) {
+    use vcad_ecad_pcb::input_copper::{is_input, InputNote};
+    let mut notes: Vec<InputNote> = Vec::new();
     let near = |a: vcad_ir::Vec2, b: vcad_ir::Vec2, r: f64| (a.x - b.x).hypot(a.y - b.y) < r;
     let poured: std::collections::BTreeSet<(String, vcad_ir::ecad::PcbLayer)> =
         pcb.zones.iter().map(|z| (z.net.clone(), z.layer)).collect();
@@ -5495,11 +6447,24 @@ fn trim_leaf_copper(pcb: &mut vcad_ir::ecad::Pcb) -> (usize, usize) {
             .collect();
         let t0 = pcb.traces.len();
         pcb.traces.retain(|t| {
-            !free.iter().any(|e| {
+            let leaf = free.iter().any(|e| {
                 e.1 == t.net
                     && e.2 == t.layer
                     && (near(e.0, t.start, 1e-3) || near(e.0, t.end, 1e-3))
-            })
+            });
+            // input copper stays; say once that it has a free end
+            if leaf && is_input(t.source) {
+                let n = InputNote::trace(
+                    "trim",
+                    t,
+                    "would remove it: it has an end on no copper of its net",
+                );
+                if !notes.contains(&n) {
+                    notes.push(n);
+                }
+                return true;
+            }
+            !leaf
         });
         let dt = t0 - pcb.traces.len();
         // vias: layers on which the via meets its net's copper
@@ -5528,10 +6493,6 @@ fn trim_leaf_copper(pcb: &mut vcad_ir::ecad::Pcb) -> (usize, usize) {
             .collect();
         let idx = |l: vcad_ir::ecad::PcbLayer| copper.iter().position(|&c| c == l);
         pcb.vias.retain(|v| {
-            // hand-laid copper (a BGA's fanout) stays whether or not it was used
-            if matches!(v.source, Some(vcad_ir::ecad::CopperSource::Manual)) {
-                return true;
-            }
             let mut layers: std::collections::BTreeSet<vcad_ir::ecad::PcbLayer> = traces
                 .iter()
                 .filter(|t| {
@@ -5569,7 +6530,22 @@ fn trim_leaf_copper(pcb: &mut vcad_ir::ecad::Pcb) -> (usize, usize) {
                     layers.extend(&copper[lo..=hi]);
                 }
             }
-            layers.len() >= 2
+            if layers.len() >= 2 {
+                return true;
+            }
+            // hand-laid or source copper (a BGA's fanout) stays whether or not it
+            // was used; say once that source copper reaches too few layers
+            if is_input(v.source) {
+                let n = InputNote::via(
+                    "trim",
+                    v,
+                    "would remove it: it meets its net on fewer than two layers",
+                );
+                if !notes.contains(&n) {
+                    notes.push(n);
+                }
+            }
+            vcad_ir::ecad::CopperSource::is_fixed(v.source)
         });
         let dv = v0 - pcb.vias.len();
         nt += dt;
@@ -5597,7 +6573,7 @@ fn trim_leaf_copper(pcb: &mut vcad_ir::ecad::Pcb) -> (usize, usize) {
                 .extend(orig.vias.iter().filter(|v| v.net == n).cloned());
         }
     }
-    (nt, nv)
+    (nt, nv, notes)
 }
 
 /// Even-odd point-in-polygon test.
@@ -5626,29 +6602,50 @@ fn seg_dist(p: vcad_ir::Vec2, a: vcad_ir::Vec2, b: vcad_ir::Vec2) -> f64 {
 }
 
 /// Drop exact duplicate traces and vias (clean-up passes can re-add a stub).
-fn dedupe_copper(pcb: &mut vcad_ir::ecad::Pcb) {
+/// Input copper is never dropped: a router copy of it goes instead, and a
+/// duplicate within the input itself stays and is noted.
+fn dedupe_copper(pcb: &mut vcad_ir::ecad::Pcb) -> Vec<vcad_ecad_pcb::input_copper::InputNote> {
+    use vcad_ecad_pcb::input_copper::{is_input, InputNote};
     let key = |p: vcad_ir::Vec2| ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64);
-    let mut seen = std::collections::BTreeSet::new();
-    pcb.traces.retain(|t| {
+    let tkey = |t: &vcad_ir::ecad::Trace| {
         let (a, b) = (key(t.start), key(t.end));
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        seen.insert((
+        (
             t.net.clone(),
             format!("{:?}", t.layer),
             a,
             b,
             (t.width * 1e4).round() as i64,
-        ))
-    });
-    let mut seen = std::collections::BTreeSet::new();
+        )
+    };
     // a via's span is part of its identity: an HDI stack is two or more vias
     // at one point (F-In1 + In1-In3), and keying on position alone kept the
     // first and dropped the rest - the stack's lower hop vanished
-    pcb.vias.retain(|v| {
-        seen.insert((
+    let vkey = |v: &vcad_ir::ecad::Via| {
+        (
             v.net.clone(),
             key(v.position),
             format!("{:?}{:?}", v.start_layer, v.end_layer),
-        ))
-    });
+        )
+    };
+    let mut notes = Vec::new();
+    const WHY: &str = "would remove it as an exact duplicate";
+    // input copies claim their keys first, so a router copy is the one dropped
+    let mut seen = std::collections::BTreeSet::new();
+    for t in pcb.traces.iter().filter(|t| is_input(t.source)) {
+        if !seen.insert(tkey(t)) {
+            notes.push(InputNote::trace("dedupe", t, WHY));
+        }
+    }
+    pcb.traces
+        .retain(|t| is_input(t.source) || seen.insert(tkey(t)));
+    let mut seen = std::collections::BTreeSet::new();
+    for v in pcb.vias.iter().filter(|v| is_input(v.source)) {
+        if !seen.insert(vkey(v)) {
+            notes.push(InputNote::via("dedupe", v, WHY));
+        }
+    }
+    pcb.vias
+        .retain(|v| is_input(v.source) || seen.insert(vkey(v)));
+    notes
 }

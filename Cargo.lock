@@ -2603,7 +2603,7 @@ dependencies = [
 [[package]]
 name = "kosm-render"
 version = "0.2.0"
-source = "git+https://github.com/ecto/kosm?rev=e2189c7830ad549e8c5d0d86276116eac90e7037#e2189c7830ad549e8c5d0d86276116eac90e7037"
+source = "git+https://github.com/ecto/kosm?rev=297c8aa186158719bfc99618bffc280c50fe3e6d#297c8aa186158719bfc99618bffc280c50fe3e6d"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -5533,6 +5533,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "regex",
  "rustls 0.23.46",
  "rustyline",
  "serde",

@@ -539,6 +539,98 @@ mod tests {
         check_supported(&opts(), &PhotorealOptions::default()).expect("defaults must work on GPU");
     }
 
+    /// A chrome ball on the studio floor: the scene where the rig is both in
+    /// frame behind the subject and mirrored in it.
+    const CHROME_BALL: &str = r#"{
+  "version": "0.1",
+  "nodes": {
+    "1": { "id": 1, "name": "ball", "op": { "type": "Sphere", "radius": 10, "segments": 96 } }
+  },
+  "materials": {
+    "chrome": { "name": "chrome", "color": [0.95, 0.95, 0.95], "metallic": 1.0, "roughness": 0.1 }
+  },
+  "part_materials": {},
+  "roots": [{ "root": 1, "material": "chrome" }]
+}"#;
+
+    /// PSNR over the pixels `keep` selects, in dB.
+    fn psnr(a: &Frame, b: &Frame, keep: impl Fn(usize, usize) -> bool) -> f64 {
+        let w = a.canvas.w;
+        let (mut sq, mut n) = (0.0f64, 0.0f64);
+        for i in (0..a.rgb.len() / 3).filter(|i| keep(i % w, i / w)) {
+            for c in 0..3 {
+                sq += (a.rgb[i * 3 + c] as f64 - b.rgb[i * 3 + c] as f64).powi(2);
+                n += 1.0;
+            }
+        }
+        10.0 * (255.0f64 * 255.0 / (sq / n).max(1e-9)).log10()
+    }
+
+    /// Both tracers, one scene, a softbox in frame and in the mirror. The
+    /// panel is absent behind the ball in both and present on it in both.
+    #[test]
+    fn hidden_studio_lights_match_the_cpu_and_still_reflect() {
+        use crate::photoreal::tests::{panels_in_frame, side_opts};
+        let opts = side_opts(224);
+        let pr = PhotorealOptions {
+            spp: 128,
+            seed: 7,
+            denoise: false,
+            adaptive: false,
+            ..Default::default()
+        };
+        let gpu = match rasterize(CHROME_BALL, &opts, &pr, false, None) {
+            Ok(f) => f,
+            Err(e) if e.contains("no compatible GPU adapter") || e.contains("device was lost") => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("GPU render failed: {e}"),
+        };
+
+        // The same frame on the CPU, and with the rig switched off.
+        let solids = evaluate_vcad(CHROME_BALL).unwrap();
+        let cpu = |rig: bool| {
+            let objects = photoreal::build_objects(&solids, pr.mesh_segments()).unwrap();
+            let f = photoreal::frame_scene(&solids, &objects, &opts, &pr).unwrap();
+            let mut scene = photoreal::dress_scene(objects, &f, &pr).unwrap();
+            assert!(
+                !panels_in_frame(&f, &scene.lights).is_empty(),
+                "a panel must be in frame or this test checks nothing"
+            );
+            if !rig {
+                scene.lights.clear();
+            }
+            photoreal::trace_frame(&scene, &f, &pr, false)
+        };
+        let (lit, unlit) = (cpu(true), cpu(false));
+
+        // The ball fills 0.6 of the frame height, centred.
+        let (w, h) = (lit.canvas.w as f64, lit.canvas.h as f64);
+        let r = |x: usize, y: usize| {
+            ((x as f64 + 0.5 - w / 2.0).powi(2) + (y as f64 + 0.5 - h / 2.0).powi(2)).sqrt() / h
+        };
+        let on_ball = |x: usize, y: usize| r(x, y) < 0.27;
+        // Behind it, above the horizon: the two floors end differently.
+        let sky = |x: usize, y: usize| r(x, y) > 0.33 && (y as f64) < h * 0.4;
+
+        let sky_db = psnr(&gpu, &lit, sky);
+        let ball_db = psnr(&gpu, &lit, on_ball);
+        let ball_no_rig_db = psnr(&gpu, &unlit, on_ball);
+        eprintln!(
+            "sky {sky_db:.1} dB, ball {ball_db:.1} dB, ball vs no rig {ball_no_rig_db:.1} dB"
+        );
+        assert!(
+            sky_db > 40.0,
+            "a panel is drawn behind the subject: {sky_db:.1} dB"
+        );
+        assert!(ball_db > 24.0, "the reflections disagree: {ball_db:.1} dB");
+        assert!(
+            ball_no_rig_db < ball_db - 6.0,
+            "the ball looks the same with no rig, so the panels are not in its reflection"
+        );
+    }
+
     /// The floor quad must actually be under the subject and wider than it,
     /// or the "studio sweep" is a stripe.
     #[test]

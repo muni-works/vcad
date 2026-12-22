@@ -2842,6 +2842,9 @@ fn write_kicad_pro(name: &str, root_uuid: &str, pcb: &Pcb) -> String {
         // flags manufacturers' own land patterns (USB-C shell pins sit ~0.19 mm off)
         "min_hole_clearance": r.default_rules.clearance,
         "min_copper_edge_clearance": r.edge_clearance,
+        // the narrowest copper vcad itself lays: KiCad's connection-width
+        // check does nothing without a minimum
+        "min_connection": min_connection(pcb),
     });
     let by_id: BTreeMap<&str, &str> = pcb
         .nets
@@ -2893,6 +2896,39 @@ fn write_kicad_pro(name: &str, root_uuid: &str, pcb: &Pcb) -> String {
     write_kicad_pro_json(name, root_uuid, rules, classes, patterns)
 }
 
+/// Checks a fresh project raises to "error". KiCad only warns about the
+/// first three by default, though a fab rejects such holes and such a
+/// narrow connection; the last two are errors by default and are written
+/// explicitly so the file says so.
+pub const ERROR_SEVERITY_RULES: [&str; 5] = [
+    "hole_to_hole",
+    "holes_co_located",
+    "connection_width",
+    "hole_clearance",
+    "copper_edge_clearance",
+];
+
+fn rule_severities() -> serde_json::Value {
+    ERROR_SEVERITY_RULES
+        .iter()
+        .map(|k| (k.to_string(), serde_json::json!("error")))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// The narrowest copper connection the board means to have: the smallest
+/// track width of any class (necks included) and any pour's thermal spoke.
+fn min_connection(pcb: &Pcb) -> f64 {
+    let r = &pcb.rules;
+    std::iter::once(&r.default_rules)
+        .chain(r.class_rules.iter())
+        .flat_map(|c| std::iter::once(c.trace_width).chain(c.neck_width))
+        .chain(pcb.zones.iter().filter_map(|z| z.thermal_spoke_width))
+        .filter(|w| *w > 0.0)
+        .fold(f64::INFINITY, f64::min)
+        .min(r.default_rules.trace_width)
+}
+
 fn write_kicad_pro_json(
     name: &str,
     root_uuid: &str,
@@ -2908,7 +2944,7 @@ fn write_kicad_pro_json(
                 "diff_pair_dimensions": [],
                 "drc_exclusions": [],
                 "meta": { "version": 2 },
-                "rule_severities": {},
+                "rule_severities": rule_severities(),
                 "rules": rules,
                 "track_widths": [],
                 "via_dimensions": []
