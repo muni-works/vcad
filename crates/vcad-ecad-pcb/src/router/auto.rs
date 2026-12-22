@@ -4487,6 +4487,10 @@ fn wall_budgets() -> bool {
 /// route batch, rip-up pass, joint-repair round, per-connection rescue)
 /// converts its wall-clock budget to searches at [`work_per_ms`] and stops
 /// when EITHER is spent (the wall clock only when deadlines are live).
+///
+/// The count is one for the whole process, so read it only between parallel
+/// batches, never from inside one: a batch always runs to its end, so the
+/// count after it does not depend on how its searches interleaved.
 #[derive(Clone, Copy)]
 pub(super) struct WorkBudget {
     start: u64,
