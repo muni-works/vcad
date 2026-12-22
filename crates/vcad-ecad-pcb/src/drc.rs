@@ -5227,9 +5227,10 @@ mod tests {
     fn keepout_bars_parts_only_on_its_own_side() {
         let hit = |layers: Vec<PcbLayer>, front: bool| {
             let mut pcb = clean_pcb();
-            pcb.footprints.truncate(1);
+            let c = Vec2::new(50.0, 40.0);
+            let pads = vec![smd_pad("1", (0.0, 0.0), "1")];
+            pcb.footprints = vec![footprint("U1", (c.x, c.y), 0.0, pads)];
             pcb.footprints[0].front = front;
-            let c = pcb.footprints[0].position;
             pcb.keepouts.push(Keepout {
                 outline: [(-40.0, -40.0), (40.0, -40.0), (40.0, 40.0), (-40.0, 40.0)]
                     .map(|(x, y)| Vec2::new(c.x + x, c.y + y))

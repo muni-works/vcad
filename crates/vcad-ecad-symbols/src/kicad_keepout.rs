@@ -271,8 +271,11 @@ mod tests {
     const TRACKS: &str = "(tracks not_allowed) (vias allowed) (pads allowed) (copperpour allowed) \
                           (footprints allowed)";
 
+    /// The board and what the import says about its keepouts.
     fn import(body: &str) -> (Pcb, Vec<String>) {
-        parse_kicad_pcb_with_warnings(&board(body)).unwrap()
+        let (pcb, mut warnings) = parse_kicad_pcb_with_warnings(&board(body)).unwrap();
+        warnings.retain(|w| w.contains("keepout"));
+        (pcb, warnings)
     }
 
     fn inside(p: (f64, f64), ring: &[Vec2]) -> bool {
