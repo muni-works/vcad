@@ -269,18 +269,13 @@ describe("export_kicad keeps the declared nets", () => {
   });
 
   it("refuses a drawn sheet it can't lay out again, and writes nothing", async () => {
-    // R1 is labelled by hand, so nothing may be moved, and Q1's units share their spots.
-    const r1 = { ref: "R1", value: "1k", footprint: "R_0603", x: 101.6, y: 50.8, pins: [pin("1", "~", -5.08, 0), pin("2", "~", 5.08, 0)] };
-    const document_id = await start({
-      components: [{ ...dual.components[0], x: 50.8, y: 50.8 }, r1],
-      labels: [{ name: "IN", x: 96.52, y: 50.8 }],
-      nets: dual.nets,
-    });
+    // A label is drawn, so nothing may be moved, and KiCad joins the two pins at (0, 0).
+    const document_id = await start({ ...partial, labels: [{ name: "NOTE", x: 152.4, y: 101.6 }] });
     await placeComponents({ document_id, board_width: 40, board_height: 40 });
     for (const filename of ["s.kicad_sch", "p.kicad_pro"]) {
       const r = await exportKicad({ document_id, filename, output_dir: relative(process.cwd(), dir) });
       expect((r as Out).isError).toBe(true);
-      expect(text(r)).toContain("GATE_A (Q1.2) and GATE_B (Q1.5) are joined");
+      expect(text(r)).toContain("ENABLE (U1.3) and ADJUST (U1.4) are joined");
       expect(readdirSync(dir)).toEqual([]);
     }
   });
