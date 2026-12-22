@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { rmSync } from "node:fs";
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { Engine, resolveFootprint, parseKicadPcb } from "@vcad/engine";
 import type { Document, Pcb, SchematicSheet, Vec2 } from "@vcad/ir";
 import { createDocument } from "@vcad/ir";
@@ -1683,6 +1684,73 @@ describe("ecad session flow", () => {
     // A bare name (no extension) takes the same bundle path.
     const bare = out(await exportKicad({ document_id: id, filename: "demo" }));
     expect(bare.format).toBe("kicad_project");
+  });
+
+  // KiCad ignores a project's own rules when the board beside it carries vcad's:
+  // every way the board is delivered has to say so.
+  describe("export_kicad says what KiCad does with the board's rules", () => {
+    const steps = (board: string) => [
+      "copy the board",
+      "put the .kicad_pro next to the copy",
+      `kicad-cli pcb upgrade --force "${board}"`,
+      "tested with 10.0.9",
+      "KiCad 9 can't open it afterwards",
+    ];
+    const boardNote = [
+      "default of 0.5 mm",
+      "ignores that project's board settings",
+      "vcad's net classes replace the project's",
+      ...steps("b.kicad_pcb"),
+    ];
+    const projectNote = ["they replace that project's net classes", ...steps("b.kicad_pcb")];
+    const dir = `kicad-note-${process.pid}`;
+
+    async function board() {
+      const created = out(
+        await createSchematic({
+          components: [resistor("R1", 0), resistor("R2", 20)],
+          nets: { MID: ["R1.2", "R2.1"] },
+        }),
+      );
+      out(
+        await placeComponents({
+          document_id: created.document_id,
+          board_width: 50,
+          board_height: 50,
+        }),
+      );
+      return created.document_id as string;
+    }
+
+    afterEach(() => {
+      rmSync(dir, { recursive: true, force: true });
+      delete process.env.MCP_MAX_INLINE_ARTIFACT_BYTES;
+    });
+
+    it.each([
+      ["inline", "b.kicad_pcb", undefined, "content", boardNote],
+      ["on disk", "b.kicad_pcb", dir, "path", boardNote],
+      ["inline because the folder can't be written", "b.kicad_pcb", "../x", "note_delivery", boardNote],
+      ["as a project, inline", "b.kicad_pro", undefined, "files", projectNote],
+      ["as a project, on disk", "b.kicad_pro", dir, "paths", projectNote],
+    ])("%s", async (_, filename, output_dir, field, parts) => {
+      const r = out(await exportKicad({ document_id: await board(), filename, output_dir }));
+      expect(r.success).toBe(true);
+      expect(r).toHaveProperty(field);
+      for (const p of parts) expect(r.kicad_rules_note).toContain(p);
+    });
+
+    it("as a project, in the artifact store", async () => {
+      process.env.MCP_MAX_INLINE_ARTIFACT_BYTES = "1";
+      const r = out(await exportKicad({ document_id: await board(), filename: "b.kicad_pro" }));
+      expect(r).toHaveProperty("artifact_url");
+      for (const p of projectNote) expect(r.kicad_rules_note).toContain(p);
+    });
+
+    it("not for a schematic", async () => {
+      const r = out(await exportKicad({ document_id: await board(), filename: "b.kicad_sch" }));
+      expect(r).not.toHaveProperty("kicad_rules_note");
+    });
   });
 
   it("export_gerber blocks a dirty (unconnected-net) board and returns the DRC summary", async () => {

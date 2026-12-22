@@ -6155,6 +6155,37 @@ function deliverFabFiles(files: FabFile[]) {
   };
 }
 
+/** How to make a KiCad project's own rules apply to a board vcad wrote. */
+function kicadUpgradeSteps(board: string): string {
+  return (
+    "To make that project's rules apply: (1) copy the board, because step 3 overwrites it; " +
+    "(2) put the .kicad_pro next to the copy, under the same name; (3) run " +
+    `\`kicad-cli pcb upgrade --force "${board}"\` from KiCad 10 (tested with 10.0.9; KiCad 9 has no such ` +
+    "command). This removes vcad's limits and net classes from the copy, so it needs the project " +
+    "file, and KiCad 9 can't open it afterwards. Import the original into vcad, not the copy."
+  );
+}
+
+/** What KiCad does with the rules inside a board exported on its own. */
+export function kicadBoardRulesNote(board: string): string {
+  return (
+    "KiCad and this board's design rules: vcad's limits and net classes are inside the file, but " +
+    "not the board-edge distance, so on its own KiCad checks that against its default of 0.5 mm. " +
+    "Next to a .kicad_pro of the same name, KiCad ignores that project's board settings (minimum " +
+    "sizes and distances, DRC severities), and vcad's net classes replace the project's. " +
+    kicadUpgradeSteps(board)
+  );
+}
+
+/** The same for the board of a linked project, whose .kicad_pro holds vcad's limits. */
+export function kicadProjectRulesNote(name: string): string {
+  return (
+    `KiCad and this project's design rules: ${name}.kicad_pcb contains vcad's net classes. If you use ` +
+    "that board with another .kicad_pro, they replace that project's net classes. " +
+    kicadUpgradeSteps(`${name}.kicad_pcb`)
+  );
+}
+
 /**
  * Return a linked KiCad project bundle to the caller. When output_dir is
  * writable the three files land on disk; otherwise they ride inline under the
@@ -6167,7 +6198,10 @@ async function deliverKicadProject(
   documentId: string | undefined,
 ) {
   const total = bundleBytes(files);
-  const docField = documentId ? { document_id: documentId } : {};
+  const docField = {
+    kicad_rules_note: kicadProjectRulesNote(name),
+    ...(documentId ? { document_id: documentId } : {}),
+  };
 
   if (outputDir) {
     try {
@@ -6318,6 +6352,8 @@ export async function exportKicad(args: Record<string, unknown>) {
   }
 
   const bytes = Buffer.byteLength(content, "utf8");
+  const rulesNote =
+    format === "kicad_pcb" ? { kicad_rules_note: kicadBoardRulesNote(filename) } : {};
 
   // Disk path: write to output_dir when provided and the host allows it.
   if (outputDir) {
@@ -6328,7 +6364,15 @@ export async function exportKicad(args: Record<string, unknown>) {
       await fs.mkdir(dir, { recursive: true });
       const path = resolveWithinRoot(filename, dir);
       await fs.writeFile(path, content, "utf8");
-      const payload = { success: true, filename, format, bytes, path, ...(documentId ? { document_id: documentId } : {}) };
+      const payload = {
+        success: true,
+        filename,
+        format,
+        bytes,
+        path,
+        ...rulesNote,
+        ...(documentId ? { document_id: documentId } : {}),
+      };
       return {
         content: [{ type: "text" as const, text: JSON.stringify(payload) }],
         structuredContent: { export_kicad: payload },
@@ -6350,6 +6394,7 @@ export async function exportKicad(args: Record<string, unknown>) {
         bytes,
         content,
         note_delivery: `Could not write to '${outputDir}' (${reason}); file content returned inline.`,
+        ...rulesNote,
         ...(documentId ? { document_id: documentId } : {}),
       };
       return {
@@ -6373,6 +6418,7 @@ export async function exportKicad(args: Record<string, unknown>) {
     format,
     bytes,
     content,
+    ...rulesNote,
     ...(documentId ? { document_id: documentId } : {}),
   };
   return {
