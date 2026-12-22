@@ -198,6 +198,59 @@ fn dist_point_seg(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     dist(p, Vec2::new(a.x + t * dx, a.y + t * dy))
 }
 
+/// Segment-segment distance (0 when they cross).
+fn dist_seg_seg(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> f64 {
+    let cross = |o: Vec2, p: Vec2, q: Vec2| (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x);
+    if cross(a0, a1, b0) * cross(a0, a1, b1) < 0.0 && cross(b0, b1, a0) * cross(b0, b1, a1) < 0.0 {
+        return 0.0;
+    }
+    dist_point_seg(a0, b0, b1)
+        .min(dist_point_seg(a1, b0, b1))
+        .min(dist_point_seg(b0, a0, a1))
+        .min(dist_point_seg(b1, a0, a1))
+}
+
+/// Whether a track of half-width `hw` laid exactly along `ab` keeps `clr`
+/// from every obstacle of `field` — its pads, the ball vias reserved for the
+/// endpoints escaping on this layer, and earlier escapes — except the one at
+/// `own` (the endpoint's own pad / via, same net). An escape is realized ON
+/// the grid line, never re-centred in its gap, so this is the test that
+/// matters; the session can't do it, because the field's planned vias are
+/// not in the session yet.
+/// A batch plan already accepted: segment, half-width, its net's clearance, net.
+type BatchSeg<'a> = (Vec2, Vec2, f64, f64, &'a str);
+
+/// Whether `segments` (half-width `hw`, clearance `clr`, net `net`) keep clear
+/// of every other-net plan already accepted from the same batch. A pair keeps
+/// the larger of the two nets' clearances; same-net plans may touch.
+fn clear_of_batch(
+    accepted: &[BatchSeg<'_>],
+    segments: &[(Vec2, Vec2)],
+    hw: f64,
+    clr: f64,
+    net: &str,
+) -> bool {
+    segments.iter().all(|&(a, b)| {
+        accepted.iter().all(|&(c, d, hw_o, clr_o, net_o)| {
+            net_o == net || dist_seg_seg(a, b, c, d) >= hw + hw_o + clr.max(clr_o) - 1e-9
+        })
+    })
+}
+
+fn clear_of_field(
+    field: &PinField,
+    a: Vec2,
+    b: Vec2,
+    hw: f64,
+    clr: f64,
+    own: Option<Vec2>,
+) -> bool {
+    field.pads.iter().all(|pad| {
+        own.is_some_and(|o| dist(o, pad.pos) < 1e-6)
+            || dist_point_seg(pad.pos, a, b) - pad.r >= hw + clr - 1e-9
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Min-cost max-flow (successive shortest paths, SPFA). Networks are small
 // (hundreds of nodes), so simplicity beats asymptotics here.
@@ -535,7 +588,10 @@ pub fn plan_field_escapes_weighted(
                 }
                 let b = grid.pos(ni as usize, nj as usize);
                 let cap = tracks_fit(channel_along_seg(field, a, b), w, clr);
-                if cap <= 0 {
+                // The gap may be wide in total yet lopsided: a track routed
+                // ON this edge must clear the near side by itself (a lane
+                // 0.125 mm off a ball via passed the summed-gap test).
+                if cap <= 0 || !clear_of_field(field, a, b, w / 2.0, clr, None) {
                     continue;
                 }
                 // Same as the nodes: the edge must be free of live copper.
@@ -604,7 +660,9 @@ pub fn plan_field_escapes_weighted(
                 b: gp,
                 half_w: hw,
             };
-            if !session.probe(&hop, field.layer, conn_net, clearance).legal {
+            if !session.probe(&hop, field.layer, conn_net, clearance).legal
+                || !clear_of_field(field, *pad_pt, gp, hw, clearance, Some(*pad_pt))
+            {
                 continue;
             }
             let cost = (dist(*pad_pt, gp) * COST_SCALE) as i64;
@@ -624,6 +682,12 @@ pub fn plan_field_escapes_weighted(
     }
 
     // Decompose flow into per-endpoint paths, then probe each polyline.
+    // Plans are vertex-disjoint on the grid, but a pad-exit hop is a free
+    // segment (a diagonal hop crosses grid edges), so each plan is also
+    // checked against the plans already accepted from this batch: other-net
+    // plans keep the larger of the two nets' clearances; same-net plans
+    // may touch.
+    let mut accepted: Vec<BatchSeg<'_>> = Vec::new();
     for (k, (conn_net, pad_pt)) in endpoints.iter().enumerate() {
         let pad_node = pad_base + k;
         // Did this endpoint's unit make it into the network?
@@ -683,20 +747,24 @@ pub fn plan_field_escapes_weighted(
         // Probe every segment against the live session before trusting the plan.
         let clearance = session.clearance_for(conn_net);
         let ww = session.width_for(conn_net, width);
-        let legal = segments.iter().all(|(a, b)| {
-            session
-                .probe(
-                    &CopperGeom::Segment {
-                        a: *a,
-                        b: *b,
-                        half_w: ww / 2.0,
-                    },
-                    field.layer,
-                    conn_net,
-                    clearance,
-                )
-                .legal
-        });
+        let hw = ww / 2.0;
+        let clear_of_batch = clear_of_batch(&accepted, &segments, hw, clearance, conn_net);
+        let legal = clear_of_batch
+            && segments.iter().all(|(a, b)| {
+                clear_of_field(field, *a, *b, hw, clearance, Some(*pad_pt))
+                    && session
+                        .probe(
+                            &CopperGeom::Segment {
+                                a: *a,
+                                b: *b,
+                                half_w: ww / 2.0,
+                            },
+                            field.layer,
+                            conn_net,
+                            clearance,
+                        )
+                        .legal
+            });
         if !legal {
             // Evidence: what the plan ran into (the flow network models only
             // the field's own pad channels).
@@ -714,11 +782,16 @@ pub fn plan_field_escapes_weighted(
                 pr.blockers.first().map(|bl| (bl.net.clone(), bl.distance))
             });
             log::info!(
-                "escape: planned escape for {conn_net} failed session probe — dropped (blocker {:?})",
+                "escape: planned escape for {conn_net} is not clear — dropped (session blocker {:?}, clear of this batch: {clear_of_batch})",
                 blk
             );
             continue;
         }
+        accepted.extend(
+            segments
+                .iter()
+                .map(|&(a, b)| (a, b, hw, clearance, conn_net.as_str())),
+        );
         let egress = *pts.last().expect("polyline has >= 2 points");
         out[k] = Some(EscapePlan {
             segments,
@@ -1268,5 +1341,130 @@ mod tests {
             long_placed(&weighted),
             long_placed(&flat)
         );
+    }
+
+    /// Escapes of an LPDDR-style field (0.8 mm columns, 0.65 mm rows) onto
+    /// [F.Cu, B.Cu], with the two target groups swapped by `swap` so either
+    /// group plans first. Returns every escape segment that comes within
+    /// clearance of another net's copper: a pad on the pad layer, a ball via
+    /// on the inner layer.
+    fn rect_field_clashes(swap: bool) -> (usize, Vec<String>) {
+        let (nx, ny, px, py) = (8usize, 10usize, 0.8, 0.65);
+        let mut fp = bga(nx, ny, 0.65, 0.3, Vec2::new(20.0, 20.0));
+        for (n, p) in fp.pads.iter_mut().enumerate() {
+            p.position = Vec2::new((n % nx) as f64 * px, (n / nx) as f64 * py);
+        }
+        let (w, clr, vr, pr) = (0.09, 0.09, 0.125, 0.15);
+        let pcb = board(vec![fp], w, clr);
+        let fields = detect_pin_fields(&pcb);
+        let field = &fields[0];
+        let session = RouteSession::from_pcb(&pcb);
+        let (far, near) = (Vec2::new(40.0, 5.0), Vec2::new(26.0, 2.0));
+        let mut eps = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                let pos = Vec2::new(20.0 + i as f64 * px, 20.0 + j as f64 * py);
+                let t = if ((i + j) % 2 == 0) != swap {
+                    far
+                } else {
+                    near
+                };
+                eps.push((format!("N{i}_{j}"), pos, t));
+            }
+        }
+        let layers = [PcbLayer::FCu, PcbLayer::BCu];
+        let via_r = |_l: PcbLayer| vr;
+        let plans = plan_multilayer_escapes(&session, &pcb, field, &eps, &layers, &[], &via_r, w);
+        // copper per layer: every pad on F.Cu; a ball via (F.Cu..B.Cu) under
+        // every endpoint that escapes on the inner layer
+        let vias: Vec<usize> = (0..eps.len())
+            .filter(|&k| matches!(plans[k], Some((li, _)) if li >= 1))
+            .collect();
+        let mut bad = Vec::new();
+        for (k, p) in plans.iter().enumerate() {
+            let Some((li, plan)) = p else { continue };
+            let others: Vec<(usize, f64)> = if *li == 0 {
+                (0..eps.len())
+                    .map(|o| (o, pr))
+                    .chain(vias.iter().map(|&o| (o, vr)))
+                    .collect()
+            } else {
+                vias.iter().map(|&o| (o, vr)).collect()
+            };
+            for (a, b) in &plan.segments {
+                for &(o, r) in &others {
+                    if o == k {
+                        continue;
+                    }
+                    let gap = dist_point_seg(eps[o].1, *a, *b) - r - w / 2.0;
+                    if gap < clr - 1e-6 {
+                        bad.push(format!(
+                            "{} on layer {li} ({:.3},{:.3})-({:.3},{:.3}) is {gap:.3} mm from {}",
+                            eps[k].0, a.x, a.y, b.x, b.y, eps[o].0
+                        ));
+                    }
+                }
+            }
+        }
+        // and escape against escape, on the same layer
+        for k in 0..plans.len() {
+            for o in k + 1..plans.len() {
+                let (Some((lk, pk)), Some((lo, po))) = (&plans[k], &plans[o]) else {
+                    continue;
+                };
+                if lk != lo {
+                    continue;
+                }
+                for (a, b) in &pk.segments {
+                    for (c, d) in &po.segments {
+                        let gap = dist_seg_seg(*a, *b, *c, *d) - w;
+                        if gap < clr - 1e-6 {
+                            bad.push(format!(
+                                "{} and {} on layer {lk} are {gap:.3} mm apart",
+                                eps[k].0, eps[o].0
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        (plans.iter().filter(|p| p.is_some()).count(), bad)
+    }
+
+    #[test]
+    fn batch_check_keeps_the_larger_clearance_and_lets_a_net_touch_itself() {
+        // Two parallel escapes 0.30 mm apart centre to centre, half-width 0.05:
+        // 0.20 mm of air between their edges.
+        let first = [(Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), 0.05, 0.25, "A")];
+        let second = [(Vec2::new(0.0, 0.3), Vec2::new(2.0, 0.3))];
+        // The first net needs 0.25 mm: too close, even though the second
+        // only asks for 0.10 mm.
+        assert!(!clear_of_batch(&first, &second, 0.05, 0.10, "B"));
+        // Order doesn't matter: the larger clearance wins either way.
+        let first_small = [(Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), 0.05, 0.10, "A")];
+        assert!(!clear_of_batch(&first_small, &second, 0.05, 0.25, "B"));
+        // Both at 0.10 mm: 0.20 mm of air is enough.
+        assert!(clear_of_batch(&first_small, &second, 0.05, 0.10, "B"));
+        // Two escapes of one net never push each other out, even crossing.
+        let crossing = [(Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0))];
+        assert!(clear_of_batch(&first, &crossing, 0.05, 0.25, "A"));
+        assert!(!clear_of_batch(&first, &crossing, 0.05, 0.25, "B"));
+    }
+
+    #[test]
+    fn inner_layer_escapes_clear_every_ball_via_on_a_rectangular_field() {
+        // The case behind this test: an inner-layer lane 0.125 mm off a ball
+        // via that the same pass reserved. Must hold whichever group plans
+        // first, so it can't pass by luck of the order.
+        for swap in [false, true] {
+            let (placed, bad) = rect_field_clashes(swap);
+            assert!(placed > 0, "swap={swap}: nothing escaped");
+            assert!(
+                bad.is_empty(),
+                "swap={swap}: {} escapes hit other-net copper:\n{}",
+                bad.len(),
+                bad.join("\n")
+            );
+        }
     }
 }
