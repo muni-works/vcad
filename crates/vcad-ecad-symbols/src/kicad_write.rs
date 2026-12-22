@@ -17,11 +17,13 @@
 use std::collections::BTreeMap;
 
 use vcad_ir::ecad::{
-    BoardOutline, Footprint, FootprintGraphic, LabelScope, LayerStackup, Pad, PadShape, PadType,
-    Pcb, PcbLayer, PinType, SchematicComponent, SchematicLabel, SchematicPin, SchematicSheet,
-    Trace, TraceArc, Via, Zone,
+    BoardOutline, Footprint, FootprintGraphic, Keepout, LabelScope, LayerStackup, Pad, PadShape,
+    PadType, Pcb, PcbLayer, PinType, SchematicComponent, SchematicLabel, SchematicPin,
+    SchematicSheet, Trace, TraceArc, Via, Zone,
 };
 use vcad_ir::Vec2;
+
+use crate::kicad_keepout::board_level_keepouts;
 
 // ---------------------------------------------------------------------------
 // Low-level S-expression emitter
@@ -295,6 +297,9 @@ fn write_kicad_pcb_impl(pcb: &Pcb, links: Option<&SchematicLinks>, with_project:
     }
     for z in &pcb.zones {
         write_zone(&mut e, z, &nets);
+    }
+    for k in board_level_keepouts(pcb, &copper_layers(&pcb.stackup)) {
+        write_keepout(&mut e, k);
     }
 
     e.line(1, "(embedded_fonts no)");
@@ -1267,6 +1272,36 @@ fn write_zone(e: &mut Emitter, z: &Zone, nets: &NetTable) {
     e.line(2, ")");
     e.line(2, "(polygon");
     write_pts(e, 3, &z.outline);
+    e.line(2, ")");
+    e.line(1, ")");
+}
+
+/// A keepout as a KiCad rule area.
+fn write_keepout(e: &mut Emitter, k: &Keepout) {
+    if k.layers.is_empty() || k.outline.len() < 3 {
+        return; // it applies nowhere, in vcad as in KiCad
+    }
+    let uuid = e.uuid();
+    let layers: Vec<String> = k.layers.iter().map(|l| q(layer_name(*l))).collect();
+    let rule = |forbidden: bool| if forbidden { "not_allowed" } else { "allowed" };
+    e.line(1, "(zone");
+    e.line(2, "(net 0)");
+    e.line(2, "(net_name \"\")");
+    e.line(2, &format!("(layers {})", layers.join(" ")));
+    e.line(2, &format!("(uuid {})", q(&uuid)));
+    e.line(2, "(hatch edge 0.508)");
+    e.line(2, "(connect_pads (clearance 0))");
+    e.line(2, "(min_thickness 0.25)");
+    e.line(2, "(keepout");
+    e.line(3, &format!("(tracks {})", rule(k.no_tracks)));
+    e.line(3, &format!("(vias {})", rule(k.no_vias)));
+    e.line(3, "(pads allowed)");
+    e.line(3, &format!("(copperpour {})", rule(k.no_pour)));
+    e.line(3, &format!("(footprints {})", rule(k.no_components)));
+    e.line(2, ")");
+    e.line(2, "(fill (thermal_gap 0.508) (thermal_bridge_width 0.508))");
+    e.line(2, "(polygon");
+    write_pts(e, 3, &k.outline);
     e.line(2, ")");
     e.line(1, ")");
 }

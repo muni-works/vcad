@@ -12,3 +12,10 @@ them again, copy a board to `b.kicad_pcb` in an empty folder and run there:
 kicad-cli pcb drc --refill-zones --save-board -o drc.txt b.kicad_pcb
 kicad-cli pcb export gerbers --layers F.Cu --no-protel-ext -o g/ b.kicad_pcb
 ```
+
+## `pour_keepout`
+
+Made up for `pours.rs`. The same size, with a pour on both layers and keepouts: one with a
+hole and one with an arc, some that forbid pours on one layer or on both, one that forbids
+only tracks and vias, and one inside a turned part on each side. The `.gbr` files were made
+the same way, with `--layers F.Cu,B.Cu`.

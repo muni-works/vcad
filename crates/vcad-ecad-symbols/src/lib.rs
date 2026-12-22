@@ -32,6 +32,7 @@ pub mod builtin;
 pub mod eagle_brd;
 pub mod footprint;
 pub mod kicad_board;
+mod kicad_keepout;
 pub mod kicad_mod;
 pub mod kicad_pcb;
 pub mod kicad_sch;

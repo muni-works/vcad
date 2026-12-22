@@ -94,8 +94,12 @@ fn copper(ops: &[(bool, Shape)], p: Vec2) -> bool {
 }
 
 fn front(pcb: &Pcb) -> Vec<(bool, Shape)> {
+    painted(pcb, PcbLayer::FCu)
+}
+
+fn painted(pcb: &Pcb, layer: PcbLayer) -> Vec<(bool, Shape)> {
     let mut buf = Vec::new();
-    write_gerber_layer(&mut buf, pcb, PcbLayer::FCu).unwrap();
+    write_gerber_layer(&mut buf, pcb, layer).unwrap();
     read(&String::from_utf8(buf).unwrap())
 }
 
@@ -462,14 +466,18 @@ fn a_pour_does_not_touch_other_nets_vias() {
 // ---------------------------------------------------------------------------
 
 fn fixture(name: &str) -> String {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pour_edge/");
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
     std::fs::read_to_string(format!("{dir}{name}")).unwrap()
 }
 
 /// What KiCad 10.0.9 paints, in board coordinates.
 fn kicad(name: &str) -> Vec<(bool, Shape)> {
+    kicad_plot(&format!("pour_edge/{name}-F_Cu.gbr"))
+}
+
+fn kicad_plot(file: &str) -> Vec<(bool, Shape)> {
     let up = |p: Vec2| Vec2::new(p.x, -p.y);
-    read(&fixture(&format!("{name}-F_Cu.gbr")))
+    read(&fixture(file))
         .into_iter()
         .map(|(dark, shape)| {
             let shape = match shape {
@@ -516,7 +524,8 @@ fn edge_board(past: f64, cutouts: Value) -> Pcb {
 #[test]
 fn a_pour_keeps_off_the_edge_like_kicads() {
     let imported = |name: &str| {
-        vcad_ecad_symbols::parse_kicad_pcb(&fixture(&format!("{name}.kicad_pcb"))).unwrap()
+        vcad_ecad_symbols::parse_kicad_pcb(&fixture(&format!("pour_edge/{name}.kicad_pcb")))
+            .unwrap()
     };
     for (name, reference, pcb) in [
         ("on, imported", "on", imported("on")),
@@ -599,5 +608,64 @@ fn the_boards_own_edge_distance_is_used() {
         let ops = front(&pcb);
         assert!(!copper(&ops, Vec2::new(expected - 0.003, 15.0)), "{own}");
         assert!(copper(&ops, Vec2::new(expected + 0.003, 15.0)), "{own}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keepouts
+// ---------------------------------------------------------------------------
+
+/// A pour stays out of every keepout that forbids it, exactly where KiCad's
+/// does: with a hole, with an arc, on one layer or two, and inside turned parts
+/// on the front and the back. It ignores the ones that forbid something else.
+#[test]
+fn a_pour_stays_out_of_keepouts_like_kicads() {
+    let pcb =
+        vcad_ecad_symbols::parse_kicad_pcb(&fixture("pour_keepout/keepouts.kicad_pcb")).unwrap();
+    assert_eq!(pcb.keepouts.len(), 6);
+    for (layer, file, bare, dark) in [
+        (
+            PcbLayer::FCu,
+            "F",
+            // in the first ring, the arc, and U1
+            [(6.0, 9.0), (22.0, 7.0), (11.7, 21.0)],
+            // in the ring's hole, under the B.Cu-only one, in the no-tracks one
+            [(8.0, 8.0), (33.0, 6.0), (33.0, 14.0)],
+        ),
+        (
+            PcbLayer::BCu,
+            "B",
+            // the arc, the B.Cu-only one, and U2
+            [(22.0, 7.0), (33.0, 6.0), (27.0, 20.3)],
+            [(6.0, 9.0), (11.7, 21.0), (33.0, 14.0)],
+        ),
+    ] {
+        let ours = painted(&pcb, layer);
+        let theirs = kicad_plot(&format!("pour_keepout/keepouts-{file}_Cu.gbr"));
+        for (points, want) in [(bare, false), (dark, true)] {
+            for (x, y) in points {
+                let p = Vec2::new(x, y);
+                assert_eq!(copper(&theirs, p), want, "KiCad, {layer:?} at {p:?}");
+                assert_eq!(copper(&ours, p), want, "{layer:?} at {p:?}");
+            }
+        }
+        // KiCad rounds corners a little, see above.
+        let e = 0.06;
+        let mut compared = 0;
+        for i in 0..400 {
+            for j in 0..300 {
+                let p = Vec2::new(0.0137 + f64::from(i) * 0.1, 0.0171 + f64::from(j) * 0.1);
+                let want = copper(&theirs, p);
+                let near_edge = (0..8).any(|k| {
+                    let (s, c) = (f64::from(k) * 45.0).to_radians().sin_cos();
+                    copper(&theirs, Vec2::new(p.x + e * c, p.y + e * s)) != want
+                });
+                if !near_edge {
+                    assert_eq!(copper(&ours, p), want, "{layer:?}: copper at {p:?}");
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 100_000, "{layer:?}: {compared}");
     }
 }

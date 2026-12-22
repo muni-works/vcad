@@ -68,6 +68,15 @@ pub(crate) fn fill_zone(pcb: &Pcb, zone: &Zone) -> FilledZone {
     // and slots, where it would lie bare on the milled wall.
     clips.extend(edge_regions(pcb, zone));
 
+    // A keepout that forbids pours is left bare right up to its outline, like
+    // KiCad does it.
+    clips.extend(
+        pcb.keepouts
+            .iter()
+            .filter(|k| k.no_pour && k.layers.contains(&zone.layer) && k.outline.len() >= 3)
+            .map(|k| Poly::new(ccw(ring_to_pts(&k.outline)))),
+    );
+
     let filled = if clips.is_empty() {
         vec![subject]
     } else {

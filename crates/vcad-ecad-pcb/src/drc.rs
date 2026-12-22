@@ -1552,8 +1552,18 @@ fn check_keepout(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Vec<Drc
         }
 
         // no_components: any footprint whose pads or courtyard fall inside.
+        // Like KiCad's, it bars parts only from the side it is on: F.Cu for
+        // front parts, B.Cu for back parts, neither for an inner layer.
         if keepout.no_components {
             for fp in &pcb.footprints {
+                let side = if fp.front {
+                    PcbLayer::FCu
+                } else {
+                    PcbLayer::BCu
+                };
+                if !keepout.layers.contains(&side) {
+                    continue;
+                }
                 if !in_scope(region, |r| {
                     let (min, max) = courtyard_bounds(fp);
                     r.hits([min.x, min.y], [max.x, max.y])
@@ -5214,6 +5224,35 @@ mod tests {
     }
 
     #[test]
+    fn keepout_bars_parts_only_on_its_own_side() {
+        let hit = |layers: Vec<PcbLayer>, front: bool| {
+            let mut pcb = clean_pcb();
+            pcb.footprints.truncate(1);
+            pcb.footprints[0].front = front;
+            let c = pcb.footprints[0].position;
+            pcb.keepouts.push(Keepout {
+                outline: [(-40.0, -40.0), (40.0, -40.0), (40.0, 40.0), (-40.0, 40.0)]
+                    .map(|(x, y)| Vec2::new(c.x + x, c.y + y))
+                    .to_vec(),
+                layers,
+                no_tracks: false,
+                no_vias: false,
+                no_pour: false,
+                no_components: true,
+            });
+            check_drc(&pcb)
+                .iter()
+                .any(|v| v.rule == DrcRuleType::Keepout)
+        };
+        assert!(hit(vec![PcbLayer::FCu], true));
+        assert!(!hit(vec![PcbLayer::FCu], false));
+        assert!(hit(vec![PcbLayer::BCu], false));
+        assert!(!hit(vec![PcbLayer::BCu], true));
+        assert!(hit(vec![PcbLayer::FCu, PcbLayer::BCu], false));
+        assert!(!hit(vec![PcbLayer::In1Cu], true));
+    }
+
+    #[test]
     fn keepout_clear_board_passes() {
         let mut pcb = clean_pcb();
         pcb.traces.clear();
@@ -6650,6 +6689,40 @@ mod tests {
             assert!(
                 !open(&lost).is_empty(),
                 "{what}: the open net isn't reported"
+            );
+        }
+    }
+
+    /// Where a no-pour keepout splits a pour, or takes a pad's only connection
+    /// away, the net counts as open. A keepout that lets pours in changes nothing.
+    #[test]
+    fn a_connection_lost_to_a_keepout_is_reported() {
+        let open = |ring: Vec<Vec2>, no_pour: bool| {
+            let mut pcb = poured_past_the_edge(0.5, &[(10.0, 40.0), (90.0, 40.0)]);
+            pcb.keepouts.push(Keepout {
+                outline: ring,
+                layers: vec![PcbLayer::FCu],
+                no_tracks: !no_pour,
+                no_vias: false,
+                no_pour,
+                no_components: false,
+            });
+            check_drc(&pcb)
+                .into_iter()
+                .filter(|v| v.severity == DrcSeverity::Error)
+                .map(|v| v.message)
+                .collect::<Vec<_>>()
+        };
+        for (what, ring) in [
+            ("split", rect_ring(45.0, -5.0, 55.0, 85.0)),
+            ("pad", rect_ring(80.0, 30.0, 95.0, 50.0)),
+        ] {
+            let kept = open(ring.clone(), false);
+            assert!(kept.is_empty(), "{what}: {kept:?}");
+            let lost = open(ring, true);
+            assert!(
+                lost.iter().any(|m| m.contains("'3'")),
+                "{what}: the open net isn't reported: {lost:?}"
             );
         }
     }

@@ -7,12 +7,13 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 use vcad_ir::ecad::{
-    BoardOutline, DesignRules, DrillSpec, Footprint, FootprintGraphic, LayerStackup, Net,
+    BoardOutline, DesignRules, DrillSpec, Footprint, FootprintGraphic, Keepout, LayerStackup, Net,
     NetClassRules, Pad, PadShape, PadType, Pcb, PcbLayer, StackupLayer, ThermalReliefStyle, Trace,
     TraceArc, Via, Zone, ZoneFillType,
 };
 use vcad_ir::Vec2;
 
+use crate::kicad_keepout::read_keepout;
 use crate::sexpr::{parse_sexpr, SExpr};
 use crate::ParseError;
 
@@ -338,6 +339,7 @@ fn convert_pcb(root: &SExpr<'_>) -> Result<(Pcb, Vec<String>), ParseError> {
         .iter()
         .flat_map(|n| parse_zone(n, &ctx))
         .collect();
+    let keepouts = parse_keepouts(root, &ctx);
 
     // The .kicad_pcb setup block rarely carries usable rules (net classes
     // live in the .kicad_pro project file), so a routed board would otherwise
@@ -358,7 +360,7 @@ fn convert_pcb(root: &SExpr<'_>) -> Result<(Pcb, Vec<String>), ParseError> {
         trace_arcs,
         vias,
         zones,
-        keepouts: vec![],
+        keepouts,
         net_ties: vec![],
     };
     // KiCad's layer type is "signal" by default and carries no plane intent
@@ -1055,6 +1057,25 @@ fn parse_design_rules(root: &SExpr<'_>) -> DesignRules {
 // Footprint
 // ---------------------------------------------------------------------------
 
+/// A footprint's reference: KiCad 8+ `(property "Reference" "R1")`, else the
+/// older `(fp_text reference "R1")`, else the footprint's name.
+fn parse_footprint_reference(node: &SExpr<'_>) -> String {
+    let labelled = |tag: &str, key: &str| {
+        node.find_all(tag)
+            .into_iter()
+            .filter_map(|n| n.children())
+            .filter(|c| c.get(1).and_then(|v| v.as_str()) == Some(key))
+            .filter_map(|c| c.get(2).and_then(|v| v.as_str()))
+            .next_back()
+            .map(str::to_string)
+    };
+    labelled("property", "Reference")
+        .or_else(|| labelled("fp_text", "reference"))
+        .filter(|r| !r.is_empty())
+        .or_else(|| Some(node.children()?.get(1)?.as_str()?.to_string()))
+        .unwrap_or_default()
+}
+
 fn parse_footprint(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Footprint> {
     let children = node.children()?;
 
@@ -1079,17 +1100,14 @@ fn parse_footprint(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Footprint> {
         .and_then(|v| v.as_str());
     let front = layer != Some("B.Cu");
 
-    // Reference and value from fp_text
-    let mut reference = String::new();
+    let reference = parse_footprint_reference(node);
     let mut value = String::new();
     for txt in node.find_all("fp_text") {
         if let Some(c) = txt.children() {
             let kind = c.get(1).and_then(|v| v.as_str()).unwrap_or("");
             let text = c.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            match kind {
-                "reference" => reference = text,
-                "value" => value = text,
-                _ => {}
+            if kind == "value" {
+                value = text;
             }
         }
     }
@@ -1098,16 +1116,10 @@ fn parse_footprint(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Footprint> {
         if let Some(c) = prop.children() {
             let key = c.get(1).and_then(|v| v.as_str()).unwrap_or("");
             let val = c.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            match key {
-                "Reference" => reference = val,
-                "Value" => value = val,
-                _ => {}
+            if key == "Value" {
+                value = val;
             }
         }
-    }
-
-    if reference.is_empty() {
-        reference = footprint_name.clone();
     }
 
     // Parse pads.
@@ -1367,7 +1379,7 @@ fn parse_trace_arc(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<TraceArc> {
 }
 
 /// Circumscribed circle of three points, or `None` if collinear.
-fn circle_through(a: Vec2, b: Vec2, c: Vec2) -> Option<(Vec2, f64)> {
+pub(crate) fn circle_through(a: Vec2, b: Vec2, c: Vec2) -> Option<(Vec2, f64)> {
     let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
     if d.abs() < 1e-12 {
         return None;
@@ -1442,21 +1454,71 @@ fn parse_via(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Via> {
 // Zone
 // ---------------------------------------------------------------------------
 
-/// One IR zone per copper layer: KiCad 7+ writes a multi-layer zone as
-/// `(layers "F.Cu" "B.Cu")` (or `"*.Cu"`), older files as `(layer "F.Cu")`.
-fn parse_zone(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Vec<Zone> {
-    if node.find("keepout").is_some() {
-        // A rule area, not copper. vcad has no keepout import yet; never let
-        // one masquerade as a pour (a `*.Cu` keepout would flood every layer).
-        ctx.warn("keepout rule area not imported".into());
-        return Vec::new();
-    }
+/// A zone's layers, from `(layers …)` and the older `(layer …)`.
+fn zone_layers(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Vec<PcbLayer> {
     let mut layers = ctx.layers(node);
     if let Some(l) = ctx.layer(node) {
         if !layers.contains(&l) {
             layers.push(l);
         }
     }
+    layers
+}
+
+/// Every rule area of the board: its own, and those inside its footprints,
+/// which a `.kicad_pcb` stores in board coordinates too.
+fn parse_keepouts(root: &SExpr<'_>, ctx: &Ctx<'_>) -> Vec<Keepout> {
+    let mut out = Vec::new();
+    let mut named = 0;
+    let mut read = |zone: &SExpr<'_>, part: Option<&str>| {
+        let mut warnings = Vec::new();
+        named += usize::from(zone.find("name").is_some());
+        out.extend(read_keepout(
+            zone,
+            zone_layers(zone, ctx),
+            part,
+            &mut warnings,
+        ));
+        warnings.into_iter().for_each(|w| ctx.warn(w));
+    };
+    for zone in root.find_all("zone") {
+        if zone.find("keepout").is_some() {
+            read(zone, None);
+        }
+    }
+    let footprints = root.find_all("footprint").into_iter();
+    for node in footprints.chain(root.find_all("module")) {
+        let zones = node.find_all("zone");
+        if zones.is_empty() {
+            continue;
+        }
+        let part = parse_footprint_reference(node);
+        for zone in zones {
+            if zone.find("keepout").is_some() {
+                read(zone, Some(&part));
+            } else {
+                ctx.warn(format!("{part} has a copper zone of its own; not imported"));
+            }
+        }
+    }
+    if named > 0 {
+        ctx.warn(format!(
+            "the names of {named} keepout(s) are not kept: a custom rule that uses one no \
+             longer finds it"
+        ));
+    }
+    out
+}
+
+/// One IR zone per copper layer: KiCad 7+ writes a multi-layer zone as
+/// `(layers "F.Cu" "B.Cu")` (or `"*.Cu"`), older files as `(layer "F.Cu")`.
+fn parse_zone(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Vec<Zone> {
+    if node.find("keepout").is_some() {
+        // A rule area, not copper (see `parse_keepouts`): never let one
+        // masquerade as a pour (a `*.Cu` keepout would flood every layer).
+        return Vec::new();
+    }
+    let layers = zone_layers(node, ctx);
     let zones: Vec<Zone> = match parse_zone_on(node, ctx) {
         Some(z) => layers
             .into_iter()
@@ -1672,7 +1734,8 @@ mod tests {
         let layers: Vec<_> = pcb.zones.iter().map(|z| z.layer).collect();
         assert_eq!(layers, vec![PcbLayer::FCu, PcbLayer::BCu, PcbLayer::In1Cu]);
         assert!(pcb.zones.iter().all(|z| z.net == "GND"));
-        assert!(warnings.iter().any(|w| w.contains("keepout")));
+        assert_eq!(pcb.keepouts.len(), 1);
+        assert!(!warnings.iter().any(|w| w.contains("keepout")));
     }
 
     /// A zone's priority, pad connection, clearance and thermal settings
