@@ -21,13 +21,15 @@ A Loon program is a sequence of expressions evaluated top to bottom. The core pa
 ; 2. Build geometry with let bindings
 [let plate [cube 100 60 5]]
 [let hole [cylinder 2.75 10]]
-[let drilled [difference plate [translate 50 30 0 hole]]]
+[let drilled [difference [translate 50 30 0 hole] plate]]
 
 ; 3. Declare scene roots
 [root drilled "aluminum"]
 ```
 
 Built-in materials (aluminum, steel, abs-black, abs-white, etc.) are available without declaration.
+
+Booleans are **subject-last**, like every other op: `[difference tool subject]` is subject − tool, so `[difference hole plate]` drills the plate. The subject-first spelling `[difference plate hole]` is hole − plate, which is usually empty or a near-copy of the tool, never an error. It reads naturally in a pipe: `[pipe plate [difference hole]]`.
 
 ## Pattern: Named Assembly with let
 
@@ -43,7 +45,7 @@ Use `let` bindings to give names to intermediate results. This produces a readab
 [let hole [cylinder 3.0 15]]
 [let h1 [translate 15 30 0 hole]]
 [let h2 [translate 65 30 0 hole]]
-[let drilled [difference bracket [union h1 h2]]]
+[let drilled [difference [union h1 h2] bracket]]
 
 [let result [fillet 2 drilled]]
 [root result "aluminum"]
@@ -161,7 +163,7 @@ Define a "tool" shape once with `let`, then position it multiple times for repea
 [let h3 [translate 10 50 0 hole]]
 [let h4 [translate 90 50 0 hole]]
 
-[let drilled [difference plate [union h1 [union h2 [union h3 h4]]]]]
+[let drilled [difference [union h1 [union h2 [union h3 h4]]] plate]]
 [root drilled "aluminum"]
 ```
 
@@ -171,7 +173,7 @@ For regular arrays of holes, prefer patterns over manual placement:
 [let plate [cube 100 60 5]]
 [let bolt-hole [translate 40 0 -1 [cylinder 3 7]]]
 [let pattern [circular-pattern 0 0 0 0 0 1 6 360 bolt-hole]]
-[let result [difference plate pattern]]
+[let result [difference pattern plate]]
 [root result "steel"]
 ```
 
@@ -375,7 +377,7 @@ Place purchased geometry instead of approximating it:
 
 ```lisp
 [let actuator [translate 0 0 60 [import-step "vendor/x6-60.step"]]]
-[let plate [difference [cube 100 100 20] actuator]]
+[let plate [difference actuator [cube 100 100 20]]]
 ```
 
 Relative paths resolve against the directory of the `.loon` file that names
@@ -416,7 +418,7 @@ D 0 2
 ; CORRECT — Loon syntax
 [let plate [cube 50 30 5]]
 [let hole [translate 25 15 0 [cylinder 3 10]]]
-[root [difference plate hole] "aluminum"]
+[root [difference hole plate] "aluminum"]
 ```
 
 **Wrong: Open sketches.** Sketch profiles must close. An open profile causes an error during extrusion.
