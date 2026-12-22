@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-22-loon-use-parent-dirs",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "feat",
+  "title": "Loon use imports resolve from parent directories",
+  "summary": "A .loon scene in a subdirectory can now [use] a module from an ancestor directory (up to the nearest pkg.oo, pkg.loon or .git), via loon-lang f24e7a3.",
+  "features": ["loon"]
+}

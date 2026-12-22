@@ -447,6 +447,7 @@ objc = { path = "third_party/objc" }
 # bevel/grain finish, primary-hit buffers and outlier cap (muni-works/kosm#45). Pinned by rev so a
 # fresh clone builds; drop this when kosm-render 0.2.x/0.3 is published.
 kosm-render = { git = "https://github.com/ecto/kosm", rev = "e6f1dc3bde7cd6e2123062c9609ea24164d48d0a" }
-# loon-lang 0.7.0 on crates.io is published from this rev; the patch keeps
-# local checkouts and CI on exactly that source.
-loon-lang = { git = "https://github.com/ecto/loon", rev = "7b78f05e65900dfe21d93e9cc315dd261d099013" }
+# loon-lang from git: ahead of crates.io 0.7.0 with `use` ancestor-dir
+# resolution (ecto/loon#100) and checker typing for `/` (ecto/loon#101); the
+# patch keeps local checkouts and CI on exactly that source.
+loon-lang = { git = "https://github.com/ecto/loon", rev = "f24e7a30b12e9b45ef6daab9ae07eb3217707b8e" }
