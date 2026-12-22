@@ -20,7 +20,7 @@ const BOARD: &str = r#"(kicad_pcb (version 20240108) (generator test)
     (connect_pads (clearance 0.2)) (min_thickness 0.25)
     (polygon (pts (xy 2 2) (xy 38 2) (xy 38 18) (xy 2 18)))
     (polygon (pts (xy 6 6) (xy 14 6) (xy 14 14) (xy 6 14)))
-    (polygon (pts (xy 24 6) (xy 34 6) (xy 24 14)))))
+    (polygon (pts (xy 24 6) (xy 34 6) (xy 24 14))))
 )"#;
 
 /// Is there copper at `p`? Even-odd over the fill's rings.
