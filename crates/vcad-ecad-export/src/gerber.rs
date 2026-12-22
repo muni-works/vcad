@@ -981,17 +981,6 @@ pub fn write_gerber_layer<W: Write>(
         write_region(writer, contour)?;
     }
 
-    // Teardrop fillets at trace→pad/via junctions on this layer, as region fills.
-    for td in vcad_ecad_pcb::generate_teardrops(pcb)
-        .iter()
-        .filter(|t| t.layer == layer)
-    {
-        if td.polygon.len() < 3 {
-            continue;
-        }
-        write_region(writer, &td.polygon)?;
-    }
-
     // Board outline (EdgeCuts).
     if let Some(dcode) = outline_dcode {
         if current_dcode != Some(dcode) {

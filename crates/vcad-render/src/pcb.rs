@@ -1229,16 +1229,6 @@ pub fn render_pcb_svg_opts(
             push_item(&mut items, layer_rank(t.layer), wrap(s, op, filt));
         }
     }
-    // Teardrop fillets (solid copper, under pads).
-    for td in &vcad_ecad_pcb::generate_teardrops(pcb) {
-        if want(td.layer) && td.polygon.len() >= 3 {
-            let back_dim = show_both_copper && td.layer == PcbLayer::BCu;
-            let (color, op, filt) = style(layer_color(td.layer, &pal), false, back_dim, true);
-            let mut s = String::new();
-            push_filled_polygon(&mut s, &xf, &td.polygon, color);
-            push_item(&mut items, layer_rank(td.layer), wrap(s, op, filt));
-        }
-    }
     for a in &pcb.trace_arcs {
         if want(a.layer) {
             let matched = hl_on && hl.net(&a.net);

@@ -1149,7 +1149,6 @@ pub extern "C" fn vcad_pcb_fill_zones(pcb_json: *const c_char) -> *mut c_char {
         let pcb = parse_pcb(pcb_json)?;
         Ok(json!({
             "zones": vcad_ecad_pcb::copper_pour::fill_zones(&pcb),
-            "teardrops": vcad_ecad_pcb::generate_teardrops(&pcb),
         }))
     })
 }
