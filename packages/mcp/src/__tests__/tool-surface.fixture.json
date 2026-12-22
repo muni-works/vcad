@@ -14113,6 +14113,10 @@
         "output_dir": {
           "type": "string",
           "description": "Directory to write the file to (created if missing). Resolved on the MCP server's filesystem — on hosted/sandboxed servers the write may fail or be invisible, in which case the file content is returned inline instead. When omitted, the content is returned inline (subject to a size cap)."
+        },
+        "overwrite": {
+          "type": "boolean",
+          "description": "Replace files that already exist in output_dir with different content. Without it, the export writes nothing and names them. They may be the user's own work, so ask the user first."
         }
       },
       "required": []

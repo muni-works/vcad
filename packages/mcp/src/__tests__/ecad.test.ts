@@ -1,4 +1,5 @@
-import { rmSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { Engine, resolveFootprint, parseKicadPcb } from "@vcad/engine";
 import type { Document, Pcb, SchematicSheet, Vec2 } from "@vcad/ir";
@@ -1750,6 +1751,101 @@ describe("ecad session flow", () => {
     it("not for a schematic", async () => {
       const r = out(await exportKicad({ document_id: await board(), filename: "b.kicad_sch" }));
       expect(r).not.toHaveProperty("kicad_rules_note");
+    });
+  });
+
+  // A user's KiCad project may already be where the export goes.
+  describe("export_kicad never replaces someone else's files unasked", () => {
+    const dir = `kicad-overwrite-${process.pid}`;
+    const all = ["b.kicad_pcb", "b.kicad_pro", "b.kicad_sch"];
+    const read = (name: string) => readFileSync(join(dir, name), "utf8");
+
+    async function board(width = 50) {
+      const created = out(
+        await createSchematic({
+          components: [resistor("R1", 0), resistor("R2", 20)],
+          nets: { MID: ["R1.2", "R2.1"] },
+        }),
+      );
+      out(
+        await placeComponents({
+          document_id: created.document_id,
+          board_width: width,
+          board_height: 50,
+        }),
+      );
+      return created.document_id as string;
+    }
+
+    beforeEach(() => mkdirSync(dir));
+    afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+    it.each([
+      ["b.kicad_pro", ["b.kicad_pro"]],
+      ["b.kicad_pro", ["b.kicad_sch"]],
+      ["b.kicad_pro", all],
+      ["b.kicad_pcb", ["b.kicad_pcb"]],
+      ["b.kicad_sch", ["b.kicad_sch"]],
+    ])("%s stops at existing %j and writes nothing", async (filename, existing) => {
+      for (const name of existing) writeFileSync(join(dir, name), `mine: ${name}`);
+      const r = await exportKicad({ document_id: await board(), filename, output_dir: dir });
+      expect((r as { isError?: boolean }).isError).toBe(true);
+      for (const name of existing) {
+        expect(r.content[0].text).toContain(resolve(dir, name));
+        expect(read(name)).toBe(`mine: ${name}`);
+      }
+      expect(readdirSync(dir).sort()).toEqual(existing);
+    });
+
+    it.each([
+      ["b.kicad_pro", all],
+      ["b.kicad_pcb", ["b.kicad_pcb"]],
+      ["b.kicad_sch", ["b.kicad_sch"]],
+    ])("%s with overwrite: true replaces %j", async (filename, existing) => {
+      for (const name of existing) writeFileSync(join(dir, name), `mine: ${name}`);
+      const r = out(
+        await exportKicad({ document_id: await board(), filename, output_dir: dir, overwrite: true }),
+      );
+      expect(r.success).toBe(true);
+      for (const name of existing) expect(read(name)).not.toContain("mine");
+      expect(readdirSync(dir).sort()).toEqual(existing);
+    });
+
+    it("the same export works twice", async () => {
+      const args = { document_id: await board(), filename: "b.kicad_pro", output_dir: dir };
+      expect(out(await exportKicad(args)).success).toBe(true);
+      const before = all.map(read);
+      expect(out(await exportKicad(args)).success).toBe(true);
+      expect(all.map(read)).toEqual(before);
+    });
+
+    it("a changed board replaces vcad's own export, but not once someone edited it", async () => {
+      const filename = "b.kicad_pcb";
+      const save = async (width: number) =>
+        exportKicad({ document_id: await board(width), filename, output_dir: dir });
+      expect(out(await save(50)).success).toBe(true);
+      const first = read(filename);
+      expect(out(await save(60)).success).toBe(true);
+      expect(read(filename)).not.toBe(first);
+
+      const edited = `${read(filename)}\n`;
+      writeFileSync(join(dir, filename), edited);
+      expect(((await save(70)) as { isError?: boolean }).isError).toBe(true);
+      expect(read(filename)).toBe(edited);
+    });
+
+    it("a project that can't be written completely leaves no file behind", async () => {
+      mkdirSync(join(dir, "b.kicad_pcb"));
+      const r = out(
+        await exportKicad({
+          document_id: await board(),
+          filename: "b.kicad_pro",
+          output_dir: dir,
+          overwrite: true,
+        }),
+      );
+      expect(r).not.toHaveProperty("paths");
+      expect(readdirSync(dir)).toEqual(["b.kicad_pcb"]);
     });
   });
 

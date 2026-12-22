@@ -1437,6 +1437,13 @@ export const exportKicadSchema = {
         "invisible, in which case the file content is returned inline instead. When " +
         "omitted, the content is returned inline (subject to a size cap).",
     },
+    overwrite: {
+      type: "boolean" as const,
+      description:
+        "Replace files that already exist in output_dir with different content. " +
+        "Without it, the export writes nothing and names them. They may be the user's " +
+        "own work, so ask the user first.",
+    },
   },
   required: [],
 };
@@ -6186,6 +6193,66 @@ export function kicadProjectRulesNote(name: string): string {
   );
 }
 
+/** sha256 of the files export_kicad wrote, by path. A file that still matches is vcad's own. */
+const writtenKicadFiles = new Map<string, string>();
+
+/**
+ * Write all `files` into `outputDir`, or none of them. Without `overwrite`, a
+ * file already there with other content stops the export, unless this server
+ * wrote it and nobody has changed it since. Returns the paths written, or the
+ * paths that are in the way. Throws when the directory can't be written.
+ */
+async function writeKicadFiles(
+  files: FabFile[],
+  outputDir: string,
+  overwrite: boolean,
+): Promise<{ paths: string[]; inTheWay: string[] }> {
+  const fs = await import("node:fs/promises");
+  const { createHash, randomUUID } = await import("node:crypto");
+  const { resolveWithinRoot } = await import("./safe-path.js");
+  const sha = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
+  const dir = resolveWithinRoot(outputDir);
+  await fs.mkdir(dir, { recursive: true });
+
+  const targets = files.map((f) => {
+    const path = resolveWithinRoot(f.name, dir);
+    return { path, content: f.content, hash: sha(f.content), temp: `${path}.${randomUUID()}.tmp` };
+  });
+  const inTheWay: string[] = [];
+  for (const { path, hash } of targets) {
+    const existing = await fs.readFile(path).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === "ENOENT") return null;
+      throw e;
+    });
+    if (existing === null) continue;
+    const found = sha(existing);
+    if (found !== hash && found !== writtenKicadFiles.get(path)) inTheWay.push(path);
+  }
+  if (inTheWay.length > 0 && !overwrite) return { paths: [], inTheWay };
+
+  // Write beside the targets first, so a full disk can't leave half a project.
+  try {
+    for (const { temp, content } of targets) await fs.writeFile(temp, content, "utf8");
+    for (const { temp, path, hash } of targets) {
+      await fs.rename(temp, path);
+      writtenKicadFiles.set(path, hash);
+    }
+  } catch (e) {
+    await Promise.all(targets.map(({ temp }) => fs.rm(temp, { force: true })));
+    throw e;
+  }
+  return { paths: targets.map((t) => t.path), inTheWay: [] };
+}
+
+/** export_kicad's refusal to replace files it can't tell are vcad's own. */
+function kicadFilesInTheWay(paths: string[]) {
+  return ecadError(
+    `export_kicad: nothing was written, because these files already exist with different content: ${paths.join(", ")}. ` +
+      "They may be the user's own work. Use another filename or output_dir, or ask the user whether to " +
+      "replace them, and only if they agree call again with overwrite: true.",
+  );
+}
+
 /**
  * Return a linked KiCad project bundle to the caller. When output_dir is
  * writable the three files land on disk; otherwise they ride inline under the
@@ -6195,6 +6262,7 @@ async function deliverKicadProject(
   files: FabFile[],
   name: string,
   outputDir: string | undefined,
+  overwrite: boolean,
   documentId: string | undefined,
 ) {
   const total = bundleBytes(files);
@@ -6205,16 +6273,8 @@ async function deliverKicadProject(
 
   if (outputDir) {
     try {
-      const fs = await import("node:fs/promises");
-      const { resolveWithinRoot } = await import("./safe-path.js");
-      const dir = resolveWithinRoot(outputDir);
-      await fs.mkdir(dir, { recursive: true });
-      const paths: string[] = [];
-      for (const f of files) {
-        const path = resolveWithinRoot(f.name, dir);
-        await fs.writeFile(path, f.content, "utf8");
-        paths.push(path);
-      }
+      const { paths, inTheWay } = await writeKicadFiles(files, outputDir, overwrite);
+      if (inTheWay.length > 0) return kicadFilesInTheWay(inTheWay);
       const payload = {
         success: true,
         format: "kicad_project" as const,
@@ -6286,6 +6346,7 @@ export async function exportKicad(args: Record<string, unknown>) {
       ? (args.filename as string)
       : "board.kicad_pcb";
   const outputDir = args.output_dir as string | undefined;
+  const overwrite = args.overwrite === true;
 
   const ext = filename.includes(".")
     ? filename.toLowerCase().split(".").pop()
@@ -6319,7 +6380,7 @@ export async function exportKicad(args: Record<string, unknown>) {
       return ecadError("KiCad project export unavailable (kernel WASM not loaded or outdated)");
     }
     const files = bundle.map(([n, c]) => ({ name: n, content: c }));
-    return deliverKicadProject(files, name, outputDir, documentId);
+    return deliverKicadProject(files, name, outputDir, overwrite, documentId);
   }
 
   let content: string | null;
@@ -6358,12 +6419,13 @@ export async function exportKicad(args: Record<string, unknown>) {
   // Disk path: write to output_dir when provided and the host allows it.
   if (outputDir) {
     try {
-      const fs = await import("node:fs/promises");
-      const { resolveWithinRoot } = await import("./safe-path.js");
-      const dir = resolveWithinRoot(outputDir);
-      await fs.mkdir(dir, { recursive: true });
-      const path = resolveWithinRoot(filename, dir);
-      await fs.writeFile(path, content, "utf8");
+      const { paths, inTheWay } = await writeKicadFiles(
+        [{ name: filename, content }],
+        outputDir,
+        overwrite,
+      );
+      if (inTheWay.length > 0) return kicadFilesInTheWay(inTheWay);
+      const path = paths[0];
       const payload = {
         success: true,
         filename,
