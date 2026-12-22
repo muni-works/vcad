@@ -68,7 +68,6 @@ import { getNodePcb, getPcbNodeIds, buildEntry, agentView, diffViolations } from
 import {
   computeRatsnest,
   componentMeshes,
-  exportFabFiles,
   pcbPreviewMeshes,
   exportKicadPcb,
   exportKicadProject,
@@ -6042,18 +6041,11 @@ export async function exportGerber(args: Record<string, unknown>) {
     };
   }
 
-  const files = await exportFabFiles(pcb);
-  if (files === null) {
-    return {
-      content: [
-        {
-          type: "text" as const,
-          text: "Error: ECAD export unavailable (kernel WASM not loaded)",
-        },
-      ],
-      isError: true,
-    };
+  const exported = await tryExportFabFiles(pcb);
+  if (!exported.ok) {
+    return ecadError(`export_gerber: no files were written. ${exported.message}`);
   }
+  const files = exported.value;
 
   if (outputDir) {
     // A hosted server's disk is not the caller's: nothing written there could
@@ -6401,6 +6393,12 @@ function extractSerdeField(message: string): string | null {
   return m ? m[1]! : null;
 }
 
+/** Did the kernel fail to read the board (serde names the spot), rather than
+ *  read it and refuse it? */
+function isParseError(message: string): boolean {
+  return / at line \d+ column \d+$/.test(message);
+}
+
 /** A feature present on the board that the fab/export pipeline can't faithfully
  *  represent — surfaced loudly rather than silently producing a wrong bundle. */
 interface UnsupportedFeature {
@@ -6675,14 +6673,19 @@ export async function validateForFab(args: Record<string, unknown>) {
   } else if (gerber.reason === "error") {
     const field = extractSerdeField(gerber.message);
     gerberPayload = { ok: false, ...(field ? { field } : {}), reason: gerber.message };
-    blockers.push(
-      `Gerber export: serialization failed${field ? ` on field '${field}'` : ""} — ${gerber.message}`,
-    );
-    fixes.push(
-      field
-        ? `Provide a valid '${field}' on the board so the fab serializer accepts it.`
-        : "Fix the malformed board field the serializer rejected (see the error above).",
-    );
+    if (isParseError(gerber.message)) {
+      blockers.push(
+        `Gerber export: serialization failed${field ? ` on field '${field}'` : ""} — ${gerber.message}`,
+      );
+      fixes.push(
+        field
+          ? `Provide a valid '${field}' on the board so the fab serializer accepts it.`
+          : "Fix the malformed board field the serializer rejected (see the error above).",
+      );
+    } else {
+      // The kernel read the board and refused it; its message says what to do.
+      blockers.push(`Gerber export: ${gerber.message}`);
+    }
   } else {
     gerberPayload = { ok: false, unverifiable: true, reason: gerber.message };
     unverifiable.push(`Gerber export: ${gerber.message}`);
@@ -9360,12 +9363,14 @@ export async function describePcb(args: Record<string, unknown>) {
   const wasmAvailable = await isEcadAvailable();
   let gerberExportable: boolean | null = null;
   let gerberFileCount = 0;
+  let gerberError: string | undefined;
   let renderable: boolean | null = null;
   let previewMeshCount = 0;
   if (wasmAvailable) {
-    const fab = await exportFabFiles(pcb);
-    gerberExportable = fab !== null && fab.length > 0;
-    gerberFileCount = fab?.length ?? 0;
+    const fab = await tryExportFabFiles(pcb);
+    gerberExportable = fab.ok && fab.value.length > 0;
+    if (fab.ok) gerberFileCount = fab.value.length;
+    else gerberError = fab.message;
     const meshes = await pcbPreviewMeshes(pcb);
     renderable = meshes.length > 0;
     previewMeshCount = meshes.length;
@@ -9374,6 +9379,7 @@ export async function describePcb(args: Record<string, unknown>) {
     wasm_available: wasmAvailable,
     gerber_exportable: gerberExportable,
     gerber_file_count: gerberFileCount,
+    ...(gerberError ? { gerber_error: gerberError } : {}),
     renderable,
     preview_mesh_count: previewMeshCount,
   };

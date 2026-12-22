@@ -17,6 +17,7 @@ import type {
   ReceiptStatus,
   Zone,
 } from "@vcad/ir";
+import { getKernelWasm, resetKernelWasm } from "./wasm-singleton.js";
 
 // ---------------------------------------------------------------------------
 // Result types (mirrors Rust serde output)
@@ -1071,6 +1072,18 @@ export async function exportFabFiles(pcb: Pcb): Promise<FabFile[] | null> {
   return null;
 }
 
+/** Replace the kernel after a trap. Returns why that failed, or null when a
+ *  fresh kernel answers. */
+async function reloadCrashedKernel(trap: string): Promise<string | null> {
+  try {
+    resetKernelWasm(trap);
+    (await getKernelWasm()).isEcadAvailable();
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
 /**
  * Attempt fabrication-file serialization, surfacing the kernel error instead of
  * collapsing it to `null`. The error message is the serde failure verbatim — so
@@ -1086,6 +1099,20 @@ export async function tryExportFabFiles(pcb: Pcb): Promise<EcadProbe<FabFile[]>>
   try {
     return { ok: true, value: wasm.ecadExportFab(JSON.stringify(pcb)) as FabFile[] };
   } catch (e) {
+    // A trap is a crash of the kernel, not its verdict on the board.
+    if (e instanceof WebAssembly.RuntimeError) {
+      const reloadError = await reloadCrashedKernel(`ecadExportFab trapped: ${e.message}`);
+      return {
+        ok: false,
+        reason: "error",
+        message:
+          `vcad's kernel crashed while making the fabrication files (${e.message}). ` +
+          "This is a fault in vcad, not in the board. Please report it." +
+          (reloadError === null
+            ? ""
+            : ` The kernel could not be reloaded either (${reloadError}), so vcad has to be restarted.`),
+      };
+    }
     return { ok: false, reason: "error", message: e instanceof Error ? e.message : String(e) };
   }
 }
