@@ -1,5 +1,9 @@
 # PCB-Stator Axial-Flux Motor (rare-earth-free)
 
+> **Check the boards before ordering.** Only vcad's own DRC has passed the stator and rotor gerbers, and there's no
+> KiCad board here to check them against. On another example, `ice-viz`, KiCad found missing connections that
+> vcad's DRC didn't report. Run an independent DRC and netlist check first. (2026-12-22)
+
 A 70 mm axial-flux motor whose stator is a 2-layer/2 oz PCB (9 slots / 6 poles,
 3-phase wye) and whose field comes from ceramic Y30 ferrite discs — **zero
 rare-earth content**. Designed, verified, and priced entirely through the vcad

@@ -1,5 +1,9 @@
 # Rare-earth-free PCB-stator axial-flux motor v3
 
+> **Check the boards before ordering.** Only vcad's own DRC has passed the stator and rotor gerbers, and there's no
+> KiCad board here to check them against. On another example, `ice-viz`, KiCad found missing connections that
+> vcad's DRC didn't report. Run an independent DRC and netlist check first. (2026-12-22)
+
 vcad BOM `9642a606` · generated 2026-07-08 · document `doc_4_QWdkKNRqLIQm`
 
 > All prices are ESTIMATES (Phase-0 quote estimates, catalog price bands, or caller-supplied numbers) — not binding quotes.
