@@ -44,6 +44,7 @@ import type {
   SheetInstance,
 } from "@vcad/ir";
 import { flattenSchematic, type FlattenResult } from "./schematic-hierarchy.js";
+import { compareSchNets, readKicadSchNets } from "./kicad-sch-nets.js";
 import { RECEIPT_SCHEMA, summarize, unifiedFromPcbReceipt } from "../receipt-unified.js";
 import {
   clearanceReceiptClaims,
@@ -6264,9 +6265,11 @@ async function deliverKicadProject(
   outputDir: string | undefined,
   overwrite: boolean,
   documentId: string | undefined,
+  schematicNote?: string,
 ) {
   const total = bundleBytes(files);
   const docField = {
+    ...(schematicNote ? { schematic_note: schematicNote } : {}),
     kicad_rules_note: kicadProjectRulesNote(name),
     ...(documentId ? { document_id: documentId } : {}),
   };
@@ -6330,6 +6333,139 @@ async function deliverKicadProject(
   };
 }
 
+/** KiCad's connection grid (mm). The kernel ends every net's wire on it. */
+const KICAD_SCH_GRID = 1.27;
+
+/** The sheet with nothing left of where its parts were: the kernel then lays
+ *  them out itself, unturned. Pins go onto KiCad's grid, where the wires end.
+ *  Pins of one part on the same spot (the units of a KiCad symbol, or pins
+ *  without a position) are spread out, and with `spread` those of every part. */
+function withoutPositions(sheet: SchematicSheet, spread: boolean): SchematicSheet {
+  const origin = { x: 0, y: 0 };
+  const snap = (v: number) => Math.round(v / KICAD_SCH_GRID) * KICAD_SCH_GRID;
+  return {
+    ...sheet,
+    components: sheet.components.map((comp) => {
+      const pins = comp.pins.map((p) => ({ ...p, position: { x: snap(p.position.x), y: snap(p.position.y) } }));
+      const stacked = new Set(pins.map((p) => `${p.position.x} ${p.position.y}`)).size < pins.length;
+      return {
+        ...comp,
+        position: sheet.components.length > 1 ? origin : comp.position, // one part alone stays where it is
+        rotation: 0,
+        mirror: false,
+        pins: spread || stacked ? pins.map((p) => ({ ...p, position: origin })) : pins,
+      };
+    }),
+  };
+}
+
+/**
+ * The nets a schematic is meant to have. On a sheet with wires or labels the
+ * pins' positions count, and the pins of a part without pin positions all sit
+ * on one spot. That alone doesn't connect them: the kernel spreads such pins
+ * when it writes the file. So unless something drawn reaches that spot, they
+ * are moved apart here too, far from everything else.
+ */
+async function intendedNets(sheet: SchematicSheet): Promise<Map<string, string[]>> {
+  if (sheet.wires.length === 0 && sheet.labels.length === 0) return (await deriveNets(sheet)).nets;
+  const drawn = (await deriveNets({ ...sheet, nets: undefined })).nets;
+  const spotOf = new Map<string, string>();
+  for (const c of sheet.components) {
+    const spots = new Set(c.pins.map((p) => `${p.position.x} ${p.position.y}`));
+    if (c.pins.length < 2 || spots.size > 1) continue;
+    const { x, y } = c.pins[0].position;
+    const turn = x === 0 && y === 0 ? "" : ` ${x} ${y} ${c.rotation} ${c.mirror}`; // a turn moves no pin at the part's origin
+    for (const p of c.pins) spotOf.set(`${c.ref}.${p.number}`, `${c.position.x} ${c.position.y}${turn}`);
+  }
+  // Joined by that spot alone: no label's name, and no pin anywhere else.
+  const byChance = new Set(
+    [...drawn].filter(([name, pins]) => /^NET-\d+$/.test(name) && spotOf.has(pins[0]) && new Set(pins.map((p) => spotOf.get(p))).size === 1)
+      .flatMap(([, pins]) => pins),
+  );
+  let apart = 0;
+  const components = sheet.components.map((comp) => ({
+    ...comp,
+    pins: comp.pins.map((p) =>
+      byChance.has(`${comp.ref}.${p.number}`) ? { ...p, position: { x: 1e6 + 10 * ++apart, y: 1e6 } } : p,
+    ),
+  }));
+  return (await deriveNets({ ...sheet, components })).nets;
+}
+
+/** What KiCad would get wrong in this `.kicad_sch`, in plain words. `nets` are
+ *  the sheet's nets, `declared` those of its `nets` table alone: pins that a
+ *  drawing puts on one spot are one net in the first, but not in the second. */
+function schNetFaults(
+  text: string,
+  sheet: SchematicSheet,
+  nets: Map<string, string[]>,
+  declared: Map<string, string[]>,
+): string[] {
+  try {
+    const pins = sheet.components.flatMap((c) => c.pins.map((p) => `${c.ref}.${p.number}`));
+    const read = readKicadSchNets(text);
+    return [...new Set([...compareSchNets(read, nets, pins), ...compareSchNets(read, declared, [])])];
+  } catch (e) {
+    return [e instanceof Error ? e.message : String(e)];
+  }
+}
+
+type CheckedSchematic<T> =
+  | { ok: true; value: T; note?: string }
+  | { ok: false; error: ReturnType<typeof ecadError> };
+
+/**
+ * Write a schematic with `write` and make sure KiCad reads the intended nets
+ * from it. Stored positions are kept when they work. When they don't and
+ * nothing is drawn by hand, the parts are laid out again. A schematic that is
+ * still wrong is refused: it must never reach a file.
+ */
+async function writeCheckedSchematic<T>(
+  stored: SchematicSheet,
+  write: (sheet: SchematicSheet) => Promise<T | null>,
+  textOf: (value: T) => string,
+): Promise<CheckedSchematic<T> | null> {
+  // KiCad can't open a file with a turn of -90 or 360 degrees in it.
+  const sheet = {
+    ...stored,
+    components: stored.components.map((c) => ({ ...c, rotation: (((c.rotation ?? 0) % 360) + 360) % 360 })),
+  };
+  const drawn = sheet.wires.length > 0 || sheet.labels.length > 0;
+  const nets = await intendedNets(sheet);
+  const declared = drawn ? (await deriveNets({ ...sheet, wires: [], labels: [] })).nets : nets;
+  const first = await write(sheet);
+  if (first === null) return null;
+  const faults = schNetFaults(textOf(first), sheet, nets, declared);
+  if (faults.length === 0) return { ok: true, value: first };
+
+  const list = (f: string[]) => f.slice(0, 10).join("; ") + (f.length > 10 ? `; and ${f.length - 10} more` : "");
+  let left = faults;
+  for (const spread of drawn ? [] : [false, true]) {
+    const again = await write(withoutPositions(sheet, spread));
+    if (again === null) return null;
+    left = schNetFaults(textOf(again), sheet, nets, declared);
+    if (left.length === 0) {
+      return {
+        ok: true,
+        value: again,
+        note:
+          "THE PARTS WERE MOVED on the KiCad schematic. At their stored positions KiCad would have read other nets: " +
+          `${list(faults)}. The nets are now as declared.`,
+      };
+    }
+  }
+  return {
+    ok: false,
+    error: ecadError(
+      `export_kicad REFUSED: KiCad would read other nets from this schematic than it declares: ${list(left)}. ` +
+        "No files were written. " +
+        (drawn
+          ? "Move the parts, wires or labels named here apart, or declare the connections in `nets` without wires and labels: the parts are then laid out automatically."
+          : "Change what is named here in the schematic, then export again."),
+    ),
+  };
+}
+
 /**
  * Export the session's board or schematic as a native, editable KiCad 9 file.
  *
@@ -6375,16 +6511,22 @@ export async function exportKicad(args: Record<string, unknown>) {
           "Export the schematic alone as .kicad_sch.",
       );
     }
-    const bundle = await exportKicadProject(sheet, pcb, name);
-    if (!bundle) {
+    const checked = await writeCheckedSchematic(
+      sheet,
+      (s) => exportKicadProject(s, pcb, name),
+      (files) => files.find(([n]) => n.endsWith(".kicad_sch"))?.[1] ?? "",
+    );
+    if (!checked) {
       return ecadError("KiCad project export unavailable (kernel WASM not loaded or outdated)");
     }
-    const files = bundle.map(([n, c]) => ({ name: n, content: c }));
-    return deliverKicadProject(files, name, outputDir, overwrite, documentId);
+    if (!checked.ok) return checked.error;
+    const files = checked.value.map(([n, c]) => ({ name: n, content: c }));
+    return deliverKicadProject(files, name, outputDir, overwrite, documentId, checked.note);
   }
 
   let content: string | null;
   let format: "kicad_pcb" | "kicad_sch";
+  let schematicNote: string | undefined;
 
   if (ext === "kicad_sch") {
     format = "kicad_sch";
@@ -6394,7 +6536,10 @@ export async function exportKicad(args: Record<string, unknown>) {
         "Document has no schematic to export. Create one with create_schematic.",
       );
     }
-    content = await exportKicadSch(sheet);
+    const checked = await writeCheckedSchematic(sheet, exportKicadSch, (text) => text);
+    if (checked && !checked.ok) return checked.error;
+    content = checked?.value ?? null;
+    schematicNote = checked?.note;
   } else if (ext === "kicad_pcb") {
     format = "kicad_pcb";
     const pcb = getDocPcb(doc);
@@ -6413,8 +6558,10 @@ export async function exportKicad(args: Record<string, unknown>) {
   }
 
   const bytes = Buffer.byteLength(content, "utf8");
-  const rulesNote =
-    format === "kicad_pcb" ? { kicad_rules_note: kicadBoardRulesNote(filename) } : {};
+  const notes = {
+    ...(format === "kicad_pcb" ? { kicad_rules_note: kicadBoardRulesNote(filename) } : {}),
+    ...(schematicNote ? { schematic_note: schematicNote } : {}),
+  };
 
   // Disk path: write to output_dir when provided and the host allows it.
   if (outputDir) {
@@ -6432,7 +6579,7 @@ export async function exportKicad(args: Record<string, unknown>) {
         format,
         bytes,
         path,
-        ...rulesNote,
+        ...notes,
         ...(documentId ? { document_id: documentId } : {}),
       };
       return {
@@ -6456,7 +6603,7 @@ export async function exportKicad(args: Record<string, unknown>) {
         bytes,
         content,
         note_delivery: `Could not write to '${outputDir}' (${reason}); file content returned inline.`,
-        ...rulesNote,
+        ...notes,
         ...(documentId ? { document_id: documentId } : {}),
       };
       return {
@@ -6480,7 +6627,7 @@ export async function exportKicad(args: Record<string, unknown>) {
     format,
     bytes,
     content,
-    ...rulesNote,
+    ...notes,
     ...(documentId ? { document_id: documentId } : {}),
   };
   return {
