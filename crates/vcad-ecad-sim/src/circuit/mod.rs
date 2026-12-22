@@ -34,6 +34,7 @@ pub use devices::{BjtModel, Device, DiodeModel, MosfetModel, MotorParams, Polari
 
 pub mod ac;
 pub mod adjoint;
+pub mod board;
 pub mod chips;
 pub mod dc;
 pub mod margin;
@@ -435,6 +436,12 @@ impl CircuitEnv {
     pub fn spin(&mut self, device_id: usize, omega: f64, theta: f64) {
         self.mech_omega[device_id] = omega;
         self.mech_theta[device_id] = theta;
+    }
+
+    /// Start a machine with these phase currents (A, into the terminals). They
+    /// must sum to zero unless the neutral is wired. Call before the first step.
+    pub fn wind(&mut self, device_id: usize, amps: [f64; 3]) {
+        self.power[device_id].i = amps;
     }
 
     /// Set the Newton convergence tolerance (V, default 1 nV). Milliohm paths
