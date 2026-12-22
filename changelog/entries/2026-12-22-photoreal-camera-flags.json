@@ -4,14 +4,14 @@
   "date": "2026-12-22",
   "category": "breaking",
   "title": "render --photoreal honours camera flags",
-  "summary": "BREAKING: vcad render --photoreal now applies --azimuth, --elevation, --distance, --width/--height and a new --target; combinations it used to ignore are now errors.",
+  "summary": "BREAKING: --azimuth, --elevation, --distance, --width and --height were ignored by vcad render --photoreal and now change the image, with no error. Five flag combinations now error. Adds --target.",
   "features": [
     "render",
     "photoreal",
     "cli"
   ],
   "breaking": {
-    "description": "With vcad render --photoreal, these combinations used to run and silently ignore a flag, and now exit with an error: (1) --background; (2) --up y; (3) --distance with --fill; (4) --width or --height with --size; (5) --azimuth or --elevation with --preset or --camera. Separately, --azimuth, --elevation, --distance, --width and --height used to be ignored with --photoreal and now take effect, so a command that passes them renders a different image. The standalone vcad-render binary is unchanged.",
-    "migration": "Drop the flag that was being ignored to keep the old image: --background, --up y, --distance (when --fill is set), --width/--height (when --size is set), or --azimuth/--elevation (when --preset or --camera is set). --camera or --preset on its own still works."
+    "description": "Images can change with no error: vcad render --photoreal used to ignore --azimuth, --elevation, --distance, --width and --height, and now applies them, so an existing command that passes any of them renders a different image. Separately, these combinations used to run and ignore a flag, and now exit with an error: (1) --photoreal with --background; (2) --photoreal with --up y; (3) --distance with --fill; (4) --width or --height with --size; (5) --azimuth or --elevation with --preset or --camera. The standalone vcad-render binary is unchanged.",
+    "migration": "To keep the old image, remove the flags that were being ignored: --azimuth, --elevation, --distance, --width, --height, --background and --up y. --camera, --preset and --size work as before."
   }
 }
