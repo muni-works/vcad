@@ -293,7 +293,7 @@ fn write_kicad_pcb_impl(pcb: &Pcb, links: Option<&SchematicLinks>, with_project:
     for v in &pcb.vias {
         write_via(&mut e, v, &nets, &copper_layers(&pcb.stackup));
     }
-    for z in &pcb.zones {
+    for z in &merge_overlapping_zones(&pcb.zones) {
         write_zone(&mut e, z, &nets);
     }
 
@@ -1231,6 +1231,88 @@ fn write_via(e: &mut Emitter, v: &Via, nets: &NetTable, copper: &[PcbLayer]) {
     e.line(1, ")");
 }
 
+/// Union overlapping zones that are identical apart from their shape.
+///
+/// A plane region built from rectangles (`EcadPourRect`, the BGA fanout) is
+/// one piece of copper, but KiCad reports every overlapping same-priority pair
+/// as `zones_intersect`. Zones that overlap nothing come back unchanged.
+fn merge_overlapping_zones(zones: &[Zone]) -> Vec<Zone> {
+    use geo::{unary_union, Coord, Intersects, LineString, Polygon};
+
+    let ring = |v: &[Vec2]| LineString::from(v.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>());
+    let points = |l: &LineString<f64>| -> Vec<Vec2> {
+        // geo closes its rings; KiCad's are implicitly closed
+        let n = l.0.len().saturating_sub(1);
+        l.0[..n]
+            .iter()
+            .map(|&Coord { x, y }| Vec2::new(x, y))
+            .collect()
+    };
+    let same_settings = |a: &Zone, b: &Zone| {
+        // no `..`: a new zone setting has to be added to this comparison
+        let Zone {
+            outline: _,
+            holes: _,
+            net,
+            layer,
+            clearance,
+            min_area,
+            fill_type,
+            thermal_relief,
+            thermal_gap,
+            thermal_spoke_width,
+            priority,
+        } = a;
+        *net == b.net
+            && *layer == b.layer
+            && *clearance == b.clearance
+            && *min_area == b.min_area
+            && *fill_type == b.fill_type
+            && *thermal_relief == b.thermal_relief
+            && *thermal_gap == b.thermal_gap
+            && *thermal_spoke_width == b.thermal_spoke_width
+            && *priority == b.priority
+    };
+    let polys: Vec<Polygon<f64>> = zones
+        .iter()
+        .map(|z| Polygon::new(ring(&z.outline), z.holes.iter().map(|h| ring(h)).collect()))
+        .collect();
+
+    let mut taken = vec![false; zones.len()];
+    let mut out = Vec::with_capacity(zones.len());
+    for i in 0..zones.len() {
+        if std::mem::replace(&mut taken[i], true) {
+            continue;
+        }
+        // everything reachable from zone i through overlaps
+        let mut group = vec![i];
+        let mut next = 0;
+        while let Some(&a) = group.get(next) {
+            next += 1;
+            for b in i + 1..zones.len() {
+                if !taken[b]
+                    && same_settings(&zones[i], &zones[b])
+                    && polys[a].intersects(&polys[b])
+                {
+                    taken[b] = true;
+                    group.push(b);
+                }
+            }
+        }
+        if group.len() == 1 {
+            out.push(zones[i].clone());
+            continue;
+        }
+        let merged = unary_union(group.iter().map(|&k| &polys[k]));
+        out.extend(merged.iter().map(|p| Zone {
+            outline: points(p.exterior()),
+            holes: p.interiors().iter().map(points).collect(),
+            ..zones[i].clone()
+        }));
+    }
+    out
+}
+
 fn write_zone(e: &mut Emitter, z: &Zone, nets: &NetTable) {
     let uuid = e.uuid();
     e.line(1, "(zone");
@@ -1268,6 +1350,12 @@ fn write_zone(e: &mut Emitter, z: &Zone, nets: &NetTable) {
     e.line(2, "(polygon");
     write_pts(e, 3, &z.outline);
     e.line(2, ")");
+    // KiCad stores a zone's cutouts as further polygons after the outline.
+    for hole in &z.holes {
+        e.line(2, "(polygon");
+        write_pts(e, 3, hole);
+        e.line(2, ")");
+    }
     e.line(1, ")");
 }
 
@@ -3594,6 +3682,74 @@ mod tests {
             assert!(!without.contains(&format!("({k} ")), "{k} still written");
         }
         assert!(write_kicad_pro_for_board("b", &pcb).contains("min_hole_clearance"));
+    }
+
+    /// Overlapping rectangles of one plane are one KiCad zone; zones that
+    /// differ in priority or touch nothing are left alone.
+    #[test]
+    fn overlapping_same_plane_zones_merge() {
+        let mut pcb = sample_pcb();
+        let base = pcb.zones[0].clone();
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64, priority: u32| Zone {
+            outline: vec![
+                Vec2::new(x0, y0),
+                Vec2::new(x1, y0),
+                Vec2::new(x1, y1),
+                Vec2::new(x0, y1),
+            ],
+            holes: vec![],
+            priority,
+            ..base.clone()
+        };
+        // four bars around a 4x4 opening, one lone rect, one other priority
+        pcb.zones = vec![
+            rect(0.0, 0.0, 6.0, 1.0, 1),
+            rect(20.0, 0.0, 21.0, 1.0, 1),
+            rect(0.0, 5.0, 6.0, 6.0, 1),
+            rect(0.0, 0.0, 1.0, 6.0, 1),
+            rect(5.0, 0.0, 6.0, 6.0, 1),
+            rect(0.0, 0.0, 6.0, 6.0, 2),
+        ];
+        let merged = merge_overlapping_zones(&pcb.zones);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].holes.len(), 1, "the opening must survive");
+        assert_eq!(merged[1], pcb.zones[1]);
+        assert_eq!(merged[2], pcb.zones[5]);
+
+        let text = write_kicad_pcb(&pcb);
+        assert_eq!(text.matches("\n\t(zone\n").count(), 3);
+        assert_eq!(text.matches("\n\t\t(polygon\n").count(), 4);
+        let back = parse_kicad_pcb(&text).expect("re-parse");
+        assert_eq!(back.zones[0].holes.len(), 1, "cutout lost on re-import");
+    }
+
+    /// One differing setting is enough to keep two overlapping zones apart.
+    #[test]
+    fn zones_with_any_different_setting_stay_separate() {
+        use vcad_ir::ecad::{ThermalReliefStyle, ZoneFillType};
+        let a = sample_pcb().zones[0].clone();
+        assert_eq!(merge_overlapping_zones(&[a.clone(), a.clone()]).len(), 1);
+
+        type Change = fn(&mut Zone);
+        let changes: [(&str, Change); 9] = [
+            ("net", |z| z.net = "VCC".into()),
+            ("layer", |z| z.layer = PcbLayer::FCu),
+            ("clearance", |z| z.clearance += 0.1),
+            ("min_area", |z| z.min_area += 1.0),
+            ("fill_type", |z| z.fill_type = ZoneFillType::Hatched),
+            ("thermal_relief", |z| {
+                z.thermal_relief = ThermalReliefStyle::Direct
+            }),
+            ("thermal_gap", |z| z.thermal_gap = Some(0.4)),
+            ("thermal_spoke_width", |z| z.thermal_spoke_width = Some(0.4)),
+            ("priority", |z| z.priority += 1),
+        ];
+        for (setting, change) in changes {
+            let mut b = a.clone();
+            change(&mut b);
+            let zones = [a.clone(), b];
+            assert_eq!(merge_overlapping_zones(&zones), zones, "{setting}");
+        }
     }
 
     #[test]

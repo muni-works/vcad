@@ -5786,6 +5786,7 @@ name = "vcad-ecad-symbols"
 version = "0.11.0"
 dependencies = [
  "cfb",
+ "geo 0.33.1",
  "nom",
  "roxmltree",
  "serde",
