@@ -35,7 +35,7 @@
       <div class="card-grid">
         <div class="hcard"><canvas class="engine-card" data-part="mechanical" aria-hidden="true"></canvas><h3>Mechanical</h3><p>BRep solids with real booleans, fillets, shells, and patterns. STEP in, STEP out.</p><span class="mono">brep · step · assemblies</span></div>
         <div class="hcard"><canvas class="engine-card" data-part="sheetmetal" aria-hidden="true"></canvas><h3>Sheet metal</h3><p>Flanges, hems, and jogs with derived bend allowances. Unfolds to a cuttable DXF.</p><span class="mono">unfold · k-factor · dxf</span></div>
-        <div class="hcard"><canvas class="engine-card" data-part="electronics" aria-hidden="true"></canvas><h3>Electronics</h3><p>Schematic to routed board. DRC that understands copper, and Gerbers a fab accepts.</p><span class="mono">nets · drc · gerber</span></div>
+        <div class="hcard"><canvas class="engine-card" data-part="electronics" aria-hidden="true"></canvas><h3>Electronics</h3><p>Schematic to routed board. DRC that understands copper, and Gerber export.</p><span class="mono">nets · drc · gerber</span></div>
         <div class="hcard"><canvas class="engine-card" data-part="simulation" aria-hidden="true"></canvas><h3>Simulation</h3><p>Articulated physics on your actual assembly — joints, torques, a gym for training agents.</p><span class="mono">phyz · joints · gym</span></div>
         <div class="hcard"><canvas class="engine-card" data-part="drafting" aria-hidden="true"></canvas><h3>Drafting</h3><p>Orthographic views, dimensions, and GD&amp;T from the model. The drawing is derived, never drawn.</p><span class="mono">views · dims · gd&amp;t</span></div>
         <div class="hcard"><canvas class="engine-card" data-part="atoms" aria-hidden="true"></canvas><h3>Atoms</h3><p>Material cards homogenized from atomistics. The tower goes all the way down.</p><span class="mono">md · homogenize · cards</span></div>
@@ -47,14 +47,14 @@
         <div>
           <p class="sec-tag mono">two hands</p>
           <h2>Sketch it, or say it.</h2>
-          <p class="sec-sub">The app is constraint-driven sketching, direct manipulation, and a ⌘K that does everything. Your agent gets the same 140 tools through MCP — same kernel, same checks, same document.</p>
+          <p class="sec-sub">The app is constraint-driven sketching, direct manipulation, and a ⌘K that does everything. Your agent gets the same tools through MCP — same kernel, same checks, same document.</p>
           <p class="mono" style="font-size:12px;color:#F25C1F;">Every mutation previews before it lands. ⏎ commits.</p>
         </div>
         <div class="receipt-json">
           <p><span class="d">// same document, either hand</span></p>
           <p><span class="k">you:</span> drag the flange to 32 mm</p>
           <p><span class="k">agent:</span> <span class="c">apply_edits</span>("flange.length = 32")</p>
-          <p><span class="k">kernel:</span> rebuilt · <span class="g">✓ 14 checks</span> · Δ mass +3.1 g</p>
+          <p><span class="k">kernel:</span> rebuilt · Δ mass +3.1 g</p>
         </div>
       </div>
     </section>
