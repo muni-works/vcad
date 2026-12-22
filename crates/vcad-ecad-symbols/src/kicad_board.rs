@@ -310,17 +310,26 @@ pub struct Placement {
     pub back: bool,
 }
 
+/// A footprint's local point as it lies on the back side.
+fn mirrored(p: Vec2) -> Vec2 {
+    Vec2::new(p.x, -p.y)
+}
+
 /// Flip a placed footprint to the back side the way KiCad does: every front
-/// layer becomes its back twin, local coordinates mirror in y (`y -> -y`) and
-/// pad angles negate, while position and rotation stay. World geometry then
+/// layer becomes its back twin and the inner ones mirror through the
+/// `copper_layers` stack, local coordinates mirror in y (`y -> -y`) and pad
+/// angles negate, while position and rotation stay. World geometry then
 /// matches KiCad's `FOOTPRINT::Flip(_, FLIP_LEFT_RIGHT)` at the same angle.
-pub fn flip_to_back(fp: &mut Footprint) {
-    let m = |p: Vec2| Vec2::new(p.x, -p.y);
+pub fn flip_to_back(fp: &mut Footprint, copper_layers: usize) {
+    let m = mirrored;
     for pad in &mut fp.pads {
         pad.position = m(pad.position);
         pad.rotation = -pad.rotation;
+        if let PadShape::Custom { vertices } = &mut pad.shape {
+            vertices.iter_mut().for_each(|v| *v = m(*v));
+        }
         for l in &mut pad.layers {
-            *l = l.flipped();
+            *l = l.flipped(copper_layers);
         }
     }
     for g in &mut fp.graphics {
@@ -330,7 +339,7 @@ pub fn flip_to_back(fp: &mut Footprint) {
             } => {
                 *start = m(*start);
                 *end = m(*end);
-                *layer = layer.flipped();
+                *layer = layer.flipped(copper_layers);
             }
             FootprintGraphic::Polygon {
                 vertices, layer, ..
@@ -338,11 +347,11 @@ pub fn flip_to_back(fp: &mut Footprint) {
                 for v in vertices.iter_mut() {
                     *v = m(*v);
                 }
-                *layer = layer.flipped();
+                *layer = layer.flipped(copper_layers);
             }
             FootprintGraphic::Circle { center, layer, .. } => {
                 *center = m(*center);
-                *layer = layer.flipped();
+                *layer = layer.flipped(copper_layers);
             }
             FootprintGraphic::Text {
                 position,
@@ -352,10 +361,27 @@ pub fn flip_to_back(fp: &mut Footprint) {
             } => {
                 *position = m(*position);
                 *rotation = -*rotation;
-                *layer = layer.flipped();
+                *layer = layer.flipped(copper_layers);
             }
-            #[allow(unreachable_patterns)]
-            _ => {}
+            FootprintGraphic::Arc {
+                center,
+                start_angle,
+                end_angle,
+                layer,
+                ..
+            } => {
+                *center = m(*center);
+                (*start_angle, *end_angle) = (-*end_angle, -*start_angle);
+                *layer = layer.flipped(copper_layers);
+            }
+            FootprintGraphic::Rect {
+                start, end, layer, ..
+            } => {
+                let (a, b) = (m(*start), m(*end));
+                *start = Vec2::new(a.x.min(b.x), a.y.min(b.y));
+                *end = Vec2::new(a.x.max(b.x), a.y.max(b.y));
+                *layer = layer.flipped(copper_layers);
+            }
         }
     }
     if let Some(at) = fp.properties.get("ref_at").cloned() {
@@ -470,7 +496,7 @@ pub fn board_from_sheet(
             &copper,
         );
         if pl.back {
-            flip_to_back(&mut fp);
+            flip_to_back(&mut fp, copper.len());
         }
         for pad in &mut fp.pads {
             pad.net = pin_net
@@ -508,6 +534,7 @@ pub fn board_from_sheet(
             ));
         }
         if let Ok(src) = footprint_source(&comp.footprint_id) {
+            settle_inner_layers(&src, &mut fp, &copper);
             keepouts.extend(footprint_keepouts(&src, &fp, &copper));
             fp.properties.insert("kicad_mod".into(), src);
         }
@@ -518,6 +545,7 @@ pub fn board_from_sheet(
         let mut fp = place_footprint(&def, id, reference, "", pl.position, pl.rotation, &copper);
         fp.properties.insert("art".into(), "1".into());
         if let Ok(src) = footprint_source(id) {
+            settle_inner_layers(&src, &mut fp, &copper);
             // art can carry keepouts too (a copper logo, a gold edge rim)
             keepouts.extend(footprint_keepouts(&src, &fp, &copper));
             fp.properties.insert("kicad_mod".into(), src);
@@ -598,9 +626,76 @@ pub fn board_from_sheet(
     })
 }
 
+/// Whether the board has layer `l`; only copper layers can be missing.
+fn on_board(l: PcbLayer, copper: &[PcbLayer]) -> bool {
+    !l.is_copper() || copper.contains(&l)
+}
+
+/// Drop what a placed footprint puts on inner layers the board doesn't have,
+/// and say so (see [`missing_inner_layers`]).
+fn settle_inner_layers(src: &str, fp: &mut Footprint, copper: &[PcbLayer]) {
+    for l in missing_inner_layers(src, copper) {
+        let what = if fp.front || !copper.contains(&PcbLayer::In1Cu) {
+            "ignored"
+        } else {
+            "on the back KiCad puts it on In1.Cu, and so does vcad"
+        };
+        eprintln!(
+            "{}: footprint {} uses {l}, which this {}-layer board doesn't have; {what}",
+            fp.reference,
+            fp.footprint_name,
+            copper.len()
+        );
+    }
+    for p in &mut fp.pads {
+        p.layers.retain(|l| on_board(*l, copper));
+    }
+    fp.graphics.retain(|g| match g {
+        FootprintGraphic::Line { layer, .. }
+        | FootprintGraphic::Circle { layer, .. }
+        | FootprintGraphic::Arc { layer, .. }
+        | FootprintGraphic::Rect { layer, .. }
+        | FootprintGraphic::Polygon { layer, .. }
+        | FootprintGraphic::Text { layer, .. } => on_board(*layer, copper),
+    });
+}
+
+/// The inner layers a library footprint names that the board doesn't have, by
+/// name. An item that names all 30 of KiCad's inner layers means "every inner
+/// layer" and misses nothing.
+fn missing_inner_layers(src: &str, copper: &[PcbLayer]) -> Vec<String> {
+    use crate::sexpr::{parse_sexpr, SExpr};
+    fn walk(x: &SExpr<'_>, copper: &[PcbLayer], out: &mut Vec<PcbLayer>) {
+        let Some(items) = x.children() else { return };
+        if matches!(x.tag_name(), Some("layer" | "layers")) {
+            let inner: Vec<PcbLayer> = items
+                .iter()
+                .skip(1)
+                .filter_map(|l| layer_of(l.as_str()?))
+                .filter(|l| l.inner_index().is_some())
+                .collect();
+            if inner.len() < PcbLayer::INNER_COPPER.len() {
+                out.extend(inner.into_iter().filter(|l| !copper.contains(l)));
+            }
+            return;
+        }
+        items.iter().for_each(|c| walk(c, copper, out));
+    }
+    let mut out = Vec::new();
+    if let Ok((_, root)) = parse_sexpr(src) {
+        walk(&root, copper, &mut out);
+    }
+    out.sort_unstable_by_key(|l| l.copper_position());
+    out.dedup();
+    out.iter()
+        .filter_map(|l| Some(format!("In{}.Cu", l.inner_index()?)))
+        .collect()
+}
+
 /// A footprint's keepout zones (`(zone … (keepout …))` in its library source),
 /// placed in board coordinates, so the router and DRC respect them - a
-/// Tag-Connect's no-via field between its pogo pins, for one.
+/// Tag-Connect's no-via field between its pogo pins, for one. A back-side
+/// part's keepouts mirror and change layers with it, like its pads.
 fn footprint_keepouts(src: &str, fp: &Footprint, copper: &[PcbLayer]) -> Vec<Keepout> {
     use crate::sexpr::parse_sexpr;
     let Ok((_, root)) = parse_sexpr(src) else {
@@ -625,10 +720,11 @@ fn footprint_keepouts(src: &str, fp: &Footprint, copper: &[PcbLayer]) -> Vec<Kee
                     .into_iter()
                     .filter_map(|xy| {
                         let c = xy.children()?;
-                        let (x, y) = (c.get(1)?.as_f64()?, c.get(2)?.as_f64()?);
+                        let p = Vec2::new(c.get(1)?.as_f64()?, c.get(2)?.as_f64()?);
+                        let p = if fp.front { p } else { mirrored(p) };
                         Some(Vec2::new(
-                            fp.position.x + x * cs - y * sn,
-                            fp.position.y + x * sn + y * cs,
+                            fp.position.x + p.x * cs - p.y * sn,
+                            fp.position.y + p.x * sn + p.y * cs,
                         ))
                     })
                     .collect()
@@ -644,6 +740,17 @@ fn footprint_keepouts(src: &str, fp: &Footprint, copper: &[PcbLayer]) -> Vec<Kee
                     layers.extend(expand_layer(v, copper));
                 }
             }
+        }
+        if !fp.front {
+            for l in &mut layers {
+                *l = l.flipped(copper.len());
+            }
+        }
+        layers.retain(|l| on_board(*l, copper));
+        layers.sort_unstable_by_key(|l| l.copper_position());
+        layers.dedup();
+        if layers.is_empty() {
+            continue;
         }
         out.push(Keepout {
             outline: pts,
@@ -896,13 +1003,48 @@ mod tests {
         let cu = copper_layers(4).unwrap();
         let front = place_footprint(&def, "x", "U1", "", Vec2::new(0.0, 0.0), 90.0, &cu);
         let mut back = front.clone();
-        flip_to_back(&mut back);
+        flip_to_back(&mut back, cu.len());
         assert!(!back.front);
         for (a, b) in front.pads.iter().zip(&back.pads) {
             assert_eq!(a.position.x, b.position.x);
             assert_eq!(a.position.y, -b.position.y);
             assert!(b.layers.contains(&PcbLayer::BCu) && !b.layers.contains(&PcbLayer::FCu));
         }
+    }
+
+    #[test]
+    fn a_custom_pads_outline_mirrors_on_the_back() {
+        let src = r#"(footprint "T" (layer "F.Cu") (pad "1" smd custom (at 1 2 20) (size 0.2 0.2)
+            (layers "F.Cu") (primitives (gr_poly (pts (xy 0 0) (xy 3 0) (xy 3 1)) (width 0)))))"#;
+        let lib = crate::kicad_mod::parse_footprint_lib(src).unwrap();
+        let cu = copper_layers(4).unwrap();
+        let def = &lib.footprints[0];
+        let front = place_footprint(def, "x", "U1", "", Vec2::new(0.0, 0.0), 0.0, &cu);
+        let mut back = front.clone();
+        flip_to_back(&mut back, cu.len());
+        let outline = |f: &Footprint| match &f.pads[0].shape {
+            PadShape::Custom { vertices } => vertices.clone(),
+            s => panic!("{s:?}"),
+        };
+        let mirror: Vec<Vec2> = outline(&front).into_iter().map(mirrored).collect();
+        assert_eq!(outline(&back), mirror);
+    }
+
+    #[test]
+    fn inner_layers_the_board_lacks_are_named() {
+        let cu = copper_layers(4).unwrap();
+        let missing = |layers: &str| {
+            let src = format!(r#"(footprint "T" (layer "F.Cu") (zone (layers {layers})))"#);
+            missing_inner_layers(&src, &cu)
+        };
+        assert_eq!(
+            missing(r#""F.Cu" "In2.Cu" "In5.Cu" "In3.Cu""#),
+            ["In3.Cu", "In5.Cu"]
+        );
+        assert!(missing(r#""*.Cu""#).is_empty());
+        // all 30 by name is KiCad's way to say "every inner layer"
+        let all: Vec<String> = (1..=30).map(|k| format!("\"In{k}.Cu\"")).collect();
+        assert!(missing(&all.join(" ")).is_empty());
     }
 
     #[test]
