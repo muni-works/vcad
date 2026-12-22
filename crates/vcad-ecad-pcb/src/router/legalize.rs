@@ -824,11 +824,11 @@ fn prune_bypass(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use vcad_ir::ecad::*;
 
-    fn board() -> Pcb {
+    pub(crate) fn board() -> Pcb {
         Pcb {
             outline: BoardOutline {
                 vertices: vec![

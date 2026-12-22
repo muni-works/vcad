@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-22-route-land-track-ends",
+  "version": "undefined",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "vcad route lands every track end on its copper",
+  "summary": "Routes that only grazed their target (a tangent T-junction, a custom pad's bounding box) reported 100% but were opens in KiCad; they now get a clearance-checked stub onto real copper.",
+  "features": ["pcb", "router"]
+}

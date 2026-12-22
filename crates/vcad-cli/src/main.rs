@@ -2307,6 +2307,20 @@ fn route_file(
     pcb.traces.extend(st);
     pcb.vias.extend(sv);
     dedupe_copper(&mut pcb);
+    // KiCad joins a track only where its end lies on copper; land the ends
+    // whose copper merely grazes their target (a tangent T, a custom pad's
+    // bounding box) before the leaf trim judges them.
+    let land = vcad_ecad_pcb::router::land::land_trace_ends(&mut pcb, &route_pcb);
+    if land.landed > 0 {
+        println!("landed {} track ends on their copper", land.landed);
+    }
+    for (q, net, layer) in &land.stranded {
+        eprintln!(
+            "warning: {net} track end at ({:.3}, {:.3}) on {layer:?} touches its copper \
+             without landing on it, and no clearance-legal stub fits",
+            q.x, q.y
+        );
+    }
     let (lt, lv) = trim_leaf_copper(&mut pcb);
     if lt + lv > 0 {
         println!("trimmed leaf copper: {lt} traces, {lv} vias");
@@ -5263,38 +5277,6 @@ fn dangling_ends(
     pcb: &vcad_ir::ecad::Pcb,
 ) -> Vec<(vcad_ir::Vec2, String, vcad_ir::ecad::PcbLayer)> {
     let near = |a: vcad_ir::Vec2, b: vcad_ir::Vec2, r: f64| (a.x - b.x).hypot(a.y - b.y) < r;
-    // (net, layers, centre, angle, half-w, half-h)
-    let mut pads = Vec::new();
-    for f in &pcb.footprints {
-        for p in &f.pads {
-            let Some(net) = &p.net else { continue };
-            let (w, h) = match &p.shape {
-                vcad_ir::ecad::PadShape::Circle { diameter } => (*diameter, *diameter),
-                vcad_ir::ecad::PadShape::Rect { width, height }
-                | vcad_ir::ecad::PadShape::Oval { width, height }
-                | vcad_ir::ecad::PadShape::RoundRect { width, height, .. } => (*width, *height),
-                vcad_ir::ecad::PadShape::Custom { vertices } => {
-                    let m = vertices
-                        .iter()
-                        .fold(0.0f64, |m, v| m.max(v.x.abs()).max(v.y.abs()));
-                    (2.0 * m, 2.0 * m)
-                }
-            };
-            pads.push((
-                net.clone(),
-                p.layers.clone(),
-                vcad_ecad_pcb::geometry::pad_world_position(f, p),
-                (f.rotation + p.rotation).to_radians(),
-                w / 2.0,
-                h / 2.0,
-            ));
-        }
-    }
-    let in_pad = |q: vcad_ir::Vec2, c: vcad_ir::Vec2, a: f64, hw: f64, hh: f64| {
-        let (dx, dy) = (q.x - c.x, q.y - c.y);
-        let (u, v) = (dx * a.cos() + dy * a.sin(), -dx * a.sin() + dy * a.cos());
-        u.abs() <= hw + 1e-3 && v.abs() <= hh + 1e-3
-    };
     let mut out = Vec::new();
     for (i, t) in pcb.traces.iter().enumerate() {
         for q in [t.start, t.end] {
@@ -5310,9 +5292,13 @@ fn dangling_ends(
                 .vias
                 .iter()
                 .any(|v| v.net == t.net && near(v.position, q, v.diameter / 2.0));
-            let pad = pads
-                .iter()
-                .any(|p| p.0 == t.net && p.1.contains(&t.layer) && in_pad(q, p.2, p.3, p.4, p.5));
+            let pad = pcb.footprints.iter().any(|f| {
+                f.pads.iter().any(|p| {
+                    p.net.as_deref() == Some(t.net.as_str())
+                        && p.layers.contains(&t.layer)
+                        && vcad_ecad_pcb::router::land::point_on_pad(f, p, q)
+                })
+            });
             if !other_trace && !via && !pad {
                 out.push((q, t.net.clone(), t.layer));
             }
