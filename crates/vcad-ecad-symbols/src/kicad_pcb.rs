@@ -846,7 +846,7 @@ fn parse_declared_stackup(root: &SExpr<'_>, copper: &[PcbLayer]) -> Option<Layer
                     layer: prev,
                     copper_thickness: cu_t,
                     dielectric_thickness: (saw_diel && diel_t > 0.0).then_some(diel_t),
-                    dielectric_er: (saw_er && diel_t > 0.0).then(|| diel_er_t / diel_t),
+                    dielectric_er: (saw_er && diel_t > 0.0).then_some(diel_er_t / diel_t),
                     material: saw_diel.then(|| "dielectric".to_string()),
                 });
             }
