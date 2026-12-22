@@ -448,7 +448,7 @@ objc = { path = "third_party/objc" }
 # and the blue-noise mask as a texture so NVIDIA's Vulkan driver builds the
 # tracer (muni-works/kosm#46). Pinned by rev so a fresh clone builds; drop
 # this when kosm-render 0.2.x/0.3 is published.
-kosm-render = { git = "https://github.com/ecto/kosm", rev = "734e08750a41fe892c3cf389bf04335f5d219404" }
+kosm-render = { git = "https://github.com/ecto/kosm", rev = "e2189c7830ad549e8c5d0d86276116eac90e7037" }
 # loon-lang 0.7.0 on crates.io is published from this rev; the patch keeps
 # local checkouts and CI on exactly that source.
 loon-lang = { git = "https://github.com/ecto/loon", rev = "7b78f05e65900dfe21d93e9cc315dd261d099013" }
