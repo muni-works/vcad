@@ -15,7 +15,14 @@
 //   VCAD_NPM_VERSION  overrides the published version (CI appends -main.N)
 
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,6 +45,13 @@ try {
   /* shallow/exported tree */
 }
 const buildTime = new Date().toISOString();
+
+// The commit the checked-in kernel WASM was built from, which can be older than
+// `sha`. wasm-refresh.yml writes it; mcp-npm-kernel-check.mjs needs it.
+const kernelFile = join(repo, "packages", "kernel-wasm", "kernel-source.txt");
+const kernelSource = existsSync(kernelFile)
+  ? readFileSync(kernelFile, "utf8").trim()
+  : "unknown";
 
 // Generated .ts assets (viewer html, mech catalog) must exist
 // before bundling from src.
@@ -105,7 +119,7 @@ writeFileSync(
       optionalDependencies: { "@resvg/resvg-js": "^2" },
       repository: { type: "git", url: "https://github.com/muni-works/vcad" },
       homepage: "https://github.com/muni-works/vcad",
-      vcadBuild: { sha, builtAt: buildTime },
+      vcadBuild: { sha, builtAt: buildTime, kernelSource },
     },
     null,
     2,

@@ -37,6 +37,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.kernel.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -69,6 +71,16 @@ jobs:
         # and answer an MCP initialize over stdio before it may publish.
         run: |
           node scripts/mcp-npm-smoke.mjs "$RUNNER_TEMP/pack/package/index.mjs"
+      - name: Check the package's kernel
+        # The smoke test passes with a kernel of any age. A server published
+        # before its kernel refresh is merged would lack the fixes it announces.
+        # So this fails between a kernel merge and the merge of its refresh,
+        # which then starts the next publish.
+        id: kernel
+        run: |
+          tgz=$(ls "$RUNNER_TEMP"/pack/*.tgz)
+          node scripts/mcp-npm-kernel-check.mjs "$tgz"
+          echo "sha256=$(sha256sum < "$tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           name: npm-package
@@ -92,5 +104,9 @@ jobs:
           node-version: 24
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
+      - name: Is this the package that was checked?
+        env:
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: echo "$SHA256  $(ls ./*.tgz)" | sha256sum --check --strict
       - name: Publish
         run: npm publish ./*.tgz --access public --tag latest

@@ -79,10 +79,14 @@ jobs:
         id: commit
         run: |
           rust=$(rustc --version | cut -d' ' -f2)
+          # Changes with every kernel-source merge, even when the WASM comes out
+          # the same: mcp-publish.yml refuses a kernel whose source has moved on.
+          echo "$GITHUB_SHA" > packages/kernel-wasm/kernel-source.txt
           git add packages/kernel-wasm/vcad_kernel_wasm.js \
                   packages/kernel-wasm/vcad_kernel_wasm.d.ts \
                   packages/kernel-wasm/vcad_kernel_wasm_bg.wasm \
-                  packages/kernel-wasm/vcad_kernel_wasm_bg.wasm.d.ts
+                  packages/kernel-wasm/vcad_kernel_wasm_bg.wasm.d.ts \
+                  packages/kernel-wasm/kernel-source.txt
           if git diff --cached --quiet; then
             echo "artifacts unchanged — nothing to refresh"
             echo "changed=false" >> "$GITHUB_OUTPUT"

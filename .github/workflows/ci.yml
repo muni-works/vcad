@@ -549,12 +549,12 @@ jobs:
         run: |
           fail() { echo "::error::$1"; exit 1; }
           if git diff --quiet "origin/$BASE_REF...$HEAD_SHA" -- \
-               'packages/kernel-wasm/vcad_kernel_wasm*'; then
+               'packages/kernel-wasm/vcad_kernel_wasm*' packages/kernel-wasm/kernel-source.txt; then
             echo "no generated artifacts committed — ok"
             exit 0
           fi
           if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ] || [ "$HEAD_REF" != bot/wasm-refresh ] || [ "$BASE_REF" != main ]; then
-            fail "This PR commits generated kernel-wasm artifacts. wasm-refresh.yml maintains them on main after merge — drop the change with: git checkout origin/main -- 'packages/kernel-wasm/vcad_kernel_wasm*' && git commit"
+            fail "This PR commits generated kernel-wasm artifacts. wasm-refresh.yml maintains them on main after merge — drop the change with: git checkout origin/main -- 'packages/kernel-wasm/vcad_kernel_wasm*' packages/kernel-wasm/kernel-source.txt && git commit"
           fi
 
           trailer() { git log -1 --format="%(trailers:key=$1,valueonly)" "$HEAD_SHA" | head -n 1; }
@@ -565,8 +565,10 @@ jobs:
           [ "$(git rev-parse "$HEAD_SHA^@")" = "$source" ] || fail "The refresh must be one commit directly on its source commit $source."
           git merge-base --is-ancestor "$source" "origin/$BASE_REF" || fail "Source commit $source is not on $BASE_REF."
           other=$(git diff --name-only "$source" "$HEAD_SHA" | grep -vxE \
-            'packages/kernel-wasm/vcad_kernel_wasm(\.js|\.d\.ts|_bg\.wasm|_bg\.wasm\.d\.ts)' || true)
-          [ -z "$other" ] || fail "The refresh may only change the four generated files, but also changes: $other"
+            'packages/kernel-wasm/(vcad_kernel_wasm(\.js|\.d\.ts|_bg\.wasm|_bg\.wasm\.d\.ts)|kernel-source\.txt)' || true)
+          [ -z "$other" ] || fail "The refresh may only change the generated files, but also changes: $other"
+          [ "$(git show "$HEAD_SHA:packages/kernel-wasm/kernel-source.txt")" = "$source" ] ||
+            fail "packages/kernel-wasm/kernel-source.txt doesn't name the source commit $source."
           git diff --quiet "$source" "origin/$BASE_REF" -- $INPUTS ||
             fail "Out of date: the kernel on $BASE_REF has changed since $source. Use the next refresh."
 
