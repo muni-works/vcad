@@ -31,8 +31,8 @@ the solid mass is used.
 `k1-trash-reacher.3mf` holds all six on one 256 × 256 plate (Bambu/Prusa, written by `vcad kit`).
 
 > **Don't re-export the pod lid with current vcad (checked at commit 510680c3, Dec 2026).**
-> It comes out about 705 mm³ wrong, with exit code 0 and no warning. `build.sh` re-exports
-> every part, so running it overwrites the good lid in both `stl/` and the 3MF.
+> The plate comes out wrong, with a gap in its surface, but vcad exits with code 0 and no
+> warning. `build.sh` re-exports every part, so running it overwrites the good lid in both `stl/` and the 3MF.
 > Use the committed `stl/pod-lid.stl` (Nov 5) as the reference: its shape and volume are right,
 > but the mesh has 12 open edges, and so does the lid in the 3MF. Check it in your slicer
 > before printing. The other five parts still export correctly.
