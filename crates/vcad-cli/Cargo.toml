@@ -98,6 +98,5 @@ printer = ["vcad-slicer-bambu/network"]
 
 
 [dev-dependencies]
-rayon = "1.10"
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }

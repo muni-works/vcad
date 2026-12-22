@@ -4692,6 +4692,29 @@ mod route_pour_tests {
         );
     }
 
+    /// Not a check of its own: one route for the thread-count test below.
+    #[test]
+    #[ignore = "run by a_route_does_not_depend_on_the_thread_count"]
+    fn thread_count_child() {
+        let path = |name: &str| PathBuf::from(std::env::var(name).unwrap());
+        route_file(
+            &path("VCAD_TEST_BOARD_IN"),
+            &path("VCAD_TEST_BOARD_OUT"),
+            None,
+            &[],
+            false,
+            false,
+            None,
+            false,
+            0.1,
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
     /// The same board, byte for byte, on any number of threads: more
     /// connections than one batch holds, scrambled so that they conflict.
     #[test]
@@ -4722,32 +4745,35 @@ mod route_pour_tests {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("p.vcad");
         std::fs::write(&input, serde_json::to_string(&doc).unwrap()).unwrap();
-        let boards: Vec<String> = [1, 3, 24]
+        // each in a process of its own: the search count is one per process, and
+        // the tests beside this one add to it
+        let routes: Vec<_> = [1, 3, 24]
             .into_iter()
             .map(|n| {
                 let output = dir.path().join(format!("p{n}.kicad_pcb"));
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(n)
-                    .build()
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "route_pour_tests::thread_count_child",
+                    ])
+                    .env("VCAD_ROUTE_NO_DEADLINES", "1")
+                    .env("RAYON_NUM_THREADS", n.to_string())
+                    .env("VCAD_TEST_BOARD_IN", &input)
+                    .env("VCAD_TEST_BOARD_OUT", &output)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
                     .unwrap();
-                pool.install(|| {
-                    route_file(
-                        &input,
-                        &output,
-                        None,
-                        &[],
-                        false,
-                        false,
-                        None,
-                        false,
-                        0.1,
-                        vec![],
-                        vec![],
-                        None,
-                        None,
-                    )
-                })
-                .unwrap();
+                (output, child)
+            })
+            .collect();
+        let boards: Vec<String> = routes
+            .into_iter()
+            .map(|(output, child)| {
+                let run = child.wait_with_output().unwrap();
+                let log = String::from_utf8_lossy(&run.stdout);
+                assert!(run.status.success() && log.contains("1 passed"), "{log}");
                 std::fs::read_to_string(&output).unwrap()
             })
             .collect();
