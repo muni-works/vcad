@@ -172,14 +172,17 @@ pub struct Observation {
 pub struct StepError {
     /// Simulated time (s) at the end of the failed step.
     pub time: f64,
+    /// How far the last Newton iteration still moved a node (V). Infinite if
+    /// the matrix was singular or the iterate was not finite.
+    pub residual: f64,
 }
 
 impl std::fmt::Display for StepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "circuit solve did not converge at t = {:.6e} s",
-            self.time
+            "circuit solve did not converge at t = {:.6e} s (last move {:.1e} V)",
+            self.time, self.residual
         )
     }
 }
@@ -226,6 +229,10 @@ pub struct CircuitEnv {
     dev_i: Vec<f64>,
     /// Newton iteration cap for nonlinear devices.
     max_newton: usize,
+    /// Newton stops when no node moves by more than this (V).
+    newton_tol: f64,
+    /// Largest node move in the last Newton iteration (V).
+    last_move: f64,
     /// Whether the latest committed step converged (true before any step).
     last_converged: bool,
     /// Committed steps whose Newton solve did not converge.
@@ -262,6 +269,8 @@ impl CircuitEnv {
             node_v: vec![0.0; nn],
             dev_i: vec![0.0; nd],
             max_newton: 50,
+            newton_tol: 1e-9,
+            last_move: 0.0,
             last_converged: true,
             failed_steps: 0,
             adaptive: None,
@@ -428,6 +437,12 @@ impl CircuitEnv {
         self.mech_theta[device_id] = theta;
     }
 
+    /// Set the Newton convergence tolerance (V, default 1 nV). Milliohm paths
+    /// next to megohm ones leave rounding noise above the default.
+    pub fn set_newton_tolerance(&mut self, volts: f64) {
+        self.newton_tol = volts;
+    }
+
     /// Force the next step to integrate with backward Euler. Call when a
     /// switch or source just jumped: the trapezoidal rule rings on a
     /// discontinuity, exactly as it would at t = 0.
@@ -486,7 +501,10 @@ impl CircuitEnv {
         if obs.converged {
             Ok(obs)
         } else {
-            Err(StepError { time: obs.time })
+            Err(StepError {
+                time: obs.time,
+                residual: self.last_move,
+            })
         }
     }
 
@@ -632,6 +650,7 @@ impl CircuitEnv {
         let nb = self.circuit.num_branches();
         let m = (nn - 1) + nb;
         let mut converged = false;
+        self.last_move = f64::INFINITY;
 
         // Newton-Raphson outer loop: nonlinear devices linearise around the
         // current node-voltage guess each iteration. Linear circuits converge in
@@ -709,6 +728,7 @@ impl CircuitEnv {
             // A NaN or infinity must stop here: `f64::max` discards NaN, so the
             // convergence test below would read a NaN iterate as delta = 0.
             if !solution.iter().all(|x| x.is_finite()) {
+                self.last_move = f64::INFINITY;
                 break; // keep previous guess (not converged)
             }
 
@@ -728,7 +748,8 @@ impl CircuitEnv {
                 }
             }
 
-            if delta < 1e-9 {
+            self.last_move = delta;
+            if delta < self.newton_tol {
                 converged = true;
                 break;
             }

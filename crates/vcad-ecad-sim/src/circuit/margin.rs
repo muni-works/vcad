@@ -51,6 +51,9 @@ pub enum Stress {
     /// Safe operating area: the largest ratio of dissipated current to the
     /// current the chart allows at that voltage and pulse length. The limit is
     /// 1 by construction.
+    ///
+    /// Leave out the chart's on-resistance boundary: it says how much current
+    /// can flow at a low voltage, not how much may.
     Soa {
         /// Chart lines, longest pulse last.
         lines: Vec<SoaLine>,
@@ -223,6 +226,8 @@ pub struct Recorder {
     history: std::collections::VecDeque<(f64, f64)>,
     /// Current pulse: duration, energy, and peak voltage.
     pulse: (f64, f64, f64),
+    /// Time watched, and the integral behind a mean, for a sustained run.
+    total: (f64, f64),
     seen: bool,
     bad: bool,
 }
@@ -243,6 +248,7 @@ impl Recorder {
             mean,
             history: Default::default(),
             pulse: (0.0, 0.0, 0.0),
+            total: (0.0, 0.0),
             seen: false,
             bad: false,
         }
@@ -265,10 +271,14 @@ impl Recorder {
             Stress::Voltage { .. } => self.note(s.v, s.t),
             Stress::PeakCurrent => self.note(s.i.abs(), s.t),
             Stress::RmsCurrent { .. } => {
+                self.total.0 += s.dt;
+                self.total.1 += s.i * s.i * s.dt;
                 let m = self.mean.as_mut().expect("window").push(s.i * s.i, s.dt);
                 self.note(m.sqrt(), s.t);
             }
             Stress::MeanPower { .. } => {
+                self.total.0 += s.dt;
+                self.total.1 += s.p * s.dt;
                 let m = self.mean.as_mut().expect("window").push(s.p, s.dt);
                 self.note(m, s.t);
             }
@@ -299,10 +309,15 @@ impl Recorder {
                     self.pulse.1 += s.p * s.dt;
                     let t = (self.pulse.1 / s.p).max(first);
                     let allowed = soa_current(lines, s.v, t);
+                    let edge = lines
+                        .iter()
+                        .filter_map(|l| l.points.last())
+                        .fold(0.0, |m: f64, p| m.max(p.0));
                     if allowed > 0.0 {
                         s.p / s.v / allowed
                     } else {
-                        f64::MAX
+                        // Past the right edge of the chart.
+                        (s.v / edge).max(1.0 + 1e-9)
                     }
                 } else {
                     self.pulse.1 = 0.0;
@@ -316,12 +331,18 @@ impl Recorder {
     /// Compare with `rating`. `rel_unc` is the relative uncertainty of the
     /// simulated value; `provides` lists the effects the circuit contains;
     /// `broken` is why the whole run cannot be trusted, if so.
+    ///
+    /// A windowed mean counts the time before the run as idle. That is right for
+    /// a pulse and dangerously wrong for a snapshot of a steady state, so for a
+    /// `sustained` run the mean over the run itself is used if it is larger.
+    #[allow(clippy::too_many_arguments)]
     pub fn margin(
         &self,
         part: &str,
         rating: &Rating,
         rel_unc: f64,
         provides: &[String],
+        sustained: bool,
         broken: Option<&str>,
     ) -> Margin {
         let mut m = Margin {
@@ -347,21 +368,29 @@ impl Recorder {
         if self.bad {
             return because(m, "stress was not finite".into());
         }
+        let mut hi = self.hi;
+        if sustained && self.total.0 > 0.0 {
+            let mean = self.total.1 / self.total.0;
+            let x = match self.stress {
+                Stress::RmsCurrent { .. } => mean.sqrt(),
+                _ => mean,
+            };
+            if x > hi.0 {
+                hi.0 = x;
+            }
+        }
         // Nearer side of the band, in units of the limit.
         let side = |limit: Option<f64>, (x, at): (f64, f64), sign: f64| {
             let scale = |l: f64| if l == 0.0 { 1.0 } else { l.abs() };
             limit.map(|l| (sign * (l - x) / scale(l), x, l, at))
         };
-        let near = [
-            side(rating.max, self.hi, 1.0),
-            side(rating.min, self.lo, -1.0),
-        ]
-        .into_iter()
-        .flatten()
-        .min_by(|a, b| a.0.total_cmp(&b.0));
+        let near = [side(rating.max, hi, 1.0), side(rating.min, self.lo, -1.0)]
+            .into_iter()
+            .flatten()
+            .min_by(|a, b| a.0.total_cmp(&b.0));
         let Some((mg, x, l, at)) = near else {
-            m.value = Some(self.hi.0);
-            m.at = Some(self.hi.1);
+            m.value = Some(hi.0);
+            m.at = Some(hi.1);
             return because(m, "no limit is given".into());
         };
         m.value = Some(x);
@@ -422,7 +451,7 @@ mod tests {
                 p: v * i,
             });
         }
-        rec.margin("X", &r, 0.05, &[], None)
+        rec.margin("X", &r, 0.05, &[], false, None)
     }
 
     #[test]
@@ -442,25 +471,44 @@ mod tests {
         let mut r = rating(s.clone(), 10.0);
         let mut rec = Recorder::new(s);
         let unv = |m: Margin| matches!(m.verdict, Verdict::Unverifiable { .. });
-        assert!(unv(rec.margin("X", &r, 0.0, &[], None)), "unobserved");
+        assert!(
+            unv(rec.margin("X", &r, 0.0, &[], false, None)),
+            "unobserved"
+        );
         rec.push(Sample {
             i: 1.0,
             ..Default::default()
         });
-        assert_eq!(rec.margin("X", &r, 0.0, &[], None).verdict, Verdict::Pass);
-        assert!(unv(rec.margin("X", &r, 0.0, &[], Some("failed solve"))));
+        assert_eq!(
+            rec.margin("X", &r, 0.0, &[], false, None).verdict,
+            Verdict::Pass
+        );
+        assert!(unv(rec.margin(
+            "X",
+            &r,
+            0.0,
+            &[],
+            false,
+            Some("failed solve")
+        )));
         r.needs = vec!["loop_inductance".into()];
-        assert!(unv(rec.margin("X", &r, 0.0, &[], None)), "missing effect");
+        assert!(
+            unv(rec.margin("X", &r, 0.0, &[], false, None)),
+            "missing effect"
+        );
         let has = ["loop_inductance".to_string()];
-        assert_eq!(rec.margin("X", &r, 0.0, &has, None).verdict, Verdict::Pass);
+        assert_eq!(
+            rec.margin("X", &r, 0.0, &has, false, None).verdict,
+            Verdict::Pass
+        );
         r.max = None;
-        assert!(unv(rec.margin("X", &r, 0.0, &has, None)), "no limit");
+        assert!(unv(rec.margin("X", &r, 0.0, &has, false, None)), "no limit");
         r.max = Some(10.0);
         rec.push(Sample {
             i: f64::NAN,
             ..Default::default()
         });
-        assert!(unv(rec.margin("X", &r, 0.0, &has, None)), "NaN");
+        assert!(unv(rec.margin("X", &r, 0.0, &has, false, None)), "NaN");
     }
 
     #[test]
@@ -490,6 +538,29 @@ mod tests {
             |t| (3e6 * t.min(1e-4), 0.0),
         );
         assert!((m.value.unwrap() - 3e6).abs() < 1e3);
+    }
+
+    /// 10 W held for 20 ms, limit 5 W over 1 s: a pulse is fine, a snapshot of a
+    /// steady state is not.
+    #[test]
+    fn a_short_look_at_a_steady_state_is_not_diluted() {
+        let s = Stress::MeanPower { window: 1.0 };
+        let mut rec = Recorder::new(s.clone());
+        for k in 1..=20_000 {
+            let t = k as f64 * 1e-6;
+            rec.push(Sample {
+                t,
+                dt: 1e-6,
+                v: 10.0,
+                i: 1.0,
+                p: 10.0,
+            });
+        }
+        let r = rating(s, 5.0);
+        let m = |sustained| rec.margin("X", &r, 0.0, &[], sustained, None);
+        assert_eq!(m(false).verdict, Verdict::Pass);
+        assert_eq!(m(true).verdict, Verdict::Fail);
+        assert!((m(true).value.unwrap() - 10.0).abs() < 1e-9);
     }
 
     #[test]

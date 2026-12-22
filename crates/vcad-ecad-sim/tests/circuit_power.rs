@@ -57,6 +57,44 @@ fn contradictory_sources_are_a_failed_step() {
     assert_eq!(env.failed_steps(), 0);
 }
 
+/// Uses only calls that exist without the fix, so it can be run there: it fails
+/// because `f64::max` drops NaN, the iterate looks converged, and NaN is
+/// committed as the state of the circuit.
+#[test]
+fn a_nan_iterate_is_not_committed() {
+    let mut ckt = Circuit::new();
+    let a = ckt.node();
+    let v = ckt.add(Device::VSource { p: a, n: 0, v: 1.0 });
+    ckt.add(Device::Resistor { p: a, n: 0, r: 1.0 });
+    let c = ckt.add(Device::Capacitor {
+        p: a,
+        n: 0,
+        c: 1e-6,
+    });
+    let mut env = CircuitEnv::new(ckt, 1e-6);
+    env.step();
+    env.set_value(v, f64::NAN);
+    let o = env.step();
+    assert!(o.node_voltages.iter().all(|x| x.is_finite()), "{o:?}");
+    env.set_value(v, 1.0);
+    let o = env.step();
+    assert!(o.device_currents[c].is_finite(), "poisoned history: {o:?}");
+}
+
+/// Also uses only calls that exist without the fix. Two sources fight over one
+/// node, so there is no solution. Without the fix `step` returns 0 V and the
+/// `Debug` output of the observation is the only place a caller could look.
+#[test]
+fn a_failed_solve_is_visible_to_the_caller() {
+    let mut ckt = Circuit::new();
+    let a = ckt.node();
+    ckt.add(Device::VSource { p: a, n: 0, v: 1.0 });
+    ckt.add(Device::VSource { p: a, n: 0, v: 2.0 });
+    let mut env = CircuitEnv::new(ckt, 1e-6);
+    let seen = format!("{:?}", env.step());
+    assert!(seen.contains("converged: false"), "{seen}");
+}
+
 /// `mlcc_hotplug.cir`: peak 113.956 V (111 % over the 54 V source) and 295.3 A.
 #[test]
 fn mlcc_hotplug_matches_ngspice() {
