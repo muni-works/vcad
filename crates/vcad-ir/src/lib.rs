@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub mod animation;
+pub mod board_frame;
 pub mod constraints;
 pub mod datum;
 pub mod ecad;
