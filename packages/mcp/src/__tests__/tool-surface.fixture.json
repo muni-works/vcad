@@ -10594,7 +10594,7 @@
               },
               "pins": {
                 "type": "array",
-                "description": "Component pins. Optional when `part` (or `value`) names a part in the database — pins are auto-resolved. Provide explicitly to override the database or to define a part it doesn't cover.",
+                "description": "Component pins. Optional when `part` (or `value`) names a part in the database — pins are auto-resolved. Provide explicitly to override the database or to define a part it doesn't cover. Without x and y, pins all sit at the part's own position: connect them with `nets`. A wire or label there would short them, and place_components refuses that.",
                 "items": {
                   "type": "object",
                   "properties": {

@@ -4,7 +4,7 @@
   "date": "2026-12-22",
   "category": "fix",
   "title": "Schematic labels no longer short parts on the board",
-  "summary": "With any label or wire on the sheet, parts whose pins had no x/y got one net on all pads. Fixed; nets declared apart but joined are refused. Place and route such boards again.",
+  "summary": "With a label or wire on the sheet, parts without pin x/y got one net on all pads; run_erc misjudged such parts too. Nets declared apart but joined are refused. Place and route such boards again.",
   "features": ["schematic", "pcb", "netlist"],
   "mcpTools": ["place_components", "create_schematic", "run_erc", "export_kicad"]
 }

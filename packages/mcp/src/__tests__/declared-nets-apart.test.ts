@@ -232,3 +232,63 @@ describe("place_components refuses to short declared nets", () => {
     expect(pads(document_id)).toMatchObject({ "R1.2": "A", "R2.1": "A" });
   });
 });
+
+describe("run_erc judges the declared nets, with or without pin positions", () => {
+  type Typed = [number: string, name: string, type: string];
+  const chip = (ref: string, x: number, pins: Typed[], at: boolean) => ({
+    ref, value: "chip", footprint: "SOIC-8", x, y: 50.8,
+    pins: pins.map(([number, name, type], i) => ({ number, name, type, ...(at ? { x: i ? 7.62 : -7.62, y: 0 } : {}) })),
+  });
+  const erc = async (args: object) => {
+    const { document_id } = await create(args);
+    const r = out(await runErc({ document_id }));
+    expect(r.verified).toBe(true);
+    return (r.details as Array<{ severity: string; message: string }>).map((d) => `${d.severity}: ${d.message}`);
+  };
+  const REGULATOR: Typed[] = [["1", "VIN", "PowerInput"], ["2", "VOUT", "PowerOutput"]];
+  const OUTPUTS: Typed[] = [["1", "Q1", "Output"], ["2", "Q2", "Output"]];
+  const NO_SOURCE = ["Warning: Power input pin on net 'RAIL' has no power source"];
+  const J1 = part("J1", 152.4, PLACED);
+
+  for (const [how, at] of [["with", true], ["without", false]] as const) {
+    it(`${how} x and y: a power input nothing drives is found`, async () => {
+      const args = { components: [chip("U1", 50.8, REGULATOR, at), J1], nets: { RAIL: ["U1.1", "J1.1"], OUT: ["U1.2", "J1.2"] } };
+      expect(await erc(args)).toEqual(NO_SOURCE);
+      expect(await erc({ ...args, labels: [NOTE] })).toEqual(NO_SOURCE);
+    });
+
+    it(`${how} x and y: two outputs on nets of their own are fine, on one net they are not`, async () => {
+      const components = [chip("U2", 50.8, OUTPUTS, at), J1];
+      expect(await erc({ components, nets: { X: ["U2.1", "J1.1"], Y: ["U2.2", "J1.2"] } })).toEqual([]);
+      expect(await erc({ components, nets: { X: ["U2.1", "U2.2", "J1.1"], Y: ["J1.2"] } })).toEqual([
+        "Error: Pin conflict on net 'X': multiple outputs (U2, U2)",
+      ]);
+    });
+  }
+
+  it("inside a child sheet", async () => {
+    const child = { name: "reg", ports: ["OUT"], components: [chip("U1", 50.8, REGULATOR, false)], nets: { RAIL: ["U1.1"], OUT: ["U1.2"] } };
+    const args = { components: [J1], nets: { V: ["J1.1"], W: ["J1.2"] }, sheets: [child], instances: [{ name: "A", sheet: "reg", connections: { OUT: "V" } }] };
+    expect(await erc(args)).toContain("Warning: Power input pin on net 'A/RAIL' has no power source");
+  });
+
+  it("a connection that is only drawn counts", async () => {
+    // U1.2 at (58.42, 50.8) — U2.1 at (93.98, 50.8)
+    const wires = [{ x1: 58.42, y1: 50.8, x2: 93.98, y2: 50.8 }];
+    const source: Typed[] = [["1", "IN", "Passive"], ["2", "VOUT", "PowerOutput"]];
+    const load: Typed[] = [["1", "VIN", "PowerInput"], ["2", "IO", "Passive"]];
+    const nets = { A: ["U1.1"], B: ["U2.2"] };
+    const drive = (a: Typed[], b: Typed[]) => ({ components: [chip("U1", 50.8, a, true), chip("U2", 101.6, b, true)], wires, nets });
+    // The wire brings the power, and joins two outputs.
+    expect(await erc(drive(source, load))).toEqual([]);
+    const [clash, ...rest] = await erc(drive([source[0], OUTPUTS[1]], [OUTPUTS[0], load[1]]));
+    expect(clash).toMatch(/^Error: Pin conflict on net '.*': multiple outputs \(U1, U2\)$/);
+    expect(rest).toEqual([]);
+  });
+
+  it("a pin listed twice in one part is still one pin", async () => {
+    const pins: Typed[] = [["1", "VIN", "PowerInput"], ["2", "VOUT", "PowerOutput"], ["1", "VIN", "PowerInput"]];
+    const got = await erc({ components: [chip("U1", 50.8, pins, false), J1], nets: { V: ["U1.1", "U1.2", "J1.1"], W: ["J1.2"] } });
+    expect(got.filter((m) => m.includes("no power source"))).toEqual([]);
+  });
+});

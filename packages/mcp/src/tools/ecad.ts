@@ -618,7 +618,8 @@ async function drawnNets(sheet: SchematicSheet) {
  *  2. the sheet's explicit `nets` map (net name → pin refs);
  *  3. name precedence: explicit > label-derived > auto NET-xxx. Disjoint
  *     nets that would collide on a non-mergeable name are renamed apart.
- * Every tool takes its nets from here, so board, ERC and export agree.
+ * Board, ERC, inspect_schematic and export take their nets from here. The
+ * kernel's ERC rules get them through synthesizeNettedSheet.
  */
 async function deriveNets(sheet: SchematicSheet): Promise<DerivedNets> {
   const warnings: string[] = [];
@@ -6151,6 +6152,8 @@ function isPinTypeOrPowerViolation(message: string): boolean {
  * `nets` map carries every connected pin's net, wires/labels are dropped (the
  * map already encodes them), and each component keeps only its connected pins
  * so the kernel's per-pin netlist never invents singleton nets for open pins.
+ * Every pin gets a spot of its own: the kernel joins whatever shares one, and
+ * pins without x and y all do. The rules used here report no positions.
  * Pin electrical types are preserved verbatim, which is what gives the kernel's
  * pin-type and power rules signal.
  */
@@ -6166,6 +6169,13 @@ function synthesizeNettedSheet(sheet: SchematicSheet, derived: DerivedNets): Sch
   }
   const nets: Record<string, string[]> = {};
   for (const [name, pins] of derived.nets) nets[name] = pins;
+  // By ref and number: a pin listed twice is one pin, and stays on one spot.
+  const spots = new Map<string, Vec2>();
+  const spotOf = (key: string): Vec2 => {
+    const spot = spots.get(key) ?? { x: 10 * spots.size, y: 0 };
+    spots.set(key, spot);
+    return spot;
+  };
   return {
     ...sheet,
     wires: [],
@@ -6173,7 +6183,12 @@ function synthesizeNettedSheet(sheet: SchematicSheet, derived: DerivedNets): Sch
     junctions: [],
     components: sheet.components.map((comp) => ({
       ...comp,
-      pins: comp.pins.filter((pin) => connectedByRef.get(comp.ref)?.has(pin.number)),
+      position: { x: 0, y: 0 },
+      rotation: 0,
+      mirror: false,
+      pins: comp.pins
+        .filter((pin) => connectedByRef.get(comp.ref)?.has(pin.number))
+        .map((pin) => ({ ...pin, position: spotOf(pinKey(comp.ref, pin.number)) })),
     })),
     nets,
   };
