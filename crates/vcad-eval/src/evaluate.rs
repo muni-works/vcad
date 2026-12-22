@@ -517,6 +517,7 @@ fn evaluate_inner(
                             split: None,
                             mesh_ms: m.mesh_ms,
                             empty: m.empty,
+                            lints: m.lints,
                         })
                     }
                     None => Ok(m),
@@ -529,6 +530,7 @@ fn evaluate_inner(
                     solid,
                     split,
                     empty: why_empty,
+                    lints,
                     ..
                 }) => {
                     // A root the kernel knows is the wrong solid is reported,
@@ -538,9 +540,12 @@ fn evaluate_inner(
                         .as_ref()
                         .map(|s| s.wrong_geometry_events().map(|e| e.to_string()).collect())
                         .unwrap_or_default();
-                    // A stand-in preview mesh never goes in under the full key,
-                    // and an empty root would lose its reason on a cache hit.
-                    if !from_preview && wrong.is_empty() && why_empty.is_none() {
+                    // A stand-in preview mesh never goes in under the full key.
+                    // Nor does a root with a lint, or an empty one: like a wrong
+                    // one, a cache hit re-evaluates nothing, so the warning or the
+                    // reason would vanish.
+                    let clean = wrong.is_empty() && lints.is_empty() && why_empty.is_none();
+                    if !from_preview && clean {
                         store(&cache_key, &mesh);
                     }
                     if !wrong.is_empty() {
@@ -555,18 +560,21 @@ fn evaluate_inner(
                         node_id: entry.root,
                         error,
                     }));
+                    warnings.extend(lints.into_iter().map(|error| RootFailure {
+                        scope: format!("root[{idx}]"),
+                        node_id: entry.root,
+                        error,
+                    }));
                     if let (Some(s), Some(i), Some(h)) = (&solid, inc.as_deref_mut(), root_hash) {
                         i.put_mesh(eval_root, h, &mesh);
                         i.put_root_solid(eval_root, h, s);
                     }
                     // A peeled root's key names the unplaced shape, which a mesh
                     // bundle cannot stand in for: report none.
-                    let key = (!mesh.indices.is_empty()
-                        && placement.is_none()
-                        && !from_preview
-                        && wrong.is_empty())
-                    .then(|| cache_key.as_ref().map(|k| k.0.clone()))
-                    .flatten();
+                    let key =
+                        (!mesh.indices.is_empty() && placement.is_none() && !from_preview && clean)
+                            .then(|| cache_key.as_ref().map(|k| k.0.clone()))
+                            .flatten();
                     let mesh = place_mesh(mesh, placement.as_ref());
                     let place = |s: Option<Solid>| match (&placement, s) {
                         (Some(t), Some(s)) => Some(s.apply_transform(t)),
@@ -681,6 +689,7 @@ fn evaluate_inner(
                             solid,
                             mesh_ms,
                             empty: why_empty,
+                            lints,
                             ..
                         }) => {
                             tessellate_ms += mesh_ms;
@@ -693,11 +702,15 @@ fn evaluate_inner(
                                 .as_ref()
                                 .map(|s| s.wrong_geometry_events().map(|e| e.to_string()).collect())
                                 .unwrap_or_default();
-                            if wrong.is_empty() {
-                                if why_empty.is_none() {
-                                    store(&cache_key, &m);
-                                }
-                            } else {
+                            if wrong.is_empty() && lints.is_empty() && why_empty.is_none() {
+                                store(&cache_key, &m);
+                            }
+                            warnings.extend(lints.into_iter().map(|error| RootFailure {
+                                scope: format!("partDef[{id:?}]"),
+                                node_id: part_def.root,
+                                error,
+                            }));
+                            if !wrong.is_empty() {
                                 warnings.push(RootFailure {
                                     scope: format!("partDef[{id:?}]"),
                                     node_id: part_def.root,
@@ -991,6 +1004,8 @@ struct MeshedOk {
     mesh_ms: f64,
     /// Why there is a solid but no mesh ([`crate::empty_root`]).
     empty: Option<String>,
+    /// [`crate::empty_difference`] warnings for the root's subtree.
+    lints: Vec<String>,
 }
 
 /// [`MeshedOk`], or the failure text a [`RootFailure`] carries (an
@@ -1014,7 +1029,9 @@ fn evaluate_and_mesh(
         if nodes.get(&root).and_then(|n| n.name.as_deref()) == Some(crate::PANIC_INJECTION_NODE) {
             panic!("injected by the panic-injection test hook");
         }
-        match evaluate_node_timed(root, nodes, cache, clock, timings)? {
+        let evaluated = evaluate_node_timed(root, nodes, cache, clock, timings)?;
+        let lints = crate::empty_difference::empty_difference_lints(root, nodes, cache);
+        match evaluated {
             Some(s) => {
                 // The merge is timed with the tessellation it gates.
                 let t_mesh = clock.map(|c| c.now_ms());
@@ -1041,6 +1058,7 @@ fn evaluate_and_mesh(
                     split,
                     mesh_ms,
                     empty,
+                    lints,
                 })
             }
             None => Ok(MeshedOk {
@@ -1049,6 +1067,7 @@ fn evaluate_and_mesh(
                 split: None,
                 mesh_ms: 0.0,
                 empty: None,
+                lints,
             }),
         }
     }));

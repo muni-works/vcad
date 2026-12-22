@@ -1374,6 +1374,14 @@ fn warn_root_failures(scene: &vcad_eval::EvaluatedScene) {
     for e in &scene.empty {
         eprintln!("warning: {} has no geometry: {}", e.scope, e.error);
     }
+    // Empty differences: a CLI printing "Total triangles: 0" or a volume
+    // would otherwise hide them.
+    for w in scene.warnings.iter().filter(|w| {
+        w.error
+            .starts_with(vcad_eval::empty_difference::EMPTY_DIFFERENCE)
+    }) {
+        eprintln!("warning: {}: {}", w.scope, w.error);
+    }
 }
 
 /// `vcad_eval::Clock` impl backed by `std::time::Instant`. Lives in the CLI

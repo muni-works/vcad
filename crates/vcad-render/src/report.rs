@@ -298,7 +298,29 @@ fn print_empty<'a>(
 }
 
 fn print_wrong<'a>(parts: impl Iterator<Item = (&'a String, &'a String, &'a Vec<String>)>) {
-    let warned: Vec<_> = parts.filter(|(_, _, w)| !w.is_empty()).collect();
+    // An empty difference may be exactly what was written, so it gets its
+    // own header rather than "known to be WRONG".
+    let is_lint = |w: &String| w.starts_with(vcad_eval::empty_difference::EMPTY_DIFFERENCE);
+    let parts: Vec<_> = parts.collect();
+    let linted: Vec<_> = parts
+        .iter()
+        .filter(|(_, _, w)| w.iter().any(is_lint))
+        .collect();
+    if !linted.is_empty() {
+        eprintln!(
+            "vcad-render: {} part(s) contain a difference that came out empty:",
+            linted.len()
+        );
+        for (name, id, warnings) in linted {
+            for w in warnings.iter().filter(|w| is_lint(w)) {
+                eprintln!("  - {name} ({id}): {w}");
+            }
+        }
+    }
+    let warned: Vec<_> = parts
+        .into_iter()
+        .filter(|(_, _, w)| w.iter().any(|w| !is_lint(w)))
+        .collect();
     if warned.is_empty() {
         return;
     }
@@ -308,7 +330,7 @@ fn print_wrong<'a>(parts: impl Iterator<Item = (&'a String, &'a String, &'a Vec<
         warned.len()
     );
     for (name, id, warnings) in warned {
-        for w in warnings {
+        for w in warnings.iter().filter(|w| !is_lint(w)) {
             eprintln!("  - {name} ({id}): {w}");
         }
     }
