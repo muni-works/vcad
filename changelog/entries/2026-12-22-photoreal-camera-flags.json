@@ -2,8 +2,16 @@
   "id": "2026-12-22-photoreal-camera-flags",
   "version": "0.11.0",
   "date": "2026-12-22",
-  "category": "fix",
+  "category": "breaking",
   "title": "render --photoreal honours camera flags",
-  "summary": "vcad render --photoreal now applies --azimuth, --elevation, --distance, --width/--height and a new --target look-at point instead of silently auto-fitting; inapplicable flags error.",
-  "features": ["render", "photoreal", "cli"]
+  "summary": "BREAKING: vcad render --photoreal now applies --azimuth, --elevation, --distance, --width/--height and a new --target; combinations it used to ignore are now errors.",
+  "features": [
+    "render",
+    "photoreal",
+    "cli"
+  ],
+  "breaking": {
+    "description": "With vcad render --photoreal, these combinations used to run and silently ignore a flag, and now exit with an error: (1) --background; (2) --up y; (3) --distance with --fill; (4) --width or --height with --size; (5) --azimuth or --elevation with --preset or --camera. Separately, --azimuth, --elevation, --distance, --width and --height used to be ignored with --photoreal and now take effect, so a command that passes them renders a different image. The standalone vcad-render binary is unchanged.",
+    "migration": "Drop the flag that was being ignored to keep the old image: --background, --up y, --distance (when --fill is set), --width/--height (when --size is set), or --azimuth/--elevation (when --preset or --camera is set). --camera or --preset on its own still works."
+  }
 }
