@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import type { Pcb, SchematicSheet } from "@vcad/ir";
 import { Engine } from "../index.js";
-import { runDrc, runErc, critiqueRoute } from "../ecad.js";
+import { runDrc, runErc, critiqueRoute, exportKicadPcb, parseKicadPcb } from "../ecad.js";
 
 // The ecad wrappers call the kernel WASM (a direct `import("@vcad/kernel-wasm")`)
 // that `Engine.init()` initializes. Without this, a malformed board still
@@ -122,5 +122,18 @@ describe("ecad verification wrappers — three-state outcome", () => {
     const outcome = await runErc(validSheet);
     expect(outcome.status).toBe("ok");
     if (outcome.status === "ok") expect(Array.isArray(outcome.value)).toBe(true);
+  });
+});
+
+describe("KiCad net classes", () => {
+  it("keep their nets through JSON and a second export", async () => {
+    const board = `(kicad_pcb (version 20241229) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 1 "A") (net 2 "B")
+  (net_class "Default" "" (clearance 0.2) (add_net "B"))
+  (net_class "HV" "" (clearance 6) (add_net "A")))`;
+    const once = JSON.parse(JSON.stringify(await parseKicadPcb(board))) as Pcb;
+    expect(once.rules.netClassAssignments).toEqual({ HV: ["A"] });
+    const again = await parseKicadPcb((await exportKicadPcb(once))!);
+    expect(JSON.parse(JSON.stringify(again!.rules.netClassAssignments))).toEqual({ HV: ["A"] });
   });
 });

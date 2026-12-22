@@ -463,6 +463,23 @@ describe("import_kicad / import_eagle", () => {
     expect(pads.count).toBe(2);
   });
 
+  // 6 mm for the class of net A, 1 mm on the board.
+  it("checks a KiCad board against the clearance of its net classes", async () => {
+    const board = `(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 1 "A") (net 2 "B")
+  (net_class "Default" "" (clearance 0.2) (trace_width 0.25) (via_dia 0.8) (via_drill 0.4) (add_net "B"))
+  (net_class "HV" "" (clearance 6) (trace_width 0.25) (via_dia 0.8) (via_drill 0.4) (add_net "A"))
+  (gr_rect (start 0 0) (end 40 30) (width 0.05) (layer "Edge.Cuts"))
+  (segment (start 5 10) (end 30 10) (width 0.25) (layer "F.Cu") (net 1))
+  (segment (start 5 11.25) (end 30 11.25) (width 0.25) (layer "F.Cu") (net 2)))`;
+    const { document_id } = out(
+      await importKicad({ content_base64: Buffer.from(board, "utf8").toString("base64") }),
+    );
+    const drc = out(await runDrc({ document_id }));
+    expect(drc.categories.clearance).toBeGreaterThan(0);
+    expect(drc.worstClearance).toMatchObject({ required: 6 });
+  });
+
   it("errors clearly on unparseable content and missing input", async () => {
     const bad = await importKicad({
       content_base64: Buffer.from("not a kicad file", "utf8").toString("base64"),

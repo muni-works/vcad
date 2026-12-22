@@ -1117,12 +1117,24 @@ export async function tryExportFabFiles(pcb: Pcb): Promise<EcadProbe<FabFile[]>>
   }
 }
 
+/**
+ * `value` with every `Map` in it as a plain object. The kernel returns its hash
+ * maps as `Map`s, and JSON turns those into `{}`: the content is gone at the next
+ * kernel call or save.
+ */
+function mapsToObjects(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(mapsToObjects);
+  if (!value || typeof value !== "object") return value;
+  const entries = value instanceof Map ? [...value] : Object.entries(value);
+  return Object.fromEntries(entries.map(([k, v]) => [k, mapsToObjects(v)]));
+}
+
 /** Parse a KiCad .kicad_pcb file into a Pcb struct. */
 export async function parseKicadPcb(content: string): Promise<Pcb | null> {
   const wasm = await loadEcadWasm();
   if (!wasm) return null;
   try {
-    return wasm.parseKicadPcb(content) as Pcb;
+    return mapsToObjects(wasm.parseKicadPcb(content)) as Pcb;
   } catch (e) {
     console.warn("[ECAD] KiCad PCB parse failed:", e);
     return null;
