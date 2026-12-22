@@ -8,6 +8,7 @@ import {
 import type { EvaluatedScene, TriangleMesh } from "./mesh.js";
 import type { Solid, WasmAnnotationLayer } from "@vcad/kernel-wasm";
 import { SolidCache } from "./solid-cache.js";
+export { missingParts, refuseMissingParts } from "./missing-parts.js";
 import { MeshCache } from "./mesh-cache.js";
 import { DependencyGraph } from "./dependency-graph.js";
 import {

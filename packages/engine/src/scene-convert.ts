@@ -126,6 +126,7 @@ export function postProcessSheetMetal(
   kernel: SceneKernel,
 ): EvaluatedScene {
   const visibleRoots = doc.roots.filter((e) => e.visible !== false);
+  const failures: NonNullable<EvaluatedScene["failures"]> = [];
   let changed = false;
   const parts = scene.parts.map((p, i) => {
     if (p.mesh.positions.length === 0 && i < visibleRoots.length) {
@@ -140,10 +141,18 @@ export function postProcessSheetMetal(
         }
       } catch (e) {
         console.warn(`[worker] sheet-metal eval failed at root[${i}]:`, e);
+        failures.push({
+          scope: `root[${i}]`,
+          node_id: visibleRoots[i]!.root,
+          error: e instanceof Error ? e.message : String(e),
+        });
       }
     }
     return p;
   });
+  if (failures.length > 0) {
+    return { ...scene, parts, failures: [...(scene.failures ?? []), ...failures] };
+  }
   return changed ? { ...scene, parts } : scene;
 }
 

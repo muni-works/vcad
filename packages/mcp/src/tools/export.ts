@@ -2,7 +2,8 @@
  * export_cad tool — export IR document to file.
  */
 
-import type { Engine } from "@vcad/engine";
+import { refuseMissingParts, type Engine } from "@vcad/engine";
+import type { Document, Transform3D } from "@vcad/ir";
 import { writeFileSync } from "node:fs";
 import { toStlBytes } from "../export/stl.js";
 import { toGlbBytes } from "../export/glb.js";
@@ -105,6 +106,28 @@ export const exportCadSchema = {
   required: ["filename"],
 };
 
+/**
+ * How many placed parts a file made of the scene roots alone would lack or
+ * put elsewhere. A part modelled in place is a root too and isn't moved, so
+ * that file has it right.
+ */
+function notInStep(ir: Document, engine: Engine): number {
+  if (!ir.instances?.length) return 0;
+  const roots = new Set(ir.roots.filter((r) => r.visible !== false).map((r) => r.root));
+  const right = (engine.evaluate(ir).instances ?? []).filter((i) => {
+    const def = ir.partDefs?.[i.partDefId];
+    return def !== undefined && roots.has(def.root) && staysPut(i.transform);
+  });
+  return ir.instances.length - right.length;
+}
+
+function staysPut(t?: Transform3D): boolean {
+  if (!t) return true;
+  const near = (v: { x: number; y: number; z: number }, to: number) =>
+    [v.x, v.y, v.z].every((c) => Math.abs(c - to) < 1e-6);
+  return near(t.translation, 0) && near(t.rotation, 0) && near(t.scale, 1);
+}
+
 export function exportCad(
   input: unknown,
   engine: Engine,
@@ -122,8 +145,25 @@ export function exportCad(
   // analytic BRep faces, and serializes one AP214 body per root.
   const stepExt = filename.toLowerCase().split(".").pop();
   if (stepExt === "step" || stepExt === "stp") {
+    // Neither STEP writer places assembly instances, they write the roots.
+    const lost = notInStep(ir, engine);
+    if (lost > 0) {
+      throw new Error(
+        `Nothing was exported. STEP export doesn't place the parts of an assembly yet: ${lost} of ` +
+          `${ir.instances!.length} would be missing or in the wrong place. Export the assembly as .stl or .glb, ` +
+          "or each part on its own.",
+      );
+    }
     const foldedStep = engine.foldedSheetMetalStep(ir);
     if (foldedStep !== null) {
+      // The folded writer takes the first sheet-metal part and nothing else.
+      const count = ir.roots.filter((r) => r.visible !== false).length;
+      if (count > 1) {
+        throw new Error(
+          `Nothing was exported. A folded sheet-metal STEP file holds one part, and this document has ${count}. ` +
+            "Export each part from its own document, or all of them as .stl or .glb.",
+        );
+      }
       const bytes = new TextEncoder().encode(foldedStep);
       return deliver(filename, bytes, {
         format: stepExt,
@@ -145,17 +185,10 @@ export function exportCad(
   // placed by the joint tree) — an assembly-authored document has no roots at
   // all, which is normal, not an error.
   const scene = engine.evaluate(ir);
+  refuseMissingParts(scene, ir);
   const units = sceneExportUnits(scene);
 
   if (units.length === 0) {
-    const failures = scene.failures ?? [];
-    if (failures.length > 0) {
-      throw new Error(
-        "Nothing to export: every feature failed to evaluate — " +
-          failures.map((f) => `${f.scope}: ${f.error}`).join("; ") +
-          ". Fix the failing feature with `update`, then re-export.",
-      );
-    }
     throw new Error(
       "Nothing to export: the document defines no geometry — it has no scene " +
         "roots (doc.roots) and no assembly instances. Add a part with " +

@@ -23,7 +23,7 @@
  * exactly the shape `sheet_metal_nest` and `sheet_metal_cost` want.
  */
 
-import type { Engine, SheetMetalFromSolid } from "@vcad/engine";
+import { refuseMissingParts, type Engine, type SheetMetalFromSolid } from "@vcad/engine";
 import type { Document } from "@vcad/ir";
 import { getSession } from "./session.js";
 import { findPartCandidate, partIdForNode } from "./part-ids.js";
@@ -115,8 +115,10 @@ function patternSignature(r: SheetMetalFromSolid): string {
 }
 
 /** Solid parts of a document, paired with their evaluated meshes. */
-function solidParts(doc: Document, engine: Engine) {
+function solidParts(doc: Document, engine: Engine, wholeDocument: boolean) {
   const scene = engine.evaluate(doc);
+  // The batch counts patterns × quantity: a part that failed would be short.
+  if (wholeDocument) refuseMissingParts(scene, doc);
   const visibleRoots = doc.roots.filter((e) => e.visible !== false);
   const out: Array<{
     rootId: number;
@@ -188,11 +190,11 @@ export function flatPatternFromSolid(
       typeof a.volume_tolerance === "number" ? a.volume_tolerance : undefined,
   };
 
-  const all = solidParts(doc, engine);
+  const partId = a.part_id !== undefined ? String(a.part_id) : undefined;
+  const all = solidParts(doc, engine, !partId);
   if (all.length === 0) {
     throw new Error("Document has no solid parts to flatten");
   }
-  const partId = a.part_id !== undefined ? String(a.part_id) : undefined;
   const picked = partId ? findPartCandidate(doc, all, partId) : undefined;
   const targets = partId ? (picked ? [picked] : []) : all;
   if (targets.length === 0) {

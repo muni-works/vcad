@@ -1,5 +1,6 @@
 import type { EvaluatedScene } from "@vcad/engine";
-import { getKernelWasmSync } from "@vcad/engine";
+import { getKernelWasmSync, refuseMissingParts } from "@vcad/engine";
+import type { Document } from "@vcad/ir";
 
 /**
  * Export an evaluated scene as a GLB (binary glTF 2.0) ArrayBuffer.
@@ -9,8 +10,11 @@ import { getKernelWasmSync } from "@vcad/engine";
  * One glTF node per part with the neutral default material. Requires the
  * kernel WASM module to be initialized (always true once a scene has been
  * evaluated).
+ *
+ * @throws if a part of the model failed to build: the file would leave it out.
  */
-export function exportGltfBuffer(scene: EvaluatedScene): ArrayBuffer {
+export function exportGltfBuffer(scene: EvaluatedScene, doc: Document): ArrayBuffer {
+  refuseMissingParts(scene, doc);
   const wasm = requireWasm();
 
   let f32Len = 0;
@@ -69,7 +73,7 @@ function requireWasm(): {
 /**
  * Export an evaluated scene as a GLB Blob (browser only).
  */
-export function exportGltfBlob(scene: EvaluatedScene): Blob {
-  const buffer = exportGltfBuffer(scene);
+export function exportGltfBlob(scene: EvaluatedScene, doc: Document): Blob {
+  const buffer = exportGltfBuffer(scene, doc);
   return new Blob([buffer], { type: "model/gltf-binary" });
 }
