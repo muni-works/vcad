@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-22-route-rule-area-pads-and-pad-drops",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Router reaches rule-area pads via their pour",
+  "summary": "vcad route reaches a pad under a no-tracks rule area through its pour, keeps hand-placed vias, drops one via per pad, and KiCad import keeps a zone's solid pad connection.",
+  "features": ["pcb", "autorouter", "pours", "kicad-import"]
+}
