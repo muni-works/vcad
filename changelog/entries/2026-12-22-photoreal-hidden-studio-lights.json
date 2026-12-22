@@ -1,0 +1,12 @@
+{
+  "id": "2026-12-22-photoreal-hidden-studio-lights",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Studio lights no longer show in CPU photoreal renders",
+  "summary": "CPU photoreal renders no longer draw the studio light panels as pale slabs in the background, matching the GPU. The panels still light the scene and show in reflections.",
+  "features": [
+    "render",
+    "photoreal"
+  ]
+}

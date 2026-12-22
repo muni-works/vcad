@@ -1480,6 +1480,54 @@ fn check_annular_ring(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Ve
     }
 }
 
+/// Input copper ([`crate::input_copper`]) the board source lays inside a keepout
+/// that forbids it: kept as drawn, noted by position. The DRC still reports
+/// the same copper as a keepout violation ([`check_keepout`] uses the same tests).
+/// One note per piece, however many keepouts it lies in: the note counts the
+/// others ("and N more").
+pub fn input_copper_in_keepouts(pcb: &Pcb) -> Vec<crate::input_copper::InputNote> {
+    use crate::input_copper::{is_input, InputNote};
+    let keepouts: Vec<_> = pcb
+        .keepouts
+        .iter()
+        .filter(|k| k.outline.len() >= 3)
+        .collect();
+    let more = |n: usize| match n {
+        0 | 1 => String::new(),
+        n => format!(" (and {} more)", n - 1),
+    };
+    let mut notes = Vec::new();
+    for t in pcb.traces.iter().filter(|t| is_input(t.source)) {
+        let n = keepouts
+            .iter()
+            .filter(|k| {
+                k.no_tracks
+                    && k.layers.contains(&t.layer)
+                    && segment_polygon_intersects(t.start, t.end, &k.outline)
+            })
+            .count();
+        if n > 0 {
+            let why = format!("it enters a keepout that forbids tracks{}", more(n));
+            notes.push(InputNote::trace("keepout", t, why));
+        }
+    }
+    for v in pcb.vias.iter().filter(|v| is_input(v.source)) {
+        let n = keepouts
+            .iter()
+            .filter(|k| {
+                k.no_vias
+                    && (k.layers.contains(&v.start_layer) || k.layers.contains(&v.end_layer))
+                    && point_in_polygon(v.position, &k.outline)
+            })
+            .count();
+        if n > 0 {
+            let why = format!("it lies in a keepout that forbids vias{}", more(n));
+            notes.push(InputNote::via("keepout", v, why));
+        }
+    }
+    notes
+}
+
 /// Enforce keepout regions: no-tracks / no-vias / no-components.
 fn check_keepout(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Vec<DrcViolation>) {
     for keepout in &pcb.keepouts {
@@ -2970,8 +3018,36 @@ pub(crate) fn dangling_copper_mask(pcb: &Pcb) -> (Vec<bool>, Vec<bool>) {
 ///
 /// Galvanic islands are disjoint by construction, so dropping a whole unanchored
 /// island can never disconnect copper that stays — one pass reaches the fixpoint.
+///
+/// Input copper ([`crate::input_copper`]), which exists only inside `vcad
+/// route`, is never removed; see [`prune_dangling_copper_noting_input`] for
+/// what it kept. Every board loaded from a file prunes exactly as before.
 pub fn prune_dangling_copper(pcb: &mut Pcb) -> (usize, usize) {
-    let (keep_trace, keep_via) = dangling_copper_mask(pcb);
+    let (t, v, _) = prune_dangling_copper_noting_input(pcb);
+    (t, v)
+}
+
+/// [`prune_dangling_copper`], also returning one note per piece of input
+/// copper it would have removed and kept instead.
+pub fn prune_dangling_copper_noting_input(
+    pcb: &mut Pcb,
+) -> (usize, usize, Vec<crate::input_copper::InputNote>) {
+    use crate::input_copper::{is_input, InputNote};
+    const WHY: &str = "would remove it: it reaches no pad or pour of its net";
+    let (mut keep_trace, mut keep_via) = dangling_copper_mask(pcb);
+    let mut notes = Vec::new();
+    for (t, k) in pcb.traces.iter().zip(keep_trace.iter_mut()) {
+        if !*k && is_input(t.source) {
+            notes.push(InputNote::trace("prune", t, WHY));
+            *k = true;
+        }
+    }
+    for (v, k) in pcb.vias.iter().zip(keep_via.iter_mut()) {
+        if !*k && is_input(v.source) {
+            notes.push(InputNote::via("prune", v, WHY));
+            *k = true;
+        }
+    }
 
     let mut ti = 0;
     pcb.traces.retain(|_| {
@@ -2988,6 +3064,7 @@ pub fn prune_dangling_copper(pcb: &mut Pcb) -> (usize, usize) {
     (
         keep_trace.iter().filter(|k| !**k).count(),
         keep_via.iter().filter(|k| !**k).count(),
+        notes,
     )
 }
 

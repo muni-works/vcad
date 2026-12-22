@@ -448,10 +448,11 @@ objc = { path = "third_party/objc" }
 # scene uploads through (muni-works/kosm#43), and the studio look's shadow
 # catcher, AgX and straight alpha (muni-works/kosm#44), and its floor bounce,
 # bevel/grain finish, primary-hit buffers and outlier cap (muni-works/kosm#45),
-# and the blue-noise mask as a texture so NVIDIA's Vulkan driver builds the
-# tracer (muni-works/kosm#46). Pinned by rev so a fresh clone builds; drop
+# the blue-noise mask as a texture so NVIDIA's Vulkan driver builds the
+# tracer (muni-works/kosm#46), and CPU area lights a camera ray can see past
+# (`camera_visible_lights`). Pinned by rev so a fresh clone builds; drop
 # this when kosm-render 0.2.x/0.3 is published.
-kosm-render = { git = "https://github.com/ecto/kosm", rev = "e2189c7830ad549e8c5d0d86276116eac90e7037" }
+kosm-render = { git = "https://github.com/ecto/kosm", rev = "297c8aa186158719bfc99618bffc280c50fe3e6d" }
 # loon-lang 0.7.0 on crates.io is published from this rev; the patch keeps
 # local checkouts and CI on exactly that source.
 loon-lang = { git = "https://github.com/ecto/loon", rev = "7b78f05e65900dfe21d93e9cc315dd261d099013" }

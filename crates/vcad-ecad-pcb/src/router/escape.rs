@@ -210,13 +210,6 @@ fn dist_seg_seg(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> f64 {
         .min(dist_point_seg(b1, a0, a1))
 }
 
-/// Whether a track of half-width `hw` laid exactly along `ab` keeps `clr`
-/// from every obstacle of `field` — its pads, the ball vias reserved for the
-/// endpoints escaping on this layer, and earlier escapes — except the one at
-/// `own` (the endpoint's own pad / via, same net). An escape is realized ON
-/// the grid line, never re-centred in its gap, so this is the test that
-/// matters; the session can't do it, because the field's planned vias are
-/// not in the session yet.
 /// A batch plan already accepted: segment, half-width, its net's clearance, net.
 type BatchSeg<'a> = (Vec2, Vec2, f64, f64, &'a str);
 
@@ -237,6 +230,13 @@ fn clear_of_batch(
     })
 }
 
+/// Whether a track of half-width `hw` laid exactly along `ab` keeps `clr`
+/// from every obstacle of `field` — its pads, the ball vias reserved for the
+/// endpoints escaping on this layer, and earlier escapes — except the one at
+/// `own` (the endpoint's own pad / via, same net). An escape is realized ON
+/// the grid line, never re-centred in its gap, so this is the test that
+/// matters; the session can't do it, because the field's planned vias are
+/// not in the session yet.
 fn clear_of_field(
     field: &PinField,
     a: Vec2,

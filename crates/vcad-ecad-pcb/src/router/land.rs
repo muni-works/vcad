@@ -13,14 +13,14 @@
 //! same-net copper but whose copper touches it, it adds a short same-net stub
 //! from the end onto the copper it touches: the closest point of a track's
 //! centre line, a via's centre, or a point inside the pad. Each stub is probed
-//! against the board's clearance first. One that would not be legal is left
-//! out and its end is reported instead.
+//! against the board's clearance and no-track areas first. One that would not
+//! be legal is left out and its end is reported instead.
 
 use vcad_ir::ecad::{Footprint, Pad, PadShape, Pcb, PcbLayer, Trace, Via};
 use vcad_ir::Vec2;
 
 use crate::session::RouteSession;
-use crate::spatial::{pad_geom, point_in_polygon, CopperGeom};
+use crate::spatial::{pad_geom, point_in_polygon, segment_polygon_intersects, CopperGeom};
 
 /// Slack for "on copper" tests (mm): absorbs float seams, nothing more.
 const ON_EPS: f64 = 1e-6;
@@ -37,6 +37,9 @@ pub struct LandReport {
     /// that runs over another of its net mid-span and stops short of
     /// anything is joined only at the crossing, which KiCad does not count.
     pub trimmed: usize,
+    /// Input-copper ends it would have trimmed back, and kept
+    /// ([`crate::input_copper`]).
+    pub kept_input: Vec<crate::input_copper::InputNote>,
 }
 
 fn dist(a: Vec2, b: Vec2) -> f64 {
@@ -79,26 +82,34 @@ fn pad_local(fp: &Footprint, pad: &Pad, q: Vec2) -> (Vec2, Vec2, f64) {
     (Vec2::new(dx * co + dy * s, -dx * s + dy * co), c, rot)
 }
 
+/// The pad as a box swept by a radius: the box's half extents, and the radius.
+/// Exact for every shape but a custom outline, which only gets its bound. A
+/// rounded corner's radius is its ratio of the shorter side, as KiCad writes it.
+fn pad_core(shape: &PadShape) -> (Vec2, f64) {
+    let (w, h) = crate::geometry::pad_dimensions(shape);
+    let ratio = match shape {
+        PadShape::Rect { .. } | PadShape::Custom { .. } => 0.0,
+        PadShape::RoundRect { corner_ratio, .. } => corner_ratio.clamp(0.0, 0.5),
+        PadShape::Circle { .. } | PadShape::Oval { .. } => 0.5,
+    };
+    let r = ratio * w.min(h);
+    (Vec2::new(w / 2.0 - r, h / 2.0 - r), r)
+}
+
+/// The point of the box of half extents `half` nearest to `p`.
+fn clamp_to(p: Vec2, half: Vec2) -> Vec2 {
+    Vec2::new(p.x.clamp(-half.x, half.x), p.y.clamp(-half.y, half.y))
+}
+
 /// Whether `q` lies on the pad's real copper (its exact shape, not a bound).
 pub fn point_on_pad(fp: &Footprint, pad: &Pad, q: Vec2) -> bool {
     let (l, _, _) = pad_local(fp, pad, q);
     match &pad.shape {
-        PadShape::Circle { diameter } => l.x.hypot(l.y) <= diameter / 2.0 + ON_EPS,
-        PadShape::Rect { width, height } | PadShape::RoundRect { width, height, .. } => {
-            l.x.abs() <= width / 2.0 + ON_EPS && l.y.abs() <= height / 2.0 + ON_EPS
-        }
-        PadShape::Oval { width, height } => {
-            // a stadium: the core segment along the long axis, swept by r
-            let (hw, hh) = (width / 2.0, height / 2.0);
-            let (r, core) = if hw >= hh {
-                (hh, Vec2::new(hw - hh, 0.0))
-            } else {
-                (hw, Vec2::new(0.0, hh - hw))
-            };
-            let neg = Vec2::new(-core.x, -core.y);
-            dist(l, closest_on_segment(l, neg, core)) <= r + ON_EPS
-        }
         PadShape::Custom { vertices } => vertices.len() >= 3 && point_in_polygon(l, vertices),
+        shape => {
+            let (core, r) = pad_core(shape);
+            dist(l, clamp_to(l, core)) <= r + ON_EPS
+        }
     }
 }
 
@@ -107,31 +118,14 @@ fn pad_landing(fp: &Footprint, pad: &Pad, q: Vec2) -> Vec2 {
     let (l, c, rot) = pad_local(fp, pad, q);
     let inset = 1e-4;
     let local = match &pad.shape {
-        PadShape::Rect { width, height } | PadShape::RoundRect { width, height, .. } => {
-            let (hw, hh) = (
-                (width / 2.0 - inset).max(0.0),
-                (height / 2.0 - inset).max(0.0),
-            );
-            Vec2::new(l.x.clamp(-hw, hw), l.y.clamp(-hh, hh))
-        }
-        // round pads: the nearest point of the disc / stadium, pulled in
-        PadShape::Circle { diameter } => {
-            let r = (diameter / 2.0 - inset).max(0.0);
-            let n = l.x.hypot(l.y);
-            if n <= r {
-                l
-            } else {
-                Vec2::new(l.x * r / n, l.y * r / n)
-            }
-        }
-        PadShape::Oval { width, height } => {
-            let (hw, hh) = (width / 2.0, height / 2.0);
-            let (r, core) = if hw >= hh {
-                (hh, Vec2::new(hw - hh, 0.0))
-            } else {
-                (hw, Vec2::new(0.0, hh - hw))
-            };
-            let k = closest_on_segment(l, Vec2::new(-core.x, -core.y), core);
+        // A custom pad's anchor is always copper; its outline is only known
+        // as a hull, so land on the anchor.
+        PadShape::Custom { .. } => return c,
+        // the nearest point of the copper, pulled in from its rim
+        shape => {
+            let (core, r) = pad_core(shape);
+            let core = Vec2::new((core.x - inset).max(0.0), (core.y - inset).max(0.0));
+            let k = clamp_to(l, core);
             let (dx, dy) = (l.x - k.x, l.y - k.y);
             let (n, r) = (dx.hypot(dy), (r - inset).max(0.0));
             if n <= r {
@@ -140,9 +134,6 @@ fn pad_landing(fp: &Footprint, pad: &Pad, q: Vec2) -> Vec2 {
                 Vec2::new(k.x + dx * r / n, k.y + dy * r / n)
             }
         }
-        // A custom pad's anchor is always copper; its outline is only known
-        // as a hull, so land on the anchor.
-        PadShape::Custom { .. } => return c,
     };
     let (s, co) = rot.sin_cos();
     Vec2::new(
@@ -282,6 +273,16 @@ pub fn land_trace_ends(pcb: &mut Pcb, obstacles: &Pcb) -> LandReport {
                     .filter(|&p| p > ON_EPS && p < 1.0 - ON_EPS)
                     .min_by(|a, b| a.total_cmp(b));
                 if let Some(p) = cut {
+                    if crate::input_copper::is_input(t.source) {
+                        report
+                            .kept_input
+                            .push(crate::input_copper::InputNote::trace(
+                                "land",
+                                &t,
+                                "would trim it back to where it crosses its net's copper",
+                            ));
+                        continue;
+                    }
                     let x = Vec2::new(q.x + (far.x - q.x) * p, q.y + (far.y - q.y) * p);
                     trims.push((ti, is_end, x));
                 }
@@ -297,7 +298,13 @@ pub fn land_trace_ends(pcb: &mut Pcb, obstacles: &Pcb) -> LandReport {
                 let clear_of_new = placed.iter().all(|(g, l, n)| {
                     *l != t.layer || *n == t.net || g.distance_to(&geom) >= clr - ON_EPS
                 });
-                (clear_of_new && session.probe(&geom, t.layer, &t.net, clr).legal)
+                // the probe only sees a no-track area's boundary, not a stub inside
+                let fenced = obstacles.keepouts.iter().any(|k| {
+                    k.no_tracks
+                        && k.layers.contains(&t.layer)
+                        && segment_polygon_intersects(q, p, &k.outline)
+                });
+                (clear_of_new && !fenced && session.probe(&geom, t.layer, &t.net, clr).legal)
                     .then_some((geom, p))
             });
             match stub {
@@ -309,7 +316,12 @@ pub fn land_trace_ends(pcb: &mut Pcb, obstacles: &Pcb) -> LandReport {
                         width: t.width,
                         layer: t.layer,
                         net: t.net.clone(),
-                        source: t.source,
+                        // a stub is ours even when it lands input copper
+                        source: if crate::input_copper::is_input(t.source) {
+                            Some(vcad_ir::ecad::CopperSource::Autoroute)
+                        } else {
+                            t.source
+                        },
                     });
                 }
                 None => report.stranded.push((q, t.net.clone(), t.layer)),
@@ -391,23 +403,60 @@ mod tests {
     }
 
     /// Two nets: the stub would cross foreign copper, so it is not placed and
-    /// the end is reported instead of being silently left.
+    /// the end is reported instead of being silently left. Without the foreign
+    /// track the same stub is placed, so nothing else is what refuses it.
     #[test]
     fn illegal_stub_is_reported_not_placed() {
-        let mut pcb = board();
-        pcb.traces.push(trace((0.0, 0.0), (0.0, 5.0), "A"));
-        pcb.traces.push(trace((0.09, 2.5), (3.0, 2.5), "A"));
-        // a foreign track hugging the gap between the stem end and the bar
-        pcb.traces.push(trace((0.045, 1.0), (0.045, 4.0), "B"));
-        let obstacles = pcb.clone();
-        let n = pcb.traces.len();
-        let r = land_trace_ends(&mut pcb, &obstacles);
-        assert_eq!(pcb.traces.len(), n, "no stub may be placed");
-        assert_eq!(r.landed, 0);
-        assert!(r
-            .stranded
-            .iter()
-            .any(|(q, net, _)| net == "A" && dist(*q, Vec2::new(0.09, 2.5)) < 1e-9));
+        let land = |foreign: bool| {
+            let mut pcb = board();
+            pcb.traces.push(trace((20.0, 5.0), (20.0, 10.0), "A"));
+            pcb.traces.push(trace((20.09, 7.5), (23.0, 7.5), "A"));
+            if foreign {
+                // hugging the gap between the stem end and the bar
+                pcb.traces.push(trace((20.045, 6.0), (20.045, 9.0), "B"));
+            }
+            let obstacles = pcb.clone();
+            let n = pcb.traces.len();
+            let r = land_trace_ends(&mut pcb, &obstacles);
+            let reported = r
+                .stranded
+                .iter()
+                .any(|(q, net, _)| net == "A" && dist(*q, Vec2::new(20.09, 7.5)) < 1e-9);
+            (pcb.traces.len() - n, r.landed, reported)
+        };
+        assert_eq!(land(true), (0, 0, true), "no stub may be placed");
+        assert_eq!(land(false), (1, 1, false));
+    }
+
+    /// The stub would lie wholly inside a no-track area: same treatment. The
+    /// area on another layer, or one that allows tracks, is no obstacle.
+    #[test]
+    fn no_stub_is_added_inside_a_no_track_area() {
+        let landed = |layer: PcbLayer, no_tracks: bool| {
+            let mut pcb = board();
+            pcb.traces.push(trace((20.0, 5.0), (20.0, 10.0), "A"));
+            pcb.traces.push(trace((20.09, 7.5), (23.0, 7.5), "A"));
+            pcb.keepouts = vec![vcad_ir::ecad::Keepout {
+                outline: [(19.0, 6.0), (24.0, 6.0), (24.0, 9.0), (19.0, 9.0)]
+                    .map(|(x, y)| Vec2::new(x, y))
+                    .to_vec(),
+                layers: vec![layer],
+                no_tracks,
+                no_vias: false,
+                no_pour: false,
+                no_components: false,
+            }];
+            let obstacles = pcb.clone();
+            let r = land_trace_ends(&mut pcb, &obstacles);
+            let reported = r
+                .stranded
+                .iter()
+                .any(|(q, _, _)| dist(*q, Vec2::new(20.09, 7.5)) < 1e-9);
+            (r.landed, reported)
+        };
+        assert_eq!(landed(PcbLayer::FCu, true), (0, true));
+        assert_eq!(landed(PcbLayer::BCu, true), (1, false));
+        assert_eq!(landed(PcbLayer::FCu, false), (1, false));
     }
 
     fn toll_drain_board() -> Pcb {
@@ -506,6 +555,28 @@ mod tests {
         assert!(end_on_copper(&pcb, 1, stem.end, PcbLayer::FCu, "QSPI_SS"));
     }
 
+    /// The same overshoot drawn by the board source is kept as drawn, and noted.
+    #[test]
+    fn an_input_dead_end_is_kept_and_noted() {
+        let mut pcb = board();
+        pcb.traces
+            .push(trace((18.037651, 53.803125), (24.337651, 53.803125), "SIG"));
+        let mut stem = trace((20.9, 51.85), (20.9, 54.01), "SIG");
+        stem.source = Some(vcad_ir::ecad::CopperSource::Input);
+        pcb.traces.push(stem.clone());
+        pcb.traces
+            .push(trace((18.037651, 53.803125), (18.037651, 50.0), "SIG"));
+        pcb.traces
+            .push(trace((24.337651, 53.803125), (24.337651, 50.0), "SIG"));
+        pcb.traces.push(trace((20.9, 51.85), (20.9, 48.0), "SIG"));
+        let obstacles = pcb.clone();
+        let r = land_trace_ends(&mut pcb, &obstacles);
+        assert_eq!(r.trimmed, 0, "{r:?}");
+        assert_eq!(pcb.traces[1], stem);
+        assert_eq!(r.kept_input.len(), 1);
+        assert_eq!(r.kept_input[0].step, "land");
+    }
+
     /// hart's PACK_NEG: an end 0.0147 mm outside a 10 mm round THT pad lands
     /// on the nearest point of the disc, not a 5 mm stub to its centre.
     #[test]
@@ -585,15 +656,102 @@ mod tests {
         );
     }
 
+    /// Ends that KiCad already joins get no stub: a T onto the centre line, one
+    /// inside the bar's width but off its centre line, and end-to-end joints.
     #[test]
     fn landed_ends_are_untouched() {
         let mut pcb = board();
-        pcb.traces.push(trace((0.0, 0.0), (0.0, 5.0), "A"));
-        pcb.traces.push(trace((0.0, 2.5), (3.0, 2.5), "A"));
-        pcb.traces.push(trace((3.0, 2.5), (3.0, 4.0), "A"));
+        pcb.traces.push(trace((20.0, 5.0), (20.0, 10.0), "A"));
+        pcb.traces.push(trace((20.0, 7.5), (23.0, 7.5), "A"));
+        pcb.traces.push(trace((23.0, 7.5), (23.0, 9.0), "A"));
+        pcb.traces.push(trace((20.03, 9.0), (23.0, 9.0), "A"));
         let obstacles = pcb.clone();
         let r = land_trace_ends(&mut pcb, &obstacles);
-        assert_eq!(r.landed, 0);
-        assert_eq!(pcb.traces.len(), 3);
+        assert_eq!(r.landed, 0, "{r:?}");
+        assert!(r.stranded.is_empty(), "{r:?}");
+        assert_eq!(pcb.traces.len(), 4);
+    }
+
+    /// One 2 x 1 mm pad at (10, 10), in the given shape and turned by `rot`.
+    fn pad_board(shape: PadShape, rot: f64) -> Pcb {
+        let mut pcb = board();
+        pcb.footprints.push(Footprint {
+            reference: "R1".into(),
+            value: String::new(),
+            footprint_name: "r".into(),
+            position: Vec2::new(10.0, 10.0),
+            rotation: rot,
+            front: true,
+            pads: vec![Pad {
+                number: "1".into(),
+                pad_type: PadType::SMD,
+                shape,
+                position: Vec2::new(0.0, 0.0),
+                rotation: 0.0,
+                layers: vec![PcbLayer::FCu],
+                drill: None,
+                net: Some("A".into()),
+            }],
+            graphics: vec![],
+            model_3d: None,
+            properties: Default::default(),
+        });
+        pcb
+    }
+
+    /// The corner a rounded pad does not have is not its copper: an end there is
+    /// inside the bounding rectangle, but off the pad's copper.
+    #[test]
+    fn end_in_a_rounded_pads_missing_corner_is_landed_on_its_copper() {
+        // (ratio, corner radius); 0.5 rounds the short side fully
+        for (corner_ratio, r) in [(0.25, 0.25), (0.5, 0.5)] {
+            for rot in [0.0, 30.0, 90.0] {
+                let shape = PadShape::RoundRect {
+                    width: 2.0,
+                    height: 1.0,
+                    corner_ratio,
+                };
+                let mut pcb = pad_board(shape, rot);
+                // `d` out from the corner arc's centre along its diagonal
+                let at = |d: f64| {
+                    let k = d * std::f64::consts::FRAC_1_SQRT_2;
+                    let (x, y) = (1.0 - r + k, 0.5 - r + k);
+                    let (s, c) = f64::to_radians(rot).sin_cos();
+                    Vec2::new(10.0 + x * c - y * s, 10.0 + x * s + y * c)
+                };
+                let (fp, pad) = (&pcb.footprints[0], &pcb.footprints[0].pads[0]);
+                let case = format!("ratio {corner_ratio}, turned {rot}");
+                assert!(point_on_pad(fp, pad, at(r - 0.002)), "inside, {case}");
+                assert!(!point_on_pad(fp, pad, at(r + 0.002)), "outside, {case}");
+
+                // still inside the rectangle, whose corner is at r * sqrt(2)
+                let q = at(r + 0.05);
+                let far = at(r + 3.0);
+                pcb.traces.push(trace((far.x, far.y), (q.x, q.y), "A"));
+                let obstacles = pcb.clone();
+                let landed = land_trace_ends(&mut pcb, &obstacles);
+                assert_eq!(landed.landed, 1, "{case}: {landed:?}");
+                let stub = pcb.traces.last().unwrap();
+                assert!(dist(stub.start, stub.end) < 0.06, "{case}: {stub:?}");
+                let (fp, pad) = (&pcb.footprints[0], &pcb.footprints[0].pads[0]);
+                assert!(
+                    point_on_pad(fp, pad, stub.end) || point_on_pad(fp, pad, stub.start),
+                    "{case}: {stub:?}"
+                );
+            }
+        }
+    }
+
+    /// A square-cornered pad keeps its corners.
+    #[test]
+    fn a_rect_pad_reaches_its_corners() {
+        let shape = PadShape::Rect {
+            width: 2.0,
+            height: 1.0,
+        };
+        let pcb = pad_board(shape, 0.0);
+        let (fp, pad) = (&pcb.footprints[0], &pcb.footprints[0].pads[0]);
+        assert!(point_on_pad(fp, pad, Vec2::new(10.998, 10.498)));
+        assert!(!point_on_pad(fp, pad, Vec2::new(11.002, 10.498)));
     }
 }

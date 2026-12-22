@@ -33,6 +33,8 @@ use crate::kicad_keepout::board_level_keepouts;
 struct Emitter {
     buf: String,
     next_uuid: u64,
+    /// Copper layers of the board being written (a flip mirrors the stack).
+    copper: usize,
 }
 
 impl Emitter {
@@ -40,6 +42,7 @@ impl Emitter {
         Emitter {
             buf: String::with_capacity(4096),
             next_uuid: 0,
+            copper: 2,
         }
     }
 
@@ -251,6 +254,7 @@ pub fn write_kicad_pcb_for_project(pcb: &Pcb) -> String {
 
 fn write_kicad_pcb_impl(pcb: &Pcb, links: Option<&SchematicLinks>, with_project: bool) -> String {
     let mut e = Emitter::new();
+    e.copper = copper_layers(&pcb.stackup).len();
     let nets = NetTable::build(pcb);
 
     e.line(0, "(kicad_pcb");
@@ -693,7 +697,7 @@ fn write_library_body(e: &mut Emitter, fp: &Footprint, src: &str, nets: &NetTabl
     let children: &[SExpr<'_>] = if fp.front {
         children
     } else {
-        flipped = children.iter().map(flip_sx).collect();
+        flipped = children.iter().map(|c| flip_sx(c, e.copper)).collect();
         &flipped
     };
     for child in children.iter().skip(2) {
@@ -800,7 +804,7 @@ fn write_library_body(e: &mut Emitter, fp: &Footprint, src: &str, nets: &NetTabl
 }
 
 /// One library-footprint item as seen from the back (see `write_library_body`).
-fn flip_sx<'a>(x: &crate::sexpr::SExpr<'a>) -> crate::sexpr::SExpr<'a> {
+fn flip_sx<'a>(x: &crate::sexpr::SExpr<'a>, copper_layers: usize) -> crate::sexpr::SExpr<'a> {
     use crate::sexpr::SExpr;
     let leak = |s: String| SExpr::Atom(Box::leak(s.into_boxed_str()));
     let side = |l: &str| -> String {
@@ -808,6 +812,8 @@ fn flip_sx<'a>(x: &crate::sexpr::SExpr<'a>) -> crate::sexpr::SExpr<'a> {
             format!("B.{r}")
         } else if let Some(r) = l.strip_prefix("B.") {
             format!("F.{r}")
+        } else if let Some(k) = INNER_CU_NAMES.iter().position(|n| *n == l) {
+            INNER_CU_NAMES[PcbLayer::flipped_inner(k + 1, copper_layers) - 1].to_string()
         } else {
             l.to_string()
         }
@@ -817,7 +823,8 @@ fn flip_sx<'a>(x: &crate::sexpr::SExpr<'a>) -> crate::sexpr::SExpr<'a> {
             let tag = x.tag_name().unwrap_or("");
             let f = |i: usize| items.get(i).and_then(|v| v.as_f64());
             match tag {
-                "at" | "start" | "end" | "center" | "mid" | "xy"
+                // `offset`: a pad's shape off its hole; `rect_delta`: a trapezoid
+                "at" | "start" | "end" | "center" | "mid" | "xy" | "offset" | "rect_delta"
                     if f(1).is_some() && f(2).is_some() =>
                 {
                     // a list, not an atom: the pad writer reads (at x y a) back
@@ -833,6 +840,19 @@ fn flip_sx<'a>(x: &crate::sexpr::SExpr<'a>) -> crate::sexpr::SExpr<'a> {
                     }
                     SExpr::List(v)
                 }
+                // the cut corners of a pad
+                "chamfer" => SExpr::List(
+                    items
+                        .iter()
+                        .map(|it| match it.as_str() {
+                            Some("top_left") => SExpr::Atom("bottom_left"),
+                            Some("top_right") => SExpr::Atom("bottom_right"),
+                            Some("bottom_left") => SExpr::Atom("top_left"),
+                            Some("bottom_right") => SExpr::Atom("top_right"),
+                            _ => it.clone(),
+                        })
+                        .collect(),
+                ),
                 "layer" | "layers" => {
                     let mut s = format!("({tag}");
                     for it in items.iter().skip(1) {
@@ -862,7 +882,7 @@ fn flip_sx<'a>(x: &crate::sexpr::SExpr<'a>) -> crate::sexpr::SExpr<'a> {
                             }
                             v.push(SExpr::List(j));
                         } else {
-                            v.push(flip_sx(it));
+                            v.push(flip_sx(it, copper_layers));
                         }
                     }
                     if !has {
@@ -870,7 +890,7 @@ fn flip_sx<'a>(x: &crate::sexpr::SExpr<'a>) -> crate::sexpr::SExpr<'a> {
                     }
                     SExpr::List(v)
                 }
-                _ => SExpr::List(items.iter().map(flip_sx).collect()),
+                _ => SExpr::List(items.iter().map(|i| flip_sx(i, copper_layers)).collect()),
             }
         }
         other => other.clone(),
@@ -1270,9 +1290,12 @@ fn write_zone(e: &mut Emitter, z: &Zone, nets: &NetTable) {
         ),
     );
     e.line(2, ")");
-    e.line(2, "(polygon");
-    write_pts(e, 3, &z.outline);
-    e.line(2, ")");
+    // KiCad reads the first polygon as the outline and the others as holes.
+    for ring in std::iter::once(&z.outline).chain(&z.holes) {
+        e.line(2, "(polygon");
+        write_pts(e, 3, ring);
+        e.line(2, ")");
+    }
     e.line(1, ")");
 }
 
@@ -2874,6 +2897,9 @@ fn write_kicad_pro(name: &str, root_uuid: &str, pcb: &Pcb) -> String {
         // flags manufacturers' own land patterns (USB-C shell pins sit ~0.19 mm off)
         "min_hole_clearance": r.default_rules.clearance,
         "min_copper_edge_clearance": r.edge_clearance,
+        // the narrowest copper vcad itself lays: KiCad's connection-width
+        // check does nothing without a minimum
+        "min_connection": min_connection(pcb),
     });
     let by_id: BTreeMap<&str, &str> = pcb
         .nets
@@ -2925,6 +2951,39 @@ fn write_kicad_pro(name: &str, root_uuid: &str, pcb: &Pcb) -> String {
     write_kicad_pro_json(name, root_uuid, rules, classes, patterns)
 }
 
+/// Checks a fresh project raises to "error". KiCad only warns about the
+/// first three by default, though a fab rejects such holes and such a
+/// narrow connection; the last two are errors by default and are written
+/// explicitly so the file says so.
+pub const ERROR_SEVERITY_RULES: [&str; 5] = [
+    "hole_to_hole",
+    "holes_co_located",
+    "connection_width",
+    "hole_clearance",
+    "copper_edge_clearance",
+];
+
+fn rule_severities() -> serde_json::Value {
+    ERROR_SEVERITY_RULES
+        .iter()
+        .map(|k| (k.to_string(), serde_json::json!("error")))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// The narrowest copper connection the board means to have: the smallest
+/// track width of any class (necks included) and any pour's thermal spoke.
+fn min_connection(pcb: &Pcb) -> f64 {
+    let r = &pcb.rules;
+    std::iter::once(&r.default_rules)
+        .chain(r.class_rules.iter())
+        .flat_map(|c| std::iter::once(c.trace_width).chain(c.neck_width))
+        .chain(pcb.zones.iter().filter_map(|z| z.thermal_spoke_width))
+        .filter(|w| *w > 0.0)
+        .fold(f64::INFINITY, f64::min)
+        .min(r.default_rules.trace_width)
+}
+
 fn write_kicad_pro_json(
     name: &str,
     root_uuid: &str,
@@ -2940,7 +2999,7 @@ fn write_kicad_pro_json(
                 "diff_pair_dimensions": [],
                 "drc_exclusions": [],
                 "meta": { "version": 2 },
-                "rule_severities": {},
+                "rule_severities": rule_severities(),
                 "rules": rules,
                 "track_widths": [],
                 "via_dimensions": []
@@ -3010,6 +3069,31 @@ fn write_wire(e: &mut Emitter, start: Vec2, end: Vec2) {
 mod tests {
     use super::*;
     use crate::kicad_pcb::parse_kicad_pcb;
+
+    /// What KiCad 10.0.9's library check accepts for a back-side part.
+    #[test]
+    fn library_items_flip_as_kicad_flips_them() {
+        let flip = |s: &str, n: usize| {
+            let (_, x) = crate::sexpr::parse_sexpr(s).unwrap();
+            let mut out = String::new();
+            sx_print(&flip_sx(&x, n), &mut out);
+            out.replace('"', "")
+        };
+        assert_eq!(flip("(offset 0.2 0.15)", 4), "(offset 0.2 -0.15)");
+        assert_eq!(flip("(rect_delta 0 0.3)", 4), "(rect_delta 0 -0.3)");
+        assert_eq!(
+            flip("(chamfer top_left bottom_right)", 4),
+            "(chamfer bottom_left top_right)"
+        );
+        // a 3D model's offset is not a pad's
+        assert_eq!(flip("(offset (xyz 1 2 3))", 4), "(offset (xyz 1 2 3))");
+        assert_eq!(flip(r#"(layer "In1.Cu")"#, 4), "(layer In2.Cu)");
+        assert_eq!(flip(r#"(layer "In1.Cu")"#, 6), "(layer In4.Cu)");
+        assert_eq!(
+            flip(r#"(layers "F.Cu" "In3.Cu" "*.Mask")"#, 8),
+            "(layers B.Cu In4.Cu *.Mask)"
+        );
+    }
 
     fn sample_pcb() -> Pcb {
         use vcad_ir::ecad::{

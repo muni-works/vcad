@@ -664,12 +664,24 @@ impl PcbLayer {
         }
     }
 
-    /// Returns true if this is a copper layer.
-    /// The same layer seen from the other side of the board: front and back
-    /// swap (copper, silk, mask, paste, fab, courtyard); inner copper and the
-    /// board-wide layers stay. What KiCad does to a footprint it flips.
-    pub fn flipped(&self) -> PcbLayer {
+    /// The inner layer `In<k>` becomes when a footprint on a board with
+    /// `copper_layers` copper layers is flipped: the stack is mirrored, so
+    /// `In<k>` swaps with `In<N-1-k>`. A layer below the board's last inner
+    /// one lands on `In1`, as in KiCad 10.
+    pub fn flipped_inner(k: usize, copper_layers: usize) -> usize {
+        (copper_layers.saturating_sub(1)).saturating_sub(k).max(1)
+    }
+
+    /// The same layer seen from the other side of a board with
+    /// `copper_layers` copper layers: front and back swap (copper, silk, mask,
+    /// paste, fab, courtyard), inner copper mirrors through the stack (see
+    /// [`PcbLayer::flipped_inner`]) and the board-wide layers stay. What KiCad
+    /// does to a footprint it flips.
+    pub fn flipped(&self, copper_layers: usize) -> PcbLayer {
         use PcbLayer::*;
+        if let Some(k) = self.inner_index() {
+            return Self::INNER_COPPER[Self::flipped_inner(k, copper_layers) - 1];
+        }
         match self {
             FCu => BCu,
             BCu => FCu,
@@ -687,6 +699,7 @@ impl PcbLayer {
         }
     }
 
+    /// Returns true if this is a copper layer.
     pub fn is_copper(&self) -> bool {
         self.copper_position().is_some()
     }
@@ -1324,6 +1337,20 @@ pub enum CopperSource {
     Autoroute,
     /// Hand-placed by a user or agent (`add_trace`, `add_via`, coil tools).
     Manual,
+    /// Copper the board source itself carries, as loaded by `vcad route`:
+    /// never deleted, moved, shortened or resized. Lives only in memory —
+    /// written as `manual` (so older readers still open the file) and
+    /// re-derived on every load.
+    #[serde(rename(serialize = "manual"), skip_deserializing)]
+    #[cfg_attr(feature = "ts-rs", ts(skip))]
+    Input,
+}
+
+impl CopperSource {
+    /// Copper the router must not rip: hand-placed or from the board source.
+    pub fn is_fixed(source: Option<Self>) -> bool {
+        matches!(source, Some(Self::Manual | Self::Input))
+    }
 }
 
 /// A straight routed copper trace segment.
@@ -1790,6 +1817,29 @@ impl Pcb {
 mod tests {
     use super::*;
 
+    /// Input copper is written as `manual`, so a reader that only knows the
+    /// two old values (every vcad before this one) still opens the file.
+    #[test]
+    fn input_copper_is_written_as_manual() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(rename_all = "lowercase")]
+        enum OldCopperSource {
+            Autoroute,
+            Manual,
+        }
+        let json = serde_json::to_string(&CopperSource::Input).unwrap();
+        assert_eq!(json, "\"manual\"");
+        let old: OldCopperSource = serde_json::from_str(&json).unwrap();
+        assert_eq!(old, OldCopperSource::Manual);
+        let back: CopperSource = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, CopperSource::Manual);
+        assert!(serde_json::from_str::<CopperSource>("\"input\"").is_err());
+        assert!(CopperSource::is_fixed(Some(CopperSource::Input)));
+        assert!(CopperSource::is_fixed(Some(CopperSource::Manual)));
+        assert!(!CopperSource::is_fixed(Some(CopperSource::Autoroute)));
+        assert!(!CopperSource::is_fixed(None));
+    }
+
     #[test]
     fn pcb_roundtrip() {
         let pcb = Pcb {
@@ -2020,6 +2070,24 @@ mod tests {
         assert!(PcbLayer::FCu.is_copper());
         assert!(PcbLayer::BCu.is_copper());
         assert!(PcbLayer::In1Cu.is_copper());
+        assert_eq!(PcbLayer::FCu.flipped(4), PcbLayer::BCu);
+        assert_eq!(PcbLayer::EdgeCuts.flipped(4), PcbLayer::EdgeCuts);
+        // the inner stack mirrors, as measured with KiCad 10.0.9
+        let flips = |n: usize| -> Vec<usize> {
+            (1..=n - 2)
+                .map(|k| {
+                    PcbLayer::INNER_COPPER[k - 1]
+                        .flipped(n)
+                        .inner_index()
+                        .unwrap()
+                })
+                .collect()
+        };
+        assert_eq!(flips(4), [2, 1]);
+        assert_eq!(flips(6), [4, 3, 2, 1]);
+        assert_eq!(flips(8), [6, 5, 4, 3, 2, 1]);
+        // a layer the board doesn't have lands on In1
+        assert_eq!(PcbLayer::In9Cu.flipped(6), PcbLayer::In1Cu);
         assert!(!PcbLayer::FSilkS.is_copper());
         assert!(!PcbLayer::EdgeCuts.is_copper());
         assert!(PcbLayer::In7Cu.is_copper());
