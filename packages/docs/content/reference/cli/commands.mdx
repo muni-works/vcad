@@ -120,6 +120,13 @@ missing part-definition id). The command exits non-zero when any part failed,
 so it can gate a build. `bbox` is world space as posed by the joints; for
 instances that share a part definition, only the first carries `eval_ms`.
 
+A part that evaluates to no geometry at all also fails. It has `"ok": false`,
+`"empty": true`, `"volume": 0`, `"triangles": 0` and a `reason` starting with
+`empty result:` that names the node and its inputs that had geometry. When an
+input was already empty, the reason starts with `empty result (empty inputs):`
+and names where the geometry was first lost. Other failures have no `empty`
+field.
+
 Every render path also reports dropped parts on stderr — `N of M part(s)
 produced no geometry and are omitted:` followed by one line per part — so a
 part can no longer vanish from a render silently.
@@ -143,6 +150,10 @@ Input `.vcad` file.
 <Param name="output" type="path">
 Output file. Extension determines format: `.stl`, `.step`/`.stp`, `.glb`, `.urdf`.
 </Param>
+
+A part with no geometry is left out of `.stl` and `.glb` files with a warning
+on stderr. Export to `.step` refuses it instead: it names the part, exits
+non-zero and writes nothing.
 
 ```bash
 vcad export bracket.vcad bracket.stl

@@ -159,6 +159,105 @@ fn evaluate_curve(curve: &ssi::IntersectionCurve, t: f64) -> Point3 {
     snap_point(p)
 }
 
+/// The outline (unique samples, closing duplicate dropped) of a closed
+/// sampled `curve` that lies wholly inside planar face `face_id`, or `None`.
+///
+/// "Wholly inside" means every sample is in the face AND no sample comes
+/// within `TOUCH` of the face's boundary: a loop that touches an edge is a
+/// crossing the entry/exit splitter handles (or a graze it rightly
+/// ignores), not an island.
+///
+/// The loop is the section of the partner's infinite carrier surface, so
+/// part of it may run past the partner FACE (a tilted plane through a
+/// cylinder's wall that also clips a cap). Cutting the whole loop out is
+/// still right: the partner's other faces cut this face too (the cap plane
+/// contributes its chord), and those later splits separate the overhang,
+/// which classification then discards. Without the outline the face kept
+/// no cut at all — every cap-clipping tilted plane came back with ~170
+/// open edges and the wrong volume. (A clip of a micron or less is the
+/// exception: its chord is too short to split cleanly — see
+/// `near_cap_planes` in `tests/closed_section_loop.rs`.)
+fn closed_loop_inside_planar_face(
+    solid: &BRepSolid,
+    face_id: FaceId,
+    curve: &ssi::IntersectionCurve,
+) -> Option<Vec<Point3>> {
+    const TOUCH: f64 = 1e-6;
+    let ssi::IntersectionCurve::Sampled(pts) = curve else {
+        return None;
+    };
+    if pts.len() < 4 || (pts[0] - pts[pts.len() - 1]).norm() > 1e-9 {
+        return None;
+    }
+    if !split::is_planar_face(solid, face_id) {
+        return None;
+    }
+    let outline = &pts[..pts.len() - 1];
+    if !outline
+        .iter()
+        .all(|p| trim::point_in_face(solid, face_id, p))
+    {
+        return None;
+    }
+    // Boundary distance over every loop of the face (outer and holes).
+    let face = &solid.topology.faces[face_id];
+    let loops = std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied());
+    for lp in loops {
+        let ring: Vec<Point3> = solid
+            .topology
+            .loop_half_edges(lp)
+            .map(|he| solid.topology.vertices[solid.topology.half_edges[he].origin].point)
+            .collect();
+        for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            let ab = b - a;
+            let len2 = ab.norm_squared();
+            for p in outline {
+                let t = if len2 < 1e-18 {
+                    0.0
+                } else {
+                    ((*p - a).dot(ab) / len2).clamp(0.0, 1.0)
+                };
+                if (*p - (a + t * ab)).norm() < TOUCH {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(outline.to_vec())
+}
+
+/// Length of the stretch of `curve` between parameters `lo` and `hi`.
+///
+/// For a sampled polyline this is the ARC length, not the chord between the
+/// two ends. The two differ exactly when it matters: plane × cylinder SSI
+/// returns its ellipse as an explicitly closed polyline (last sample ==
+/// first), so a section lying wholly inside one side wall trims to
+/// `[0, 1]` on both faces with coincident ends. Measured by its chord, the
+/// whole ellipse had length zero, every face pair read as "no real
+/// crossing", and the boolean took the no-crossing fast path — a tilted
+/// plane through a cylinder's wall returned an empty solid.
+fn span_length(curve: &ssi::IntersectionCurve, lo: f64, hi: f64) -> f64 {
+    let chord = (evaluate_curve(curve, hi) - evaluate_curve(curve, lo)).norm();
+    let ssi::IntersectionCurve::Sampled(points) = curve else {
+        return chord;
+    };
+    if points.len() < 2 || hi <= lo {
+        return chord;
+    }
+    let last = (points.len() - 1) as f64;
+    // Interior samples strictly inside (lo, hi), bracketed by the two ends.
+    let first_i = (lo * last).floor() as usize + 1;
+    let last_i = ((hi * last).ceil() as usize).min(points.len() - 1);
+    let mut prev = evaluate_curve(curve, lo);
+    let mut len = 0.0;
+    for p in points.iter().take(last_i).skip(first_i) {
+        len += (*p - prev).norm();
+        prev = *p;
+    }
+    len + (evaluate_curve(curve, hi) - prev).norm()
+}
+
 /// Would splitting planar `face` along its intersection with planar
 /// `cutter` accomplish nothing but fragmentation? Only meaningful for a
 /// UNION — see the call site.
@@ -1019,7 +1118,7 @@ fn apply_splits_to_solid(
                         let seg = &segs[0];
                         let entry = evaluate_curve(&curve, seg.t_start);
                         let exit = evaluate_curve(&curve, seg.t_end);
-                        let len = (exit - entry).norm();
+                        let len = span_length(&curve, seg.t_start, seg.t_end);
                         if len < 1e-6 {
                             new_faces.push(fid);
                             continue;
@@ -1184,6 +1283,28 @@ fn apply_splits_to_solid(
                             } else {
                                 curve.clone()
                             };
+                        // A closed loop lying wholly inside a PLANAR face
+                        // (a tilted plane through a cylinder's side wall,
+                        // missing both caps: the section ellipse) enters and
+                        // leaves through no edge, so the entry/exit splitter
+                        // has nothing to cut between. It is an outline: the
+                        // enclosed region becomes a face and the rest keeps
+                        // a hole of that shape. Every SAMPLE is used as an
+                        // outline vertex, the same points the curved partner
+                        // splits along, so the two sides sew.
+                        if let Some(outline) =
+                            closed_loop_inside_planar_face(solid, cur, &curve_for_face)
+                        {
+                            let r = split::split_planar_face_by_closed_loop(solid, cur, &outline);
+                            debug_bool!(
+                                "    -> closed-loop outline split: {} sub-faces",
+                                r.sub_faces.len()
+                            );
+                            if r.sub_faces.len() >= 2 {
+                                new_faces.extend(r.sub_faces);
+                                continue;
+                            }
+                        }
                         let curve = &curve_for_face;
                         let segs = trim::trim_curve_to_face(curve, cur, solid, 64);
                         debug_bool!(
@@ -1196,7 +1317,7 @@ fn apply_splits_to_solid(
                         for seg in &segs {
                             let entry = evaluate_curve(curve, seg.t_start);
                             let exit = evaluate_curve(curve, seg.t_end);
-                            let len = (exit - entry).norm();
+                            let len = span_length(curve, seg.t_start, seg.t_end);
                             debug_bool!(
                                 "    -> entry=({:.2},{:.2},{:.2}) exit=({:.2},{:.2},{:.2}) len={:.4}",
                                 entry.x,
@@ -1969,7 +2090,7 @@ pub(crate) fn brep_boolean(
                 for &(t_start, t_end) in &intervals_a {
                     let entry = evaluate_curve(single_curve, t_start);
                     let exit = evaluate_curve(single_curve, t_end);
-                    let len = (exit - entry).norm();
+                    let len = span_length(single_curve, t_start, t_end);
                     debug_bool!(
                     "      Segment: entry=({:.2},{:.2},{:.2}) exit=({:.2},{:.2},{:.2}) len={:.4}",
                     entry.x,
@@ -2035,7 +2156,7 @@ pub(crate) fn brep_boolean(
                 for &(t_start, t_end) in &intervals_b {
                     let entry = evaluate_curve(single_curve, t_start);
                     let exit = evaluate_curve(single_curve, t_end);
-                    let len = (exit - entry).norm();
+                    let len = span_length(single_curve, t_start, t_end);
                     debug_bool!(
                     "      Segment: entry=({:.2},{:.2},{:.2}) exit=({:.2},{:.2},{:.2}) len={:.4}",
                     entry.x,
@@ -2086,9 +2207,9 @@ pub(crate) fn brep_boolean(
                             let lo = sa.t_start.max(sb.t_start);
                             let hi = sa.t_end.min(sb.t_end);
                             if hi > lo {
-                                let p0 = evaluate_curve(single_curve, lo);
-                                let p1 = evaluate_curve(single_curve, hi);
-                                if (p1 - p0).norm() > 1e-6 {
+                                // Arc length, not chord: a closed section
+                                // loop has coincident ends (see span_length).
+                                if span_length(single_curve, lo, hi) > 1e-6 {
                                     real_crossing = true;
                                     break 'overlap;
                                 }

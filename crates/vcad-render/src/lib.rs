@@ -1486,15 +1486,19 @@ fn evaluate_assembly_instances(
                 .map(|w| w.error.clone())
                 .collect();
         }
-        log.push(
-            report::PartLog::ok(
+        let mut entry = match scene.empty.iter().find(|e| e.node_id == def.root) {
+            Some(e) => report::PartLog::empty(
                 report::PartKind::Instance,
                 inst.id.clone(),
                 inst_name,
-                eval_ms,
-            )
-            .with_warnings(warnings),
-        );
+                e.error.clone(),
+            ),
+            None => {
+                report::PartLog::ok(report::PartKind::Instance, inst.id.clone(), inst_name, None)
+            }
+        };
+        entry.eval_ms = eval_ms;
+        log.push(entry.with_warnings(warnings));
 
         let material = inst
             .material

@@ -4,6 +4,6 @@
   "date": "2026-12-22",
   "category": "fix",
   "title": "Tracks land on a rounded pad's real copper",
-  "summary": "A track ending in the cut-away corner of a rounded pad is no longer taken as connected: it is joined to the pad's copper. vcad route also prints its thread count.",
+  "summary": "A track ending in the cut-away corner of a rounded pad is now joined to the pad's copper. The joining stubs also stay out of no-track areas.",
   "features": ["pcb", "autoroute"]
 }

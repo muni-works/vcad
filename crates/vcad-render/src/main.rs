@@ -1568,7 +1568,7 @@ fn run_eval_json(input: &Path, cli: &Cli) -> Result<(), String> {
     vcad_render::report::warn_wrong_geometry(&report.parts);
     if report.parts_failed > 0 {
         return Err(format!(
-            "{} of {} part(s) failed to evaluate",
+            "{} of {} part(s) failed to evaluate or came out empty",
             report.parts_failed, report.parts_total
         ));
     }

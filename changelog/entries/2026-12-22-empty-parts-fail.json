@@ -1,0 +1,14 @@
+{
+  "id": "2026-12-22-empty-parts-fail",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "breaking",
+  "title": "Empty parts fail eval-json and STEP export",
+  "summary": "A part that evaluates to no geometry now fails `eval-json` (ok: false, non-zero exit) with a reason. STEP export refuses it too; STL, GLB and render name it on stderr.",
+  "details": "The reason starts with `empty result:` and names the node that came out empty and its inputs that had geometry. If an input was already empty it starts with `empty result (empty inputs):` and names the node where the geometry was first lost.",
+  "features": ["cli", "step", "diagnostics"],
+  "breaking": {
+    "description": "`vcad eval-json` used to report a part with no geometry as ok: true with volume 0 and exit 0. It now reports ok: false, empty: true and a reason, still with volume 0 and triangles 0, and exits 1. `vcad export` to STEP used to exit 0 and write an empty shell for such a root next to the good ones; it now exits 1 and writes nothing. STL and GLB still leave the part out and exit 0, and now warn about it on stderr.",
+    "migration": "Fix or remove the empty part. If a part is empty on purpose, hide its root or drop it from the scene. Scripts that must tolerate empty parts can read the eval-json report and accept parts with `empty: true`; other failures don't carry that field."
+  }
+}

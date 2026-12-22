@@ -30,9 +30,16 @@ the solid mass is used.
 
 `k1-trash-reacher.3mf` holds all six on one 256 × 256 plate (Bambu/Prusa, written by `vcad kit`).
 
+> **Don't re-export the pod lid with current vcad (checked at commit 510680c3, Dec 2026).**
+> The plate comes out wrong, with a gap in its surface, but vcad exits with code 0 and no
+> warning. `build.sh` re-exports every part, so running it overwrites the good lid in both `stl/` and the 3MF.
+> Use the committed `stl/pod-lid.stl` (Nov 5) as the reference: its shape and volume are right,
+> but the mesh has 12 open edges, and so does the lid in the 3MF. Check it in your slicer
+> before printing. The other five parts still export correctly.
+
 Every STL is exported in its print orientation. vcad's `floating_floor` check passes it
-support-free, and an independent signed-volume and edge-manifold check gives zero open
-edges with volumes equal to `eval-json`. Four parts were also checked against hand
+support-free, and an independent signed-volume and edge-manifold check gives volumes equal
+to `eval-json`, with zero open edges on every part except the pod lid (12, see above). Four parts were also checked against hand
 arithmetic: servo mount (64660.6 vs 64660.6), trigger shoe (4203.8 vs 4203.6), cuff
 collar (10818.1 vs 10818.1) and pod lid (17987.1 vs 17987.1, after the check caught a
 notch cutting 1 mm into the plate). The pod's switch-cutout change matched its

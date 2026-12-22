@@ -185,6 +185,11 @@ fn assembly_step_roots(doc: &Document) -> Result<Option<Vec<vcad_eval::RootSolid
             .enumerate()
             .map(|(i, b)| vcad_eval::RootSolid {
                 node_id: i as u64,
+                empty: b
+                    .solid
+                    .as_ref()
+                    .filter(|s| vcad_eval::empty_root::has_no_geometry(s))
+                    .map(|_| format!("{}'{}'", vcad_eval::empty_root::EMPTY_RESULT, b.name)),
                 name: Some(b.name),
                 solid: b.solid,
             })
@@ -202,6 +207,7 @@ pub fn export_step(doc: &Document) -> Result<(Vec<u8>, usize), String> {
     if roots.is_empty() {
         return Err("document has no geometry to export".into());
     }
+    vcad_eval::empty_root::refuse_empty_roots(&roots)?;
     let mesh_only: Vec<String> = roots
         .iter()
         .filter(|r| !r.solid.as_ref().is_some_and(Solid::can_export_step))

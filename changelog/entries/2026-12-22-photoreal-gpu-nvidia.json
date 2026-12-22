@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-22-photoreal-gpu-nvidia",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "GPU path tracer builds on NVIDIA Linux drivers",
+  "summary": "render --photoreal --gpu no longer loses the device on NVIDIA's Vulkan driver: the blue-noise mask moved out of a 32 KB shader constant into a texture.",
+  "features": ["render", "photoreal", "gpu"]
+}

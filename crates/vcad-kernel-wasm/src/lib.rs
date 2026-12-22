@@ -7530,6 +7530,7 @@ pub fn document_to_step_buffer(doc_json: &str) -> Result<Vec<u8>, JsError> {
             "Document has no scene-root geometry to export to STEP",
         ));
     }
+    vcad_eval::empty_root::refuse_empty_roots(&roots).map_err(|e| JsError::new(&e))?;
 
     let mesh_only: Vec<String> = roots
         .iter()

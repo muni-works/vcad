@@ -21,6 +21,8 @@ pub mod cache;
 pub mod cavity_extract;
 pub mod convert;
 pub mod diff;
+pub mod empty_difference;
+pub mod empty_root;
 pub mod evaluate;
 pub mod incremental;
 pub mod kinematics;
@@ -423,7 +425,16 @@ pub struct EvaluatedScene {
     /// concatenated instead of combined). The mesh is still in `parts` —
     /// it is the best the kernel has — but a caller reporting success must
     /// surface these instead of a clean bill of health.
+    ///
+    /// Also carries [`empty_difference`] lints (prefixed
+    /// [`empty_difference::EMPTY_DIFFERENCE`]): a cut that left nothing,
+    /// through the operand order or a kernel failure.
     pub warnings: Vec<RootFailure>,
+    /// Roots that evaluated without error to no geometry at all, with the
+    /// reason (see [`empty_root`]). Not in `failures`: a live editor may pass
+    /// through this state, but a caller that ships parts must report it. A
+    /// root reused from the incremental cache is not listed.
+    pub empty: Vec<RootFailure>,
     /// Timing breakdown (populated when a `Clock` is provided in `EvalOptions`).
     pub timing: Option<EvalTiming>,
     /// The root-cache key of each part, index-aligned with `parts`; `None`

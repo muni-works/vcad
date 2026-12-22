@@ -13,14 +13,14 @@
 //! same-net copper but whose copper touches it, it adds a short same-net stub
 //! from the end onto the copper it touches: the closest point of a track's
 //! centre line, a via's centre, or a point inside the pad. Each stub is probed
-//! against the board's clearance first. One that would not be legal is left
-//! out and its end is reported instead.
+//! against the board's clearance and no-track areas first. One that would not
+//! be legal is left out and its end is reported instead.
 
 use vcad_ir::ecad::{Footprint, Pad, PadShape, Pcb, PcbLayer, Trace, Via};
 use vcad_ir::Vec2;
 
 use crate::session::RouteSession;
-use crate::spatial::{pad_geom, point_in_polygon, CopperGeom};
+use crate::spatial::{pad_geom, point_in_polygon, segment_polygon_intersects, CopperGeom};
 
 /// Slack for "on copper" tests (mm): absorbs float seams, nothing more.
 const ON_EPS: f64 = 1e-6;
@@ -285,7 +285,13 @@ pub fn land_trace_ends(pcb: &mut Pcb, obstacles: &Pcb) -> LandReport {
                 let clear_of_new = placed.iter().all(|(g, l, n)| {
                     *l != t.layer || *n == t.net || g.distance_to(&geom) >= clr - ON_EPS
                 });
-                (clear_of_new && session.probe(&geom, t.layer, &t.net, clr).legal)
+                // the probe only sees a no-track area's boundary, not a stub inside
+                let fenced = obstacles.keepouts.iter().any(|k| {
+                    k.no_tracks
+                        && k.layers.contains(&t.layer)
+                        && segment_polygon_intersects(q, p, &k.outline)
+                });
+                (clear_of_new && !fenced && session.probe(&geom, t.layer, &t.net, clr).legal)
                     .then_some((geom, p))
             });
             match stub {
@@ -396,6 +402,37 @@ mod tests {
             .stranded
             .iter()
             .any(|(q, net, _)| net == "A" && dist(*q, Vec2::new(0.09, 2.5)) < 1e-9));
+    }
+
+    /// The stub would lie wholly inside a no-track area: same treatment. The
+    /// area on another layer, or one that allows tracks, is no obstacle.
+    #[test]
+    fn no_stub_is_added_inside_a_no_track_area() {
+        let landed = |layer: PcbLayer, no_tracks: bool| {
+            let mut pcb = board();
+            pcb.traces.push(trace((0.0, 0.0), (0.0, 5.0), "A"));
+            pcb.traces.push(trace((0.09, 2.5), (3.0, 2.5), "A"));
+            pcb.keepouts = vec![vcad_ir::ecad::Keepout {
+                outline: [(-1.0, 1.0), (4.0, 1.0), (4.0, 4.0), (-1.0, 4.0)]
+                    .map(|(x, y)| Vec2::new(x, y))
+                    .to_vec(),
+                layers: vec![layer],
+                no_tracks,
+                no_vias: false,
+                no_pour: false,
+                no_components: false,
+            }];
+            let obstacles = pcb.clone();
+            let r = land_trace_ends(&mut pcb, &obstacles);
+            let reported = r
+                .stranded
+                .iter()
+                .any(|(q, _, _)| dist(*q, Vec2::new(0.09, 2.5)) < 1e-9);
+            (r.landed, reported)
+        };
+        assert_eq!(landed(PcbLayer::FCu, true), (0, true));
+        assert_eq!(landed(PcbLayer::BCu, true), (1, false));
+        assert_eq!(landed(PcbLayer::FCu, false), (1, false));
     }
 
     fn toll_drain_board() -> Pcb {
@@ -613,7 +650,7 @@ mod tests {
     }
 
     /// The corner a rounded pad does not have is not its copper: an end there is
-    /// inside the bounding rectangle, but KiCad leaves it open.
+    /// inside the bounding rectangle, but off the pad's copper.
     #[test]
     fn end_in_a_rounded_pads_missing_corner_is_landed_on_its_copper() {
         // (ratio, corner radius); 0.5 rounds the short side fully

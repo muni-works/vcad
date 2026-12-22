@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-22-route-any-thread-count",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Routing no longer depends on the thread count",
+  "summary": "The number of threads no longer decides how vcad route searches. With VCAD_ROUTE_NO_DEADLINES=1 no time limit is left, so the same input gives the same board under any load.",
+  "features": ["pcb", "autoroute"]
+}

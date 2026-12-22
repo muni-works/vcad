@@ -1351,7 +1351,7 @@ fn run_eval_json(path: &std::path::Path) -> Result<()> {
     vcad_render::report::warn_wrong_geometry(&report.parts);
     if report.parts_failed > 0 {
         anyhow::bail!(
-            "{} of {} part(s) failed to evaluate",
+            "{} of {} part(s) failed to evaluate or came out empty",
             report.parts_failed,
             report.parts_total
         );
@@ -2373,7 +2373,6 @@ fn route_file(
         r.zones.len(),
         output.display()
     );
-    println!("router threads: {}", vcad_ecad_pcb::router::thread_count());
     if !r.unrouted_nets.is_empty() {
         println!(
             "unrouted nets ({}): {}",
@@ -2909,6 +2908,8 @@ fn write_step_strict(
     if roots.is_empty() {
         anyhow::bail!("Document has no geometry to export");
     }
+
+    vcad_eval::empty_root::refuse_empty_roots(&roots).map_err(anyhow::Error::msg)?;
 
     // Refuse per-root, naming the offenders, instead of a blanket refusal.
     let mesh_only: Vec<String> = roots
@@ -4693,6 +4694,96 @@ mod route_pour_tests {
         );
     }
 
+    /// Not a check of its own: one route for the thread-count test below.
+    #[test]
+    #[ignore = "run by a_route_does_not_depend_on_the_thread_count"]
+    fn thread_count_child() {
+        let path = |name: &str| PathBuf::from(std::env::var(name).unwrap());
+        route_file(
+            &path("VCAD_TEST_BOARD_IN"),
+            &path("VCAD_TEST_BOARD_OUT"),
+            None,
+            &[],
+            false,
+            false,
+            None,
+            false,
+            0.1,
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    /// The same board, byte for byte, on any number of threads: more
+    /// connections than one batch holds, scrambled so that they conflict.
+    #[test]
+    fn a_route_does_not_depend_on_the_thread_count() {
+        let mut pcb = board();
+        pcb.stackup
+            .layers
+            .retain(|l| matches!(l.layer, PcbLayer::FCu | PcbLayer::BCu));
+        pcb.zones.clear();
+        pcb.footprints.clear();
+        pcb.nets.clear();
+        let (cols, rows) = (18, 3);
+        for i in 0..cols * rows {
+            let net = format!("N{i}");
+            pcb.nets.push(Net {
+                id: net.clone(),
+                name: net.clone(),
+            });
+            let at = |k: usize| (3.0 + 2.0 * (k % cols) as f64, 1.8 * (k / cols) as f64);
+            let ((x, y), (u, v)) = (at(i), at(i * 7 % (cols * rows)));
+            pcb.footprints
+                .push(smd(&format!("A{i}"), x, 2.0 + y, &net, false));
+            pcb.footprints
+                .push(smd(&format!("B{i}"), u, 14.0 + v, &net, false));
+        }
+        let mut doc = vcad_ir::Document::new();
+        doc.pcb = Some(pcb);
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("p.vcad");
+        std::fs::write(&input, serde_json::to_string(&doc).unwrap()).unwrap();
+        // each in a process of its own: the search count is one per process, and
+        // the tests beside this one add to it
+        let routes: Vec<_> = [1, 3, 24]
+            .into_iter()
+            .map(|n| {
+                let output = dir.path().join(format!("p{n}.kicad_pcb"));
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "route_pour_tests::thread_count_child",
+                    ])
+                    .env("VCAD_ROUTE_NO_DEADLINES", "1")
+                    .env("RAYON_NUM_THREADS", n.to_string())
+                    .env("VCAD_TEST_BOARD_IN", &input)
+                    .env("VCAD_TEST_BOARD_OUT", &output)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                (output, child)
+            })
+            .collect();
+        let boards: Vec<String> = routes
+            .into_iter()
+            .map(|(output, child)| {
+                let run = child.wait_with_output().unwrap();
+                let log = String::from_utf8_lossy(&run.stdout);
+                assert!(run.status.success() && log.contains("1 passed"), "{log}");
+                std::fs::read_to_string(&output).unwrap()
+            })
+            .collect();
+        assert!(boards[0].matches("(segment").count() > 54);
+        assert!(boards[0] == boards[1], "1 and 3 threads differ");
+        assert!(boards[0] == boards[2], "1 and 24 threads differ");
+    }
+
     #[test]
     fn missing_declared_pours_names_each_absent_pour() {
         let declared = board().zones;
@@ -4976,7 +5067,7 @@ fn direct_links(
     vcad_ecad_pcb::drc::with_frozen_fills(fills, || {
         let t0 = std::time::Instant::now();
         for (ni, net) in nets.iter().enumerate() {
-            if t0.elapsed() > REPAIR_BUDGET {
+            if vcad_ecad_pcb::router::auto::past_deadline(t0, REPAIR_BUDGET) {
                 progress(format!(
                     "link: {:?} budget spent, {} nets left as they are",
                     REPAIR_BUDGET,
@@ -5017,7 +5108,8 @@ fn direct_links(
             let mut before = vcad_ecad_pcb::drc::analyze_net_continuity(&work, net).islands;
             'pairs: for i in 0..pads.len() {
                 for j in i + 1..pads.len() {
-                    if before <= 1 || t0.elapsed() > REPAIR_BUDGET {
+                    if before <= 1 || vcad_ecad_pcb::router::auto::past_deadline(t0, REPAIR_BUDGET)
+                    {
                         break 'pairs;
                     }
                     let (a, b) = (pads[i].0, pads[j].0);
@@ -5118,7 +5210,7 @@ fn stitch_to_planes(
     vcad_ecad_pcb::drc::with_frozen_fills(fills, || {
         let t0 = std::time::Instant::now();
         for (ni, net) in nets.iter().enumerate() {
-            if t0.elapsed() > REPAIR_BUDGET {
+            if vcad_ecad_pcb::router::auto::past_deadline(t0, REPAIR_BUDGET) {
                 progress(format!(
                     "stitch: {:?} budget spent, {} nets left as they are",
                     REPAIR_BUDGET,
@@ -5181,7 +5273,7 @@ fn stitch_to_planes(
                 let Some(&layer) = layers.iter().find(|l| l.is_copper()) else {
                     continue;
                 };
-                if t0.elapsed() > REPAIR_BUDGET {
+                if vcad_ecad_pcb::router::auto::past_deadline(t0, REPAIR_BUDGET) {
                     break;
                 }
                 if before <= 1 {
