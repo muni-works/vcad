@@ -91,7 +91,7 @@ document.querySelectorAll(".reveal").forEach((el) => revealer.observe(el));
 
 const demoLines = [
   { el: "demoPrompt", text: '"a bracket for this motor. it has to hold 40 newtons."', type: true },
-  { el: "demoL1", html: 'designed · dfm 14 rules <b class="green">✓</b> · fea 40 N → margin <b class="green">2.1×</b>' },
+  { el: "demoL1", html: 'designed · dfm: 14 rules run · fea: 40 N → margin 2.1×' },
   { el: "demoL2", html: 'quote <b style="color:#F5F5F6">$23.40</b> · ships thursday' },
   { el: "demoL3", html: "make it? ⏎" },
 ];
@@ -134,45 +134,6 @@ if (terminal) {
   });
 }
 
-/* ---------- 06 · receipt — the ring closes as you scroll ---------- */
-
-const CIRC = 182.2;
-const ring = $("sealRing");
-const count = $("sealCount");
-const verdict = $("receiptVerdict");
-const checks = [...document.querySelectorAll("#receiptCard [data-check]")];
-const receiptSection = $("receiptSection");
-
-function scrubRing() {
-  if (!ring || !receiptSection) return;
-  const r = receiptSection.getBoundingClientRect();
-  const vh = innerHeight;
-  // 0 when section top hits bottom of viewport, 1 when section center passes 45% of viewport
-  const p = Math.min(1, Math.max(0, (vh - r.top) / (vh * 0.85)));
-  ring.style.strokeDashoffset = String(CIRC * (1 - p));
-  const passed = Math.round(p * checks.length);
-  checks.forEach((c, i) => {
-    c.classList.toggle("pass", i < passed);
-    c.querySelector(".mark").textContent = i < passed ? "✓" : "·";
-  });
-  if (count) count.textContent = `${passed}/${checks.length}`;
-  if (verdict) {
-    verdict.textContent = p >= 1 ? "pass" : "running";
-    verdict.className = p >= 1 ? "green" : "t-dim2";
-  }
-}
-if (receiptSection) {
-  addEventListener("scroll", scrubRing, { passive: true });
-  addEventListener("resize", scrubRing, { passive: true });
-  scrubRing();
-  if (reduced) {
-    ring.style.strokeDashoffset = "0";
-    checks.forEach((c) => { c.classList.add("pass"); c.querySelector(".mark").textContent = "✓"; });
-    if (count) count.textContent = `${checks.length}/${checks.length}`;
-    if (verdict) { verdict.textContent = "pass"; verdict.className = "green"; }
-  }
-}
-
 /* ---------- dimensioned UI — hold alt, the page measures itself ---------- */
 
 let dimBadges = [];
@@ -193,54 +154,6 @@ function setDimensioned(on) {
 addEventListener("keydown", (e) => { if (e.key === "Alt" && !e.repeat) setDimensioned(true); });
 addEventListener("keyup", (e) => { if (e.key === "Alt") setDimensioned(false); });
 addEventListener("blur", () => setDimensioned(false));
-
-/* ---------- hero build loop — model, dimension, chamfer, verify, repeat ---------- */
-
-// set true by the live kernel background; the SVG loop yields the stage
-let engineLive = false;
-document.addEventListener("vcad-engine-live", () => {
-  engineLive = true;
-  document.querySelector(".hero")?.classList.add("engine-live");
-  const vp = $("heroViewport");
-  if (vp) {
-    vp.style.opacity = "0";
-    vp.style.pointerEvents = "none";
-    setTimeout(() => { vp.style.visibility = "hidden"; }, 300);
-  }
-});
-
-const viewport = $("heroViewport");
-const partReceipt = $("partReceipt");
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function buildLoop() {
-  if (!viewport || !partReceipt) return;
-  if (reduced) {
-    viewport.dataset.stage = "4";
-    partReceipt.innerHTML = '<span class="green">✓ dfm · 0 violations</span> · receipt 9f3a…c2';
-    return;
-  }
-  for (;;) {
-    if (engineLive) return;
-    viewport.dataset.stage = "0";
-    partReceipt.innerHTML = '<span class="t-dim2">g1 · tracing…</span>';
-    await wait(120);
-    viewport.dataset.stage = "1";           // edges trace at feed rate
-    await wait(1000);
-    viewport.dataset.stage = "2";           // dimensions land
-    partReceipt.innerHTML = '<span class="t-dim2">checking · 14 rules…</span>';
-    await wait(900);
-    viewport.dataset.stage = "3";           // chamfer proposed (orange = preview)
-    await wait(1400);
-    viewport.dataset.stage = "4";           // ⏎ committed, checks pass
-    partReceipt.innerHTML = '<span class="green">✓ dfm · 0 violations</span> · receipt 9f3a…c2';
-    await wait(3400);
-    viewport.classList.add("resetting");    // sheet cleared, next part
-    await wait(180);
-    viewport.classList.remove("resetting");
-  }
-}
-buildLoop();
 
 /* ---------- hover dims — hovering a card measures it ---------- */
 
@@ -282,7 +195,3 @@ document.querySelectorAll(".gallery figure, .terminal").forEach((el) => {
   else addEventListener("load", idle, { once: true });
   addEventListener("resize", () => { if (!booted) boot(); }, { passive: true });
 })();
-
-/* ---------- title block — real values or honest ones ---------- */
-// Rev is wired at build time; "checked" flips to ✓ ci pass only when CI actually runs.
-// TODO(landing-ci): inject rev from package.json + CI status via vite define.
