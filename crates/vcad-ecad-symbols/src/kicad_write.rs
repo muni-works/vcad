@@ -1249,14 +1249,29 @@ fn merge_overlapping_zones(zones: &[Zone]) -> Vec<Zone> {
             .collect()
     };
     let same_settings = |a: &Zone, b: &Zone| {
-        a.net == b.net
-            && a.layer == b.layer
-            && a.priority == b.priority
-            && Zone {
-                outline: b.outline.clone(),
-                holes: b.holes.clone(),
-                ..a.clone()
-            } == *b
+        // no `..`: a new zone setting has to be added to this comparison
+        let Zone {
+            outline: _,
+            holes: _,
+            net,
+            layer,
+            clearance,
+            min_area,
+            fill_type,
+            thermal_relief,
+            thermal_gap,
+            thermal_spoke_width,
+            priority,
+        } = a;
+        *net == b.net
+            && *layer == b.layer
+            && *clearance == b.clearance
+            && *min_area == b.min_area
+            && *fill_type == b.fill_type
+            && *thermal_relief == b.thermal_relief
+            && *thermal_gap == b.thermal_gap
+            && *thermal_spoke_width == b.thermal_spoke_width
+            && *priority == b.priority
     };
     let polys: Vec<Polygon<f64>> = zones
         .iter()
@@ -3670,6 +3685,35 @@ mod tests {
         assert_eq!(text.matches("\n\t\t(polygon\n").count(), 4);
         let back = parse_kicad_pcb(&text).expect("re-parse");
         assert_eq!(back.zones[0].holes.len(), 1, "cutout lost on re-import");
+    }
+
+    /// One differing setting is enough to keep two overlapping zones apart.
+    #[test]
+    fn zones_with_any_different_setting_stay_separate() {
+        use vcad_ir::ecad::{ThermalReliefStyle, ZoneFillType};
+        let a = sample_pcb().zones[0].clone();
+        assert_eq!(merge_overlapping_zones(&[a.clone(), a.clone()]).len(), 1);
+
+        type Change = fn(&mut Zone);
+        let changes: [(&str, Change); 9] = [
+            ("net", |z| z.net = "VCC".into()),
+            ("layer", |z| z.layer = PcbLayer::FCu),
+            ("clearance", |z| z.clearance += 0.1),
+            ("min_area", |z| z.min_area += 1.0),
+            ("fill_type", |z| z.fill_type = ZoneFillType::Hatched),
+            ("thermal_relief", |z| {
+                z.thermal_relief = ThermalReliefStyle::Direct
+            }),
+            ("thermal_gap", |z| z.thermal_gap = Some(0.4)),
+            ("thermal_spoke_width", |z| z.thermal_spoke_width = Some(0.4)),
+            ("priority", |z| z.priority += 1),
+        ];
+        for (setting, change) in changes {
+            let mut b = a.clone();
+            change(&mut b);
+            let zones = [a.clone(), b];
+            assert_eq!(merge_overlapping_zones(&zones), zones, "{setting}");
+        }
     }
 
     #[test]
