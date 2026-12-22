@@ -518,27 +518,93 @@ jobs:
         run: npm audit --audit-level=moderate || true
 
   # Generated kernel-wasm artifacts have a single writer: wasm-refresh.yml
-  # rebuilds and commits them on main after kernel merges. A feature branch
-  # that commits its own rebuild conflicts with every other branch that did
-  # the same (wasm-pack output is not byte-reproducible), so block them at
-  # the door. PRs lose nothing — the TypeScript job consumes wasm built
-  # from source by the `wasm` job above, never the checked-in copies.
+  # rebuilds them on main after kernel merges. A feature branch that commits
+  # its own rebuild conflicts with every other branch that did the same, so
+  # block them at the door. PRs lose nothing — the TypeScript job consumes
+  # wasm built from source by the `wasm` job above, never the checked-in
+  # copies.
+  #
+  # The one exception is the refresh itself: bot/wasm-refresh in this repo,
+  # never a fork. It passes only if it changes nothing but the four files, its
+  # source commit is on main, main's kernel hasn't changed since, and a clean
+  # rebuild of that commit gives the same bytes.
   wasm-artifact-guard:
     name: No committed WASM artifacts
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
       - name: Fail on artifact changes
+        id: guard
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # Everything the build reads. Same list as in wasm-refresh.yml.
+          INPUTS: crates lib third_party Cargo.toml Cargo.lock packages/kernel-wasm/scripts
         run: |
-          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- \
-               'packages/kernel-wasm/vcad_kernel_wasm*' | grep -q .; then
-            echo "::error::This PR commits generated kernel-wasm artifacts. wasm-refresh.yml maintains them on main after merge — drop the change with: git checkout origin/main -- 'packages/kernel-wasm/vcad_kernel_wasm*' && git commit"
+          fail() { echo "::error::$1"; exit 1; }
+          if git diff --quiet "origin/$BASE_REF...$HEAD_SHA" -- \
+               'packages/kernel-wasm/vcad_kernel_wasm*'; then
+            echo "no generated artifacts committed — ok"
+            exit 0
+          fi
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ] || [ "$HEAD_REF" != bot/wasm-refresh ] || [ "$BASE_REF" != main ]; then
+            fail "This PR commits generated kernel-wasm artifacts. wasm-refresh.yml maintains them on main after merge — drop the change with: git checkout origin/main -- 'packages/kernel-wasm/vcad_kernel_wasm*' && git commit"
+          fi
+
+          trailer() { git log -1 --format="%(trailers:key=$1,valueonly)" "$HEAD_SHA" | head -n 1; }
+          source=$(trailer Wasm-Source)
+          rust=$(trailer Wasm-Rust)
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]] || fail "The refresh commit names no source commit (Wasm-Source)."
+          [[ "$rust" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "The refresh commit names no Rust version (Wasm-Rust)."
+          [ "$(git rev-parse "$HEAD_SHA^@")" = "$source" ] || fail "The refresh must be one commit directly on its source commit $source."
+          git merge-base --is-ancestor "$source" "origin/$BASE_REF" || fail "Source commit $source is not on $BASE_REF."
+          other=$(git diff --name-only "$source" "$HEAD_SHA" | grep -vxE \
+            'packages/kernel-wasm/vcad_kernel_wasm(\.js|\.d\.ts|_bg\.wasm|_bg\.wasm\.d\.ts)' || true)
+          [ -z "$other" ] || fail "The refresh may only change the four generated files, but also changes: $other"
+          git diff --quiet "$source" "origin/$BASE_REF" -- $INPUTS ||
+            fail "Out of date: the kernel on $BASE_REF has changed since $source. Use the next refresh."
+
+          echo "refresh=true" >> "$GITHUB_OUTPUT"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+      # The steps below run for the refresh PR only: the same build as
+      # wasm-refresh.yml, from the source commit, without any cache.
+      - name: Check out the source commit
+        if: steps.guard.outputs.refresh == 'true'
+        env:
+          SOURCE: ${{ steps.guard.outputs.source }}
+        run: git checkout --detach "$SOURCE"
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.guard.outputs.refresh == 'true'
+        with:
+          toolchain: ${{ steps.guard.outputs.rust }}
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v6
+        if: steps.guard.outputs.refresh == 'true'
+        with:
+          node-version: 22
+      - name: Rebuild and compare
+        if: steps.guard.outputs.refresh == 'true'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SOURCE: ${{ steps.guard.outputs.source }}
+        run: |
+          cargo install wasm-pack --locked --version 0.13.1
+          # Remove the checked-in copies, so a build that writes nothing can't pass.
+          rm packages/kernel-wasm/vcad_kernel_wasm*
+          node packages/kernel-wasm/scripts/build.mjs
+          sha256sum packages/kernel-wasm/vcad_kernel_wasm*
+          if ! git diff --exit-code --stat "$HEAD_SHA" -- 'packages/kernel-wasm/vcad_kernel_wasm*'; then
+            echo "::error::The committed files are not what $SOURCE builds to."
             exit 1
           fi
-          echo "no generated artifacts committed — ok"
+          echo "byte-identical to a clean build of $SOURCE"
 
   # Decides whether the macOS job needs to run. A PR that touches no Swift,
   # Rust or build inputs (docs, TS-only) skips it; a skipped job still
@@ -556,9 +622,9 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             # Non-PR runs (push, schedule, dispatch) build Swift, except a
-            # commit that only touches the kernel WASM artifacts: that is
-            # wasm-refresh's bot/wasm-refresh verification, which nothing
-            # Swift links. Without this it waits ~90 min on macos-26 runners
+            # commit that only touches the kernel WASM artifacts: that is a
+            # merged refresh from wasm-refresh.yml, which nothing Swift
+            # links. Without this it waits ~90 min on macos-26 runners
             # that have been cancelling at 15 min with no steps.
             if git rev-parse -q --verify HEAD^ >/dev/null; then
               changed=$(git diff --name-only HEAD^ HEAD)
