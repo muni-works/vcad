@@ -378,7 +378,40 @@ fn convert_pcb(root: &SExpr<'_>) -> Result<(Pcb, Vec<String>), ParseError> {
     for line in infer_rule_areas(&mut pcb) {
         ctx.warn(line);
     }
+    for line in floor_zone_clearances(&mut pcb) {
+        ctx.warn(line);
+    }
     Ok((pcb, ctx.finish()))
+}
+
+/// KiCad fills a zone at the larger of its own clearance and its net class's,
+/// so `(connect_pads (clearance 0))` is an ordinary setting there. vcad's fill
+/// reads only the zone's value, so store the larger one: the clearance of the
+/// zone net's class, else the board's default rule. The other net's class is
+/// not considered here.
+fn floor_zone_clearances(pcb: &mut Pcb) -> Vec<String> {
+    let rules = &pcb.rules;
+    let class_clearance = |net: &str| -> f64 {
+        rules
+            .net_class_assignments
+            .iter()
+            .find(|(_, nets)| nets.iter().any(|n| n == net))
+            .and_then(|(class, _)| rules.class_rules.iter().find(|c| &c.name == class))
+            .map_or(rules.default_rules.clearance, |c| c.clearance)
+    };
+    let mut warnings = Vec::new();
+    for zone in &mut pcb.zones {
+        let floor = class_clearance(&zone.net);
+        if zone.clearance < floor {
+            warnings.push(format!(
+                "zone of net '{}' on {:?}: clearance {} mm is below the net's rule, \
+                 using {floor} mm (KiCad fills at the larger of the two)",
+                zone.net, zone.layer, zone.clearance
+            ));
+            zone.clearance = floor;
+        }
+    }
+    warnings
 }
 
 /// Via floors when the file authors none: the board's own non-micro vias are
@@ -1679,6 +1712,47 @@ mod tests {
         assert_eq!(e.thermal_relief, ThermalReliefStyle::Relief);
         assert!((e.clearance - 0.25).abs() < 1e-9);
         assert_eq!(e.thermal_gap, None);
+    }
+
+    /// KiCad fills at the larger of the zone's clearance and its net's rule;
+    /// vcad's fill reads only the zone, so a smaller value is raised on import.
+    #[test]
+    fn zone_clearance_is_never_below_the_nets_rule() {
+        let zone = |net: u32, name: &str, layer: &str, clearance: &str| {
+            format!(
+                "  (zone (net {net}) (net_name \"{name}\") (layer \"{layer}\")\n    \
+                 (connect_pads (clearance {clearance})) (min_thickness 0.25)\n    \
+                 (polygon (pts (xy 0 0) (xy 40 0) (xy 40 20) (xy 0 20))))\n"
+            )
+        };
+        let zones = [
+            zone(2, "GND", "F.Cu", "0"),
+            zone(2, "GND", "B.Cu", "0.05"),
+            zone(2, "GND", "In1.Cu", "0.5"),
+            zone(1, "SIG", "In2.Cu", "0"),
+        ]
+        .concat();
+        let input = FOUR_LAYER_THT.replace(
+            "  (segment (start 10 10)",
+            &format!(
+                "  (net_class \"Default\" \"\" (clearance 0.2))\n  (net_class \"Power\" \"\" (clearance 0.4) (add_net \"GND\"))\n{zones}  (segment (start 10 10)"
+            ),
+        );
+        let (pcb, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
+        let rule = pcb.rules.default_rules.clearance;
+        let got: Vec<f64> = pcb.zones.iter().map(|z| z.clearance).collect();
+        assert_eq!(got.len(), 4);
+        // GND is in class Power (0.4): 0 and 0.05 come in as 0.4, 0.5 stays
+        assert!((got[0] - 0.4).abs() < 1e-9, "{got:?}");
+        assert!((got[1] - 0.4).abs() < 1e-9, "{got:?}");
+        assert!((got[2] - 0.5).abs() < 1e-9, "{got:?}");
+        // SIG has no class: the board's default rule
+        assert!((got[3] - rule).abs() < 1e-9, "{got:?} vs default {rule}");
+        let raised = warnings
+            .iter()
+            .filter(|w| w.contains("below the net's rule"))
+            .count();
+        assert_eq!(raised, 3, "{warnings:?}");
     }
 
     #[test]

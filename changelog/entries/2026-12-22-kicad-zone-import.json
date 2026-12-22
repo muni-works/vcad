@@ -4,7 +4,7 @@
   "date": "2026-12-22",
   "category": "fix",
   "title": "KiCad import keeps zone priority, clearance and thermals",
-  "summary": "Imported KiCad zones keep their priority, pad connection, clearance and thermal settings instead of vcad's defaults. The pour fill doesn't apply zone priority yet.",
+  "summary": "Imported KiCad zones keep their priority, pad connection, clearance (never below the net's rule) and thermal settings instead of vcad's defaults. The pour fill doesn't apply zone priority yet.",
   "features": ["pcb", "kicad-import"],
   "mcpTools": []
 }
