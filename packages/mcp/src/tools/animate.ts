@@ -36,7 +36,7 @@ import { resolveObservationJoints } from "./joint-order.js";
 import { behavior, type ToolDef, type ToolContext } from "./tool-def.js";
 import { ok, err, type ToolResult } from "./tool-result.js";
 import { rasterize, loadGifenc } from "./record.js";
-import { computeGroupClearance } from "./clearance.js";
+import { clearanceHolds, computeGroupClearance, worseUnder, type Measured } from "./clearance.js";
 import {
   buildGlb,
   eulerXyzDegToQuat,
@@ -165,7 +165,8 @@ export function verifySequenceClearance(
   const worst = specs.map((s) => ({
     label: s.label,
     required_min_mm: s.min_mm,
-    observed_min_mm: Number.POSITIVE_INFINITY,
+    measured: undefined as Measured | undefined,
+    allow_contact: s.allow_contact === true,
     worst_frame_t: 0,
   }));
   const notProven = new Map<string, string>();
@@ -179,25 +180,34 @@ export function verifySequenceClearance(
         engine,
         spec.group_a,
         spec.group_b,
+        undefined,
+        undefined,
+        spec,
       );
       if (!result) {
         notProven.set(spec.label, error ?? "clearance could not be computed");
         continue;
       }
-      if (result.distance_mm < worst[si]!.observed_min_mm) {
-        worst[si]!.observed_min_mm = result.distance_mm;
-        worst[si]!.worst_frame_t = frame.t;
+      const now = { distance: result.distance_mm, intersecting: result.intersecting };
+      const w = worst[si]!;
+      if (!w.measured || worseUnder(spec, now, w.measured)) {
+        w.measured = now;
+        w.worst_frame_t = frame.t;
       }
     }
   }
 
-  const out = worst
-    .filter((w) => Number.isFinite(w.observed_min_mm))
-    .map((w) => ({
-      ...w,
-      observed_min_mm: Math.round(w.observed_min_mm * 1000) / 1000,
-      holds: w.observed_min_mm >= w.required_min_mm,
-    }));
+  const out = worst.flatMap(({ measured, allow_contact, ...w }) =>
+    measured
+      ? [{
+          label: w.label,
+          required_min_mm: w.required_min_mm,
+          observed_min_mm: Math.round(measured.distance * 1000) / 1000,
+          worst_frame_t: w.worst_frame_t,
+          holds: clearanceHolds(measured.distance, w.required_min_mm, allow_contact, measured.intersecting),
+        }]
+      : [],
+  );
   return {
     frames_checked: sampled.length,
     specs: out,

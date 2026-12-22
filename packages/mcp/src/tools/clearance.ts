@@ -109,6 +109,29 @@ export function clearanceHolds(
   );
 }
 
+export type Measured = { distance: number; intersecting: boolean };
+const asMeasured = (r: GroupClearance): Measured => ({ distance: r.distance_mm, intersecting: r.intersecting });
+
+/** What a spec asks of each part pair at each pose. */
+export interface ClearanceRule {
+  min_mm: number;
+  allow_contact?: boolean;
+}
+
+/**
+ * Is measurement `a` worse than `b` under `rule`? One that breaks the rule is
+ * worse than any that meets it: with `allow_contact` a pair that touches is
+ * fine, and must not hide one that is too close without touching.
+ */
+export function worseUnder(rule: ClearanceRule | undefined, a: Measured, b: Measured): boolean {
+  if (rule) {
+    const holds = (r: Measured) =>
+      clearanceHolds(round6(r.distance), rule.min_mm, rule.allow_contact === true, r.intersecting);
+    if (holds(a) !== holds(b)) return holds(b);
+  }
+  return worseThan(a, b);
+}
+
 export const checkClearanceSchema = {
   type: "object" as const,
   properties: {
@@ -264,6 +287,7 @@ export function computeGroupClearance(
   groupB: string[],
   sweep?: JointSweep[],
   memo?: ClearanceMemo,
+  rule?: ClearanceRule,
 ): { result?: GroupClearance; error?: string } {
   if (groupA.length === 0 || groupB.length === 0) {
     return { error: "Both `group_a` and `group_b` need at least one part id." };
@@ -289,6 +313,7 @@ export function computeGroupClearance(
       groupB,
       memo?.pairs,
       staticPartIds(base),
+      rule,
     );
   }
 
@@ -312,6 +337,9 @@ export function computeGroupClearance(
       placeParts(base, transforms[i]),
       groupA,
       groupB,
+      undefined,
+      undefined,
+      rule,
     );
     if (error || !result) return { error };
     if (keepSamples) {
@@ -323,10 +351,7 @@ export function computeGroupClearance(
     }
     if (
       !worst ||
-      worseThan(
-        { distance: result.distance_mm, intersecting: result.intersecting },
-        { distance: worst.result.distance_mm, intersecting: worst.result.intersecting },
-      )
+      worseUnder(rule, asMeasured(result), asMeasured(worst.result))
     ) {
       worst = { result, pose: poses[i] };
     }
@@ -352,6 +377,7 @@ function measureGroups(
   groupB: string[],
   pairCache?: Map<string, MeasuredClearance>,
   refinable?: Set<string>,
+  rule?: ClearanceRule,
 ): { result?: GroupClearance; error?: string } {
   const a = resolveGroup(doc, candidates, groupA);
   const b = resolveGroup(doc, candidates, groupB);
@@ -399,7 +425,7 @@ function measureGroups(
   }
   const pairs = measured.length;
   for (const m of measured) {
-    if (!worst || worseThan(m.r, worst.r)) worst = m;
+    if (!worst || worseUnder(rule, m.r, worst.r)) worst = m;
   }
   if (!worst) {
     return { error: "No measurable part pairs (all resolved parts have empty meshes)." };
@@ -741,7 +767,10 @@ export async function checkClearance(args: Record<string, unknown>, engine: Engi
   }
   if (maxMm !== undefined && maxMm <= minMm) return err("`max_mm` must exceed `min_mm`.");
 
-  const { result, error } = computeGroupClearance(doc, engine, groupA, groupB, sweep);
+  const { result, error } = computeGroupClearance(doc, engine, groupA, groupB, sweep, undefined, {
+    min_mm: minMm,
+    allow_contact: allowContact,
+  });
   if (error || !result) return err(error ?? "Clearance could not be computed.");
 
   let fitGap: number | undefined;
@@ -1052,6 +1081,7 @@ export function clearanceReceiptClaims(doc: Document, engine: Engine | undefined
       spec.group_b,
       spec.sweep,
       memo,
+      spec,
     );
     if (error || !result) {
       return {
@@ -1185,6 +1215,7 @@ export function verifyClearanceClaims(
       stored.group_b,
       stored.sweep,
       memo,
+      { min_mm: stored.required_mm, allow_contact: stored.allow_contact },
     );
     if (error || !result) {
       checks.push({
