@@ -467,6 +467,9 @@ enum Commands {
     /// stripped of all routing, because absolute zero is not achievable on an
     /// imported fixture. If the loop does not converge, the offenders are
     /// reported, no fabrication files are written, and the exit code is 1.
+    ///
+    /// Unlike `vcad route`, fab-prep doesn't protect hand-laid copper yet: it
+    /// can still remove or re-route it.
     FabPrep {
         /// Routed board (.pcb.json)
         input: PathBuf,
@@ -1858,6 +1861,10 @@ fn route_file(
         .pcb
         .clone()
         .ok_or_else(|| anyhow::anyhow!("{} has no board (EcadBoard)", input.display()))?;
+    // the copper the source itself lays is never deleted, moved, shortened or
+    // resized below: the clean-up reports what it objects to instead
+    vcad_ecad_pcb::input_copper::mark_input(&mut pcb);
+    let mut input_notes = vcad_ecad_pcb::drc::input_copper_in_keepouts(&pcb);
     if let Some(spec) = fanout {
         // before everything else: the via-in-pad pad growth, the pour
         // bookkeeping, the escape's skips and the written board all see it
@@ -1987,7 +1994,7 @@ fn route_file(
         let manual: Vec<&vcad_ir::ecad::Via> = route_pcb
             .vias
             .iter()
-            .filter(|v| matches!(v.source, Some(CopperSource::Manual)))
+            .filter(|v| CopperSource::is_fixed(v.source))
             .collect::<Vec<_>>()
             .into_iter()
             .collect();
@@ -2146,9 +2153,18 @@ fn route_file(
             stamp_board(&vcad_ecad_symbols::write_kicad_pcb_for_project(&pcb)),
         )?;
     }
+    // the router's own leftovers: copper islands reaching no pad (spur
+    // pruning is left out: it cut live links in multi-hop routes). Judged
+    // with every pour in place: a via joining two pours of its net is not
+    // dead copper, even when the pours are outer ones (below).
+    let (dt, dv, kept) = vcad_ecad_pcb::drc::prune_dangling_copper_noting_input(&mut pcb);
+    if dt + dv > 0 {
+        println!("pruned dead copper: {dt} traces, {dv} vias");
+    }
+    input_notes.extend(kept);
     // Outer-layer pours are reinforcement the router ignored; KiCad's fill
     // carves overlapping ones and drops islands, so they can't be counted on
-    // to connect anything. Judge the clean-up below without them.
+    // to connect anything. Judge whether nets are connected without them.
     let outer_zones: Vec<_> = pcb
         .zones
         .iter()
@@ -2166,12 +2182,6 @@ fn route_file(
             vcad_ir::ecad::PcbLayer::FCu | vcad_ir::ecad::PcbLayer::BCu
         )
     });
-    // the router's own leftovers: copper islands reaching no pad (spur
-    // pruning is left out: it cut live links in multi-hop routes)
-    let (dt, dv) = vcad_ecad_pcb::drc::prune_dangling_copper(&mut pcb);
-    if dt + dv > 0 {
-        println!("pruned dead copper: {dt} traces, {dv} vias");
-    }
     let anchored = anchor_track_ends(&mut pcb);
     if anchored > 0 {
         println!("anchored {anchored} track ends into their pads");
@@ -2219,7 +2229,7 @@ fn route_file(
             let keep = |n: &str| !ripped.iter().any(|r| r.as_str() == n);
             // copper laid by hand (EcadVia / EcadTrace: a BGA's microvia fanout) is
             // never ripped - the second pass routes to it like the first
-            let manual = |s: &Option<CopperSource>| matches!(s, Some(CopperSource::Manual));
+            let manual = |s: &Option<CopperSource>| CopperSource::is_fixed(*s);
             again.traces = pcb
                 .traces
                 .iter()
@@ -2312,7 +2322,7 @@ fn route_file(
     }
     pcb.traces.extend(st);
     pcb.vias.extend(sv);
-    dedupe_copper(&mut pcb);
+    input_notes.extend(dedupe_copper(&mut pcb));
     // KiCad joins a track only where its end lies on copper; land the ends
     // whose copper merely grazes their target (a tangent T, a custom pad's
     // bounding box) before the leaf trim judges them.
@@ -2327,11 +2337,15 @@ fn route_file(
             q.x, q.y
         );
     }
-    let (lt, lv) = trim_leaf_copper(&mut pcb);
+    input_notes.extend(land.kept_input);
+    // the leaf trim judges with every pour back in place: an end or a via on a
+    // pour of its net is not a leaf
+    pcb.zones.extend(outer_zones);
+    let (lt, lv, kept) = trim_leaf_copper(&mut pcb);
     if lt + lv > 0 {
         println!("trimmed leaf copper: {lt} traces, {lv} vias");
     }
-    pcb.zones.extend(outer_zones);
+    input_notes.extend(kept);
     // Router vias one dielectric deep from an outer layer are microvias: the
     // maze cleared them at the microvia size, so write them at it.
     if let Some((md, mdrill)) = microvia {
@@ -2346,6 +2360,16 @@ fn route_file(
         for v in pcb.vias.iter_mut() {
             if let (Some(a), Some(b)) = (idx(v.start_layer), idx(v.end_layer)) {
                 if vcad_ecad_pcb::router::maze::is_microvia_span(&copper, a, b) {
+                    if vcad_ecad_pcb::input_copper::is_input(v.source) {
+                        if (v.diameter - md).abs() > 1e-9 || (v.drill - mdrill).abs() > 1e-9 {
+                            input_notes.push(vcad_ecad_pcb::input_copper::InputNote::via(
+                                "microvia resize",
+                                v,
+                                format!("would resize it to {md} mm / {mdrill} mm drill"),
+                            ));
+                        }
+                        continue;
+                    }
                     v.diameter = md;
                     v.drill = mdrill;
                 }
@@ -2357,6 +2381,12 @@ fn route_file(
     }
     for m in missing_declared_pours(&declared_pours, &pcb.zones) {
         eprintln!("warning: declared {m} is missing from the routed board");
+    }
+    for n in &input_notes {
+        eprintln!("warning: {n}");
+    }
+    if let Some(s) = vcad_ecad_pcb::input_copper::summary(&input_notes) {
+        eprintln!("warning: {s}");
     }
     std::fs::write(
         output,
@@ -4893,6 +4923,74 @@ mod tests {
         assert_eq!(joint.state, 45.0);
     }
 
+    /// Hand-laid copper the board source carries comes out of `vcad route`
+    /// exactly as drawn: no via joining only two outer pours is pruned, no
+    /// stub with a free end is trimmed, no source via is resized under
+    /// `--microvia`, no duplicate is dropped, and no stub is added on top of
+    /// an end that already lies on its pad.
+    #[test]
+    fn route_keeps_every_piece_of_source_copper() {
+        let src = vcad_ecad_symbols::kicad_pcb::parse_kicad_pcb(include_str!(
+            "../testdata/hand_copper.kicad_pcb"
+        ))
+        .unwrap();
+        // a keepout over the two vias that join only the outer pours: the
+        // source asks for them there, so they stay (and are reported)
+        let mut src = src;
+        src.keepouts.push(vcad_ir::ecad::Keepout {
+            outline: vec![
+                vcad_ir::Vec2::new(9.0, 6.0),
+                vcad_ir::Vec2::new(15.0, 6.0),
+                vcad_ir::Vec2::new(15.0, 8.0),
+                vcad_ir::Vec2::new(9.0, 8.0),
+            ],
+            layers: vec![vcad_ir::ecad::PcbLayer::FCu, vcad_ir::ecad::PcbLayer::BCu],
+            no_tracks: false,
+            no_vias: true,
+            no_pour: false,
+            no_components: false,
+        });
+        let mut doc = Document::new();
+        doc.pcb = Some(src.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("hand.vcad");
+        let output = dir.path().join("hand.kicad_pcb");
+        std::fs::write(&input, doc.to_json().unwrap()).unwrap();
+        route_file(
+            &input,
+            &output,
+            None,
+            &[],
+            false,
+            false,
+            Some("0.25,0.10"),
+            true,
+            1.0,
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let routed = vcad_ecad_symbols::kicad_pcb::parse_kicad_pcb(
+            &std::fs::read_to_string(&output).unwrap(),
+        )
+        .unwrap();
+        let report = vcad_ecad_pcb::input_copper::compare_hand_copper(&src, &routed);
+        assert!(
+            report.source_intact(),
+            "source copper changed: traces {:?}, vias {:?}",
+            report.changed_traces,
+            report.changed_vias
+        );
+        assert!(
+            report.added_traces.is_empty() && report.added_vias.is_empty(),
+            "copper added on nets the source already connects: traces {:?}, vias {:?}",
+            report.added_traces,
+            report.added_vias
+        );
+    }
+
     fn cube_doc() -> Document {
         let mut doc = Document::new();
         doc.nodes.insert(
@@ -4982,10 +5080,21 @@ fn anchor_track_ends(pcb: &mut vcad_ir::ecad::Pcb) -> usize {
             if hits.clone().any(|((inside, _), _)| inside) {
                 continue;
             }
+            // a source end that lies on its pad (edge included) is joined as
+            // the source drew it: no stub on top
+            if vcad_ecad_pcb::input_copper::is_input(t.source)
+                && pads
+                    .iter()
+                    .filter(|p| p.0 == t.net && p.1.contains(&t.layer))
+                    .any(|p| test(q, p.2, p.3, p.4, p.5, 1e-6).1)
+            {
+                continue;
+            }
             if let Some((_, c)) = hits.find(|((_, touch), _)| *touch) {
                 let mut seg = t.clone();
                 seg.start = q;
                 seg.end = c;
+                seg.source = Some(vcad_ir::ecad::CopperSource::Autoroute);
                 extra.push(seg);
             }
         }
@@ -5477,7 +5586,11 @@ fn dangling_ends(
 /// that reach copper of their net on fewer than two layers, repeatedly. A
 /// trace on a layer its net pours is never free (the pour picks it up). A net
 /// whose continuity would get worse keeps its copper.
-fn trim_leaf_copper(pcb: &mut vcad_ir::ecad::Pcb) -> (usize, usize) {
+fn trim_leaf_copper(
+    pcb: &mut vcad_ir::ecad::Pcb,
+) -> (usize, usize, Vec<vcad_ecad_pcb::input_copper::InputNote>) {
+    use vcad_ecad_pcb::input_copper::{is_input, InputNote};
+    let mut notes: Vec<InputNote> = Vec::new();
     let near = |a: vcad_ir::Vec2, b: vcad_ir::Vec2, r: f64| (a.x - b.x).hypot(a.y - b.y) < r;
     let poured: std::collections::BTreeSet<(String, vcad_ir::ecad::PcbLayer)> =
         pcb.zones.iter().map(|z| (z.net.clone(), z.layer)).collect();
@@ -5495,11 +5608,24 @@ fn trim_leaf_copper(pcb: &mut vcad_ir::ecad::Pcb) -> (usize, usize) {
             .collect();
         let t0 = pcb.traces.len();
         pcb.traces.retain(|t| {
-            !free.iter().any(|e| {
+            let leaf = free.iter().any(|e| {
                 e.1 == t.net
                     && e.2 == t.layer
                     && (near(e.0, t.start, 1e-3) || near(e.0, t.end, 1e-3))
-            })
+            });
+            // input copper stays; say once that it has a free end
+            if leaf && is_input(t.source) {
+                let n = InputNote::trace(
+                    "trim",
+                    t,
+                    "would remove it: it has an end on no copper of its net",
+                );
+                if !notes.contains(&n) {
+                    notes.push(n);
+                }
+                return true;
+            }
+            !leaf
         });
         let dt = t0 - pcb.traces.len();
         // vias: layers on which the via meets its net's copper
@@ -5528,10 +5654,6 @@ fn trim_leaf_copper(pcb: &mut vcad_ir::ecad::Pcb) -> (usize, usize) {
             .collect();
         let idx = |l: vcad_ir::ecad::PcbLayer| copper.iter().position(|&c| c == l);
         pcb.vias.retain(|v| {
-            // hand-laid copper (a BGA's fanout) stays whether or not it was used
-            if matches!(v.source, Some(vcad_ir::ecad::CopperSource::Manual)) {
-                return true;
-            }
             let mut layers: std::collections::BTreeSet<vcad_ir::ecad::PcbLayer> = traces
                 .iter()
                 .filter(|t| {
@@ -5569,7 +5691,22 @@ fn trim_leaf_copper(pcb: &mut vcad_ir::ecad::Pcb) -> (usize, usize) {
                     layers.extend(&copper[lo..=hi]);
                 }
             }
-            layers.len() >= 2
+            if layers.len() >= 2 {
+                return true;
+            }
+            // hand-laid or source copper (a BGA's fanout) stays whether or not it
+            // was used; say once that source copper reaches too few layers
+            if is_input(v.source) {
+                let n = InputNote::via(
+                    "trim",
+                    v,
+                    "would remove it: it meets its net on fewer than two layers",
+                );
+                if !notes.contains(&n) {
+                    notes.push(n);
+                }
+            }
+            vcad_ir::ecad::CopperSource::is_fixed(v.source)
         });
         let dv = v0 - pcb.vias.len();
         nt += dt;
@@ -5597,7 +5734,7 @@ fn trim_leaf_copper(pcb: &mut vcad_ir::ecad::Pcb) -> (usize, usize) {
                 .extend(orig.vias.iter().filter(|v| v.net == n).cloned());
         }
     }
-    (nt, nv)
+    (nt, nv, notes)
 }
 
 /// Even-odd point-in-polygon test.
@@ -5626,29 +5763,50 @@ fn seg_dist(p: vcad_ir::Vec2, a: vcad_ir::Vec2, b: vcad_ir::Vec2) -> f64 {
 }
 
 /// Drop exact duplicate traces and vias (clean-up passes can re-add a stub).
-fn dedupe_copper(pcb: &mut vcad_ir::ecad::Pcb) {
+/// Input copper is never dropped: a router copy of it goes instead, and a
+/// duplicate within the input itself stays and is noted.
+fn dedupe_copper(pcb: &mut vcad_ir::ecad::Pcb) -> Vec<vcad_ecad_pcb::input_copper::InputNote> {
+    use vcad_ecad_pcb::input_copper::{is_input, InputNote};
     let key = |p: vcad_ir::Vec2| ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64);
-    let mut seen = std::collections::BTreeSet::new();
-    pcb.traces.retain(|t| {
+    let tkey = |t: &vcad_ir::ecad::Trace| {
         let (a, b) = (key(t.start), key(t.end));
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        seen.insert((
+        (
             t.net.clone(),
             format!("{:?}", t.layer),
             a,
             b,
             (t.width * 1e4).round() as i64,
-        ))
-    });
-    let mut seen = std::collections::BTreeSet::new();
+        )
+    };
     // a via's span is part of its identity: an HDI stack is two or more vias
     // at one point (F-In1 + In1-In3), and keying on position alone kept the
     // first and dropped the rest - the stack's lower hop vanished
-    pcb.vias.retain(|v| {
-        seen.insert((
+    let vkey = |v: &vcad_ir::ecad::Via| {
+        (
             v.net.clone(),
             key(v.position),
             format!("{:?}{:?}", v.start_layer, v.end_layer),
-        ))
-    });
+        )
+    };
+    let mut notes = Vec::new();
+    const WHY: &str = "would remove it as an exact duplicate";
+    // input copies claim their keys first, so a router copy is the one dropped
+    let mut seen = std::collections::BTreeSet::new();
+    for t in pcb.traces.iter().filter(|t| is_input(t.source)) {
+        if !seen.insert(tkey(t)) {
+            notes.push(InputNote::trace("dedupe", t, WHY));
+        }
+    }
+    pcb.traces
+        .retain(|t| is_input(t.source) || seen.insert(tkey(t)));
+    let mut seen = std::collections::BTreeSet::new();
+    for v in pcb.vias.iter().filter(|v| is_input(v.source)) {
+        if !seen.insert(vkey(v)) {
+            notes.push(InputNote::via("dedupe", v, WHY));
+        }
+    }
+    pcb.vias
+        .retain(|v| is_input(v.source) || seen.insert(vkey(v)));
+    notes
 }

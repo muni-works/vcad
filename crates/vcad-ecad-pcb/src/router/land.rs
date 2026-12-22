@@ -37,6 +37,9 @@ pub struct LandReport {
     /// that runs over another of its net mid-span and stops short of
     /// anything is joined only at the crossing, which KiCad does not count.
     pub trimmed: usize,
+    /// Input-copper ends it would have trimmed back, and kept
+    /// ([`crate::input_copper`]).
+    pub kept_input: Vec<crate::input_copper::InputNote>,
 }
 
 fn dist(a: Vec2, b: Vec2) -> f64 {
@@ -282,6 +285,16 @@ pub fn land_trace_ends(pcb: &mut Pcb, obstacles: &Pcb) -> LandReport {
                     .filter(|&p| p > ON_EPS && p < 1.0 - ON_EPS)
                     .min_by(|a, b| a.total_cmp(b));
                 if let Some(p) = cut {
+                    if crate::input_copper::is_input(t.source) {
+                        report
+                            .kept_input
+                            .push(crate::input_copper::InputNote::trace(
+                                "land",
+                                &t,
+                                "would trim it back to where it crosses its net's copper",
+                            ));
+                        continue;
+                    }
                     let x = Vec2::new(q.x + (far.x - q.x) * p, q.y + (far.y - q.y) * p);
                     trims.push((ti, is_end, x));
                 }
@@ -309,7 +322,12 @@ pub fn land_trace_ends(pcb: &mut Pcb, obstacles: &Pcb) -> LandReport {
                         width: t.width,
                         layer: t.layer,
                         net: t.net.clone(),
-                        source: t.source,
+                        // a stub is ours even when it lands input copper
+                        source: if crate::input_copper::is_input(t.source) {
+                            Some(vcad_ir::ecad::CopperSource::Autoroute)
+                        } else {
+                            t.source
+                        },
                     });
                 }
                 None => report.stranded.push((q, t.net.clone(), t.layer)),
@@ -504,6 +522,28 @@ mod tests {
         assert_eq!(stem.start, Vec2::new(20.9, 51.85));
         assert!((stem.end.x - 20.9).abs() < 1e-9 && (stem.end.y - 53.803125).abs() < 1e-9);
         assert!(end_on_copper(&pcb, 1, stem.end, PcbLayer::FCu, "QSPI_SS"));
+    }
+
+    /// The same overshoot drawn by the board source is kept as drawn, and noted.
+    #[test]
+    fn an_input_dead_end_is_kept_and_noted() {
+        let mut pcb = board();
+        pcb.traces
+            .push(trace((18.037651, 53.803125), (24.337651, 53.803125), "SIG"));
+        let mut stem = trace((20.9, 51.85), (20.9, 54.01), "SIG");
+        stem.source = Some(vcad_ir::ecad::CopperSource::Input);
+        pcb.traces.push(stem.clone());
+        pcb.traces
+            .push(trace((18.037651, 53.803125), (18.037651, 50.0), "SIG"));
+        pcb.traces
+            .push(trace((24.337651, 53.803125), (24.337651, 50.0), "SIG"));
+        pcb.traces.push(trace((20.9, 51.85), (20.9, 48.0), "SIG"));
+        let obstacles = pcb.clone();
+        let r = land_trace_ends(&mut pcb, &obstacles);
+        assert_eq!(r.trimmed, 0, "{r:?}");
+        assert_eq!(pcb.traces[1], stem);
+        assert_eq!(r.kept_input.len(), 1);
+        assert_eq!(r.kept_input[0].step, "land");
     }
 
     /// hart's PACK_NEG: an end 0.0147 mm outside a 10 mm round THT pad lands

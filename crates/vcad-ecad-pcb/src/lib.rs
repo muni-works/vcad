@@ -22,6 +22,7 @@ pub mod dfm;
 pub mod drc;
 pub mod geometry;
 pub mod impedance;
+pub mod input_copper;
 pub mod pour_synth;
 pub mod ratsnest;
 pub mod router;
