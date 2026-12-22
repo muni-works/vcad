@@ -33,6 +33,10 @@ pub struct LandReport {
     /// Ends that touch same-net copper without landing on it, and that no
     /// clearance-legal stub could land: `(end, net, layer)`.
     pub stranded: Vec<(Vec2, String, PcbLayer)>,
+    /// Dead ends trimmed back to where they cross same-net copper: a track
+    /// that runs over another of its net mid-span and stops short of
+    /// anything is joined only at the crossing, which KiCad does not count.
+    pub trimmed: usize,
 }
 
 fn dist(a: Vec2, b: Vec2) -> f64 {
@@ -47,6 +51,23 @@ fn closest_on_segment(p: Vec2, a: Vec2, b: Vec2) -> Vec2 {
     }
     let u = (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / len2).clamp(0.0, 1.0);
     Vec2::new(a.x + ab.x * u, a.y + ab.y * u)
+}
+
+/// Where segment `a`–`b` crosses segment `c`–`d`, as the parameter along
+/// `a`–`b` (0..=1), or `None` if they do not cross (parallel included).
+fn crossing(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<f64> {
+    let (r, s) = (
+        Vec2::new(b.x - a.x, b.y - a.y),
+        Vec2::new(d.x - c.x, d.y - c.y),
+    );
+    let den = r.x * s.y - r.y * s.x;
+    if den.abs() <= f64::EPSILON {
+        return None;
+    }
+    let (qx, qy) = (c.x - a.x, c.y - a.y);
+    let t = (qx * s.y - qy * s.x) / den;
+    let u = (qx * r.y - qy * r.x) / den;
+    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
 }
 
 /// `q` in the pad's own frame (origin at the pad anchor, axes along the pad).
@@ -93,9 +114,35 @@ fn pad_landing(fp: &Footprint, pad: &Pad, q: Vec2) -> Vec2 {
             );
             Vec2::new(l.x.clamp(-hw, hw), l.y.clamp(-hh, hh))
         }
-        // The anchor is always copper; the rest of a custom or round pad's
-        // outline is not worth chasing for a stub that stays on the pad.
-        _ => return c,
+        // round pads: the nearest point of the disc / stadium, pulled in
+        PadShape::Circle { diameter } => {
+            let r = (diameter / 2.0 - inset).max(0.0);
+            let n = l.x.hypot(l.y);
+            if n <= r {
+                l
+            } else {
+                Vec2::new(l.x * r / n, l.y * r / n)
+            }
+        }
+        PadShape::Oval { width, height } => {
+            let (hw, hh) = (width / 2.0, height / 2.0);
+            let (r, core) = if hw >= hh {
+                (hh, Vec2::new(hw - hh, 0.0))
+            } else {
+                (hw, Vec2::new(0.0, hh - hw))
+            };
+            let k = closest_on_segment(l, Vec2::new(-core.x, -core.y), core);
+            let (dx, dy) = (l.x - k.x, l.y - k.y);
+            let (n, r) = (dx.hypot(dy), (r - inset).max(0.0));
+            if n <= r {
+                l
+            } else {
+                Vec2::new(k.x + dx * r / n, k.y + dy * r / n)
+            }
+        }
+        // A custom pad's anchor is always copper; its outline is only known
+        // as a hull, so land on the anchor.
+        PadShape::Custom { .. } => return c,
     };
     let (s, co) = rot.sin_cos();
     Vec2::new(
@@ -189,9 +236,11 @@ pub fn land_trace_ends(pcb: &mut Pcb, obstacles: &Pcb) -> LandReport {
     let mut added: Vec<Trace> = Vec::new();
     // stubs placed this pass, which the session above has not seen
     let mut placed: Vec<(CopperGeom, PcbLayer, String)> = Vec::new();
+    // (trace, which end: false = start, new end point)
+    let mut trims: Vec<(usize, bool, Vec2)> = Vec::new();
     for ti in 0..pcb.traces.len() {
         let t = pcb.traces[ti].clone();
-        for q in [t.start, t.end] {
+        for (is_end, q) in [(false, t.start), (true, t.end)] {
             if end_on_copper(pcb, ti, q, t.layer, &t.net)
                 || added
                     .iter()
@@ -201,7 +250,28 @@ pub fn land_trace_ends(pcb: &mut Pcb, obstacles: &Pcb) -> LandReport {
             }
             let targets = landings(pcb, ti, q);
             if targets.is_empty() {
-                // touches nothing of its net: a real dead end, not a near miss
+                // Touches nothing of its net. If the track crosses same-net
+                // copper on the way, it is joined only there, mid-span, which
+                // KiCad does not count: end it at the nearest such crossing.
+                // Trimming only removes copper, so no clearance can break.
+                // Only when the other end is anchored: a track free at both
+                // ends is not a near miss, and trimming it could collapse it.
+                let far = if is_end { t.start } else { t.end };
+                if !end_on_copper(pcb, ti, far, t.layer, &t.net) {
+                    continue;
+                }
+                let cut = pcb
+                    .traces
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, u)| *j != ti && u.net == t.net && u.layer == t.layer)
+                    .filter_map(|(_, u)| crossing(q, far, u.start, u.end))
+                    .filter(|&p| p > ON_EPS && p < 1.0 - ON_EPS)
+                    .min_by(|a, b| a.total_cmp(b));
+                if let Some(p) = cut {
+                    let x = Vec2::new(q.x + (far.x - q.x) * p, q.y + (far.y - q.y) * p);
+                    trims.push((ti, is_end, x));
+                }
                 continue;
             }
             let clr = session.clearance_for(&t.net);
@@ -234,6 +304,15 @@ pub fn land_trace_ends(pcb: &mut Pcb, obstacles: &Pcb) -> LandReport {
         }
     }
     report.landed = added.len();
+    report.trimmed = trims.len();
+    for (ti, is_end, x) in trims {
+        let t = &mut pcb.traces[ti];
+        if is_end {
+            t.end = x;
+        } else {
+            t.start = x;
+        }
+    }
     pcb.traces.extend(added);
     report
 }
@@ -382,6 +461,85 @@ mod tests {
             stub.end,
             PcbLayer::FCu,
             "MID"
+        ));
+    }
+
+    /// hart's QSPI_SS: a track crosses a same-net track mid-span and dead-ends
+    /// 0.16 mm past it. KiCad does not join a mid-span crossing, so the
+    /// overshoot is trimmed and the end lands on the crossing.
+    #[test]
+    fn dead_end_past_a_crossing_is_trimmed_to_it() {
+        let mut pcb = board();
+        pcb.traces.push(trace(
+            (18.037651, 53.803125),
+            (24.337651, 53.803125),
+            "QSPI_SS",
+        ));
+        pcb.traces
+            .push(trace((20.9, 51.85), (20.9, 54.01), "QSPI_SS"));
+        // the rest of the net, so only the stem's far end is a dead end
+        pcb.traces
+            .push(trace((18.037651, 53.803125), (18.037651, 50.0), "QSPI_SS"));
+        pcb.traces
+            .push(trace((24.337651, 53.803125), (24.337651, 50.0), "QSPI_SS"));
+        pcb.traces
+            .push(trace((20.9, 51.85), (20.9, 48.0), "QSPI_SS"));
+        let obstacles = pcb.clone();
+        let r = land_trace_ends(&mut pcb, &obstacles);
+        assert_eq!(r.trimmed, 1, "{r:?}");
+        let stem = &pcb.traces[1];
+        assert_eq!(stem.start, Vec2::new(20.9, 51.85));
+        assert!((stem.end.x - 20.9).abs() < 1e-9 && (stem.end.y - 53.803125).abs() < 1e-9);
+        assert!(end_on_copper(&pcb, 1, stem.end, PcbLayer::FCu, "QSPI_SS"));
+    }
+
+    /// hart's PACK_NEG: an end 0.0147 mm outside a 10 mm round THT pad lands
+    /// on the nearest point of the disc, not a 5 mm stub to its centre.
+    #[test]
+    fn end_just_outside_a_round_pad_lands_on_its_rim() {
+        let mut pcb = board();
+        let pad = Pad {
+            number: "2".into(),
+            pad_type: PadType::THT,
+            shape: PadShape::Circle { diameter: 10.0 },
+            position: Vec2::new(0.0, 0.0),
+            rotation: 0.0,
+            layers: vec![PcbLayer::FCu, PcbLayer::BCu],
+            drill: None,
+            net: Some("PACK_NEG".into()),
+        };
+        pcb.footprints.push(Footprint {
+            reference: "J5".into(),
+            value: String::new(),
+            footprint_name: "lug".into(),
+            position: Vec2::new(104.0, 41.0),
+            rotation: 0.0,
+            front: true,
+            pads: vec![pad],
+            graphics: vec![],
+            model_3d: None,
+            properties: Default::default(),
+        });
+        // on the ray from the pad centre, 5.0147 mm out
+        let dir = Vec2::new(102.14 - 104.0, 36.343 - 41.0);
+        let n = dir.x.hypot(dir.y);
+        let q = Vec2::new(104.0 + dir.x / n * 5.0147, 41.0 + dir.y / n * 5.0147);
+        pcb.traces
+            .push(trace((q.x - 3.0, q.y), (q.x, q.y), "PACK_NEG"));
+        let obstacles = pcb.clone();
+        let r = land_trace_ends(&mut pcb, &obstacles);
+        assert_eq!(r.landed, 1, "{r:?}");
+        let stub = pcb.traces.last().unwrap();
+        assert!(
+            dist(stub.start, stub.end) < 0.02,
+            "short stub, not to the centre: {stub:?}"
+        );
+        assert!(end_on_copper(
+            &pcb,
+            pcb.traces.len() - 1,
+            stub.end,
+            PcbLayer::FCu,
+            "PACK_NEG"
         ));
     }
 
