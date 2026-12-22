@@ -10,7 +10,7 @@ failure to hide: the 2D slice states its omissions (curvature, radial
 end fringing, linear steel, statics), and the acceptance bands below are
 sized by those omissions, not by optimism.
 
-Hardware: the fabricated stack of `examples/pcb-motor` (stator-v3 board,
+Hardware, not made yet: the stack designed in `examples/pcb-motor` (stator-v3 board,
 Y30 Ø15×3 discs on the 2.7 mm steel discs, 1.0 mm air gap, 608-ZZ
 bearings).
 

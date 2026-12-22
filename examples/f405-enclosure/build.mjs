@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 /**
- * F405 flight controller, co-verified inside its 3D-printable case.
+ * F405 flight controller board, fit-checked against its 3D-printable case.
  *
- * The end-to-end showcase for vcad's cross-domain verification axis: it builds
+ * The end-to-end showcase for vcad's cross-domain verification axis: it models
  * the board (PCB engine) AND the case (BRep kernel) in one process, then
  * cross-checks them — board fits, components clear the lid, mounting holes land
- * on the standoffs, the USB-C port lines up with the wall cutout — and ships
- * fab outputs for both domains: Gerbers for the board, STL/GLB for the case.
+ * on the standoffs, the USB-C port lines up with the wall cutout — and writes
+ * files for both domains: Gerbers for the board, STL/GLB for the case.
+ *
+ * The board is placed but not routed: the USB-C footprint's pads get no net, so
+ * route_nets has nothing to connect.
  *
  * Run from the repo root after building the workspace:
  *   npm run build --workspaces
@@ -146,10 +149,11 @@ async function main() {
   addMountingHoles(getPcb(boardId));
   log(`\n[2] Board: 36×36mm, STM32F405 + ICM-42688 IMU + USB-C, 4× M3 holes`);
 
-  // Route the USB pair and check copper.
+  // Called as in a full design; the USB pads carry no net, so no track results.
   parse(await routeNets({ document_id: boardId }));
   const drc = parse(await runDrc({ document_id: boardId }));
-  log(`    DRC: ${drc.violation_count ?? drc.violations ?? 0} violations`);
+  const tracks = getPcb(boardId).traces.length;
+  log(`    Tracks: ${tracks}${tracks === 0 ? " (the board is not routed)" : ""} · run_drc: ${drc.violations} violations`);
 
   // 3. Cross-domain verification.
   const fit = parse(
@@ -163,7 +167,7 @@ async function main() {
   log(`    cavity ${round(fit.cavity.maxX - fit.cavity.minX)}×${round(fit.cavity.maxY - fit.cavity.minY)}mm` +
     ` × ${round(fit.cavity.ceilZ - fit.cavity.floorZ)}mm deep · ${fit.standoffs_detected} standoffs · ${fit.openings_detected} wall cutout`);
   for (const c of fit.checks) {
-    const mark = c.status === "pass" ? "✓" : c.status === "skip" ? "·" : "✗";
+    const mark = c.status === "pass" ? "✓" : c.status === "skip" ? "·" : c.status === "warn" ? "!" : "✗";
     log(`    ${mark} ${c.label}: ${c.detail}`);
   }
   rule();
@@ -175,9 +179,9 @@ async function main() {
   );
   const rc = receipt.structuredContent;
   log(`\n[4] Receipt: board_hash ${rc.receipt.board_hash?.slice(0, 12)}… · ` +
-    `enclosure ${rc.enclosure_fit.ok ? "FITS" : "DOES NOT FIT"}`);
+    `enclosure fit ${rc.enclosure_fit.ok ? "PASS" : "FAIL"}`);
 
-  // 5. Fab outputs — Gerbers for the board, STL/GLB + .vcad for the case.
+  // 5. Outputs — Gerbers for the board, STL/GLB + .vcad for the case.
   const gerb = parse(await exportGerber({ document_id: boardId, output_dir: OUT }));
   const stl = parse(exportCad({ ir: caseDoc, filename: "f405-case.stl" }, engine));
   const glb = parse(exportCad({ ir: caseDoc, filename: "f405-case.glb" }, engine));
@@ -188,12 +192,12 @@ async function main() {
   );
 
   log(`\n[5] Exports → examples/f405-enclosure/out/`);
-  log(`    board:  ${gerb.files.length} Gerber/drill files (fab-ready)`);
+  log(`    board:  ${gerb.files.length} Gerber/drill files${tracks === 0 ? " (no tracks)" : ""}`);
   log(`    case:   f405-case.stl (${(stl.bytes / 1024).toFixed(0)} KB, 3D-print ready), ` +
     `f405-case.glb (${(glb.bytes / 1024).toFixed(0)} KB), f405-case.vcad (editable source)`);
-  log(`    proof:  verification.json`);
+  log(`    fit:    verification.json`);
   rule();
-  log(fit.ok ? "  ✓ Board and case co-verified." : "  ✗ Fit check failed — see above.");
+  log(fit.ok ? "  ✓ The board fits the case. Look at any line marked ! above." : "  ✗ Fit check failed — see above.");
   rule();
 
   process.exit(fit.ok ? 0 : 1);

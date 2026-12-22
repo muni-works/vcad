@@ -94,11 +94,11 @@ Failures that taught, kept as regression tests:
   (θ ≈ 54.7°) are ill-conditioned by construction; probes sample where
   the reference is O(|B|), at cell centers computed from the grid.
 
-## Benchmark: the 70 mm PCB motor, from its real copper
+## Benchmark: the 70 mm PCB motor, from its designed copper
 
 `cargo run --release -p vcad-kernel-em --example motor_torque`
 
-The fabricated design of `examples/pcb-motor` (9s6p, 10 turns/tooth-coil,
+The design in `examples/pcb-motor` (9s6p, 10 turns/tooth-coil,
 spiral radii 2.6–7.2 mm, Y30 ferrite Ø15×3 discs, 1.0 mm gap, 2.7 mm
 steel irons) as an unrolled periodic slice at the 22.5 mm pitch radius,
 560×81 cells, energy balance 5e−7:
@@ -110,17 +110,17 @@ steel irons) as an unrolled periodic slice at the 22.5 mm pitch radius,
   the two extraction routes (full-period Maxwell stress line, J×B on the
   magnets' bound sheets) agree to 1.6% at every current.
 - **Kt = 3.13 mN·m/A** (peak sinusoidal phase current, best commutation
-  angle) vs the shipped design's verified 3.70 (formula at derated MEC
+  angle) vs the design's own estimate of 3.70 (formula at derated MEC
   flux) and 5.31 (formula at solved B).
 
 **Finding — the spiral pitch factor.** The 0.866 in the first-order
 formula is the 9s6p *slot* factor, which assumes each coil spans a full
-tooth pitch (120°e). The as-built spiral spreads its radial conductors
+tooth pitch (120°e). The designed spiral spreads its radial conductors
 2.6–7.2 mm off the tooth axis — its turns span 40–110°e, and averaging
 sin(half-span) over the spread gives an honest winding factor of
 **0.598**. Substituting it brackets the field solve (2.83…3.67 vs 3.13
 solved, derated↔solved flux conventions): the field solution and the
-harmonic analysis agree, and the shipped Kt estimate is ~15–20%
+harmonic analysis agree, and the design's Kt estimate is ~15–20%
 optimistic. Design lever exposed: push spiral copper outward (fatter
 outer turns, hollow center) to widen the effective span. The 2D slice
 itself still ignores curvature and radial end fringing — its Kt is an

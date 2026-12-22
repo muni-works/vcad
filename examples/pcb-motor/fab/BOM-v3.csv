@@ -1,6 +1,6 @@
 kind,name,process,material,spec,example_pn,vendor,qty,unit_price_usd,total_usd,pricing_basis,quote_id,order_id,document_id,artifact,notes
-manufactured,"Stator PCB v3 (9s/6p, 70mm, 2oz)",pcb,,,,jlcpcb,5,9.55,47.75,quote_estimate,99c8e3ee-d201-4bb1-a308-73e9fb22de6f,,doc_3_J6MQfcFmcYnZ,fab/stator-v3-gerbers/,
-manufactured,Rotor drag-cup PCB (OPTIONAL demo),pcb,,,,jlcpcb,5,8.40,42.00,quote_estimate,536ee66f-39a8-40b8-8db8-d56758b82e98,,doc_7_VNzkQU4r003i,fab/rotor-gerbers/,not needed for PM motor; verified will not self-start
+manufactured,"Stator PCB v3 (9s/6p, 70mm, 2oz)",pcb,,,,jlcpcb,5,9.55,47.75,quote_estimate,99c8e3ee-d201-4bb1-a308-73e9fb22de6f,,doc_3_J6MQfcFmcYnZ,stator-v3.vcad,
+manufactured,Rotor drag-cup PCB (OPTIONAL demo),pcb,,,,jlcpcb,5,8.40,42.00,quote_estimate,536ee66f-39a8-40b8-8db8-d56758b82e98,,doc_7_VNzkQU4r003i,rotor-dragcup.vcad,not needed for PM motor; verified will not self-start
 manufactured,"Rotor back-iron D58x2.7, 4x M4 taps BCD22",sheet_metal,mild steel 2.7mm,,,SendCutSend,2,20.97,41.94,quote_estimate,8958172e-ecc8-4333-affa-67edbd0092fe,,doc_1_1X8fwdlC67xi,rotor-back-iron-v3.vcad,
 manufactured,Stator back-iron D70x2.7 bore-mount,sheet_metal,mild steel 2.7mm,,,SendCutSend,2,21.06,42.12,quote_estimate,fbe6a364-51ac-4c59-bc34-b52e784fa899,,doc_5_uxMhtVgPVbab,stator-back-iron-v3.vcad,
 manufactured,Bearing-tower base (3D print),3dprint,abs,,,home FDM,1,1.00,1.00,manual_estimate,123e9644-eb0b-46d0-9d73-2d9eb62db813,,doc_6_X4i9Hxj9C4Br,fab/motor-base.stl,

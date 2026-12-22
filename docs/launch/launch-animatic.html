@@ -88,7 +88,7 @@ function board(p,t){
  const count=Math.floor(902*seg(p,.02,.82));text(`${count} traces`,240,600,30,FG,MONO,600);
  const vio=p>.5&&p<.72;
  if(vio){const pu=4+Math.sin(t*14)*3;x.strokeStyle=BAD;x.lineWidth=3;x.beginPath();x.arc(700,320,26+pu,0,6.3);x.stroke();text('clearance 0.06 < 0.10 mm',742,312,20,BAD,MONO,600)}
- text(vio?'DRC 1':p>=.72?'DRC clean · 0 open':'DRC running',1040,600,26,vio?BAD:p>=.72?OK:WARN,MONO,600,'right');
+ text(vio?'DRC 1':p>=.72?'DRC 0 · 0 open':'DRC running',1040,600,26,vio?BAD:p>=.72?OK:WARN,MONO,600,'right');
 }
 function box(a0,b0,a1,b1,z0,z1,col){const P=[[a0,b0],[a1,b0],[a1,b1],[a0,b1]];x.strokeStyle=col;x.lineWidth=1.8;for(const z of[z0,z1]){x.beginPath();P.forEach((q,i)=>{const s=iso(q[0],q[1],z);i?x.lineTo(s[0],s[1]):x.moveTo(s[0],s[1])});x.closePath();x.stroke()}P.forEach(q=>{const a=iso(q[0],q[1],z0),b=iso(q[0],q[1],z1);line(a[0],a[1],b[0],b[1],col,1.8)})}
 function enclosure(p,t){
@@ -146,12 +146,12 @@ const PROMPT=['design an actuator for a','walking robot.'];
 const SH=[
 {n:'New document',ws:'Design',d:7,draw:blank,cap:'No features yet',log:[],add:[],s:['real','Blank part works as of this week.'],w:'The app opens empty beside a plain agent window, connected over MCP. One sentence goes in. This is the cold open.'},
 {n:'Motor',ws:'Design',d:9,draw:stator,cap:'Stator · 24 slots',log:['calc_motor','winding_layout','simulate_em'],add:['Stator','Winding'],s:['run','Stator exists and has been cut. Needs a capture in the app.'],w:'Teeth grow in the viewport, copper winds, field lines turn on.'},
-{n:'Controller',ws:'Electronics',d:11,draw:board,cap:'Routing',log:['create_schematic','route_nets','run_drc','!1 clearance violation','fix_drc'],add:['FOC Board'],s:['real','FOC board in the Electronics workspace: 902 traces, 0 open, DRC clean. Unbuilt.'],w:'The workspace switches. Traces fill the board, DRC goes red, the agent reads it and fixes it.'},
+{n:'Controller',ws:'Electronics',d:11,draw:board,cap:'Routing',log:['create_schematic','route_nets','run_drc','!1 clearance violation','fix_drc'],add:['FOC Board'],s:['real','FOC board in the Electronics workspace: 902 traces, 0 open, 0 violations in vcad\'s own DRC. Unbuilt.'],w:'The workspace switches. Traces fill the board, DRC goes red, the agent reads it and fixes it.'},
 {n:'Enclosure',ws:'Design',d:8,draw:enclosure,cap:'Fit check',log:['board_from_solid','check_enclosure_fit','!USB-C collides','check_clearance'],add:['Enclosure','Lid'],s:['real','FOC enclosure was built in the app this month.'],w:'Back in Design. Walls rise around the real components. A connector collides, then clears.'},
 {n:'Leg link',ws:'Design',d:8,draw:(p,t)=>topo(p,t,0),cap:'Topology optimization',log:['topology_optimize'],add:['Hip Link'],s:['run','Tool exists. Never run on a leg link.'],w:'A solid block erodes into a bone.'},
 {n:'Stress',ws:'Fab',d:7,draw:(p,t)=>topo(p,t,1),cap:'Stress',log:['analyze_structure','!peak stress above limit','set_parameters','analyze_structure'],add:[],s:['run','The Fab workspace has Stress. Needs the leg.'],w:'Color sweeps the link, it fails, one parameter fixes it.'},
 {n:'It walks',ws:'Assembly',d:9,draw:walk,cap:'Physics running',log:['create_robot_env','gym_reset','gym_step'],add:['Leg Assembly'],s:['build','K1 stands and trains today. A designed leg walking does not exist.'],w:'Same document, physics on. The robot stands up, then walks in the viewport.'},
-{n:'Fab package',ws:'Fab',d:7,draw:fab,cap:'Ready to fabricate',log:['fab_prep','export_gerber','bom_export','build_receipt'],add:[],s:['real','fab-prep gives 24 files for the FOC board.'],w:'Toolpath draws in the viewport while files fan out.'},
+{n:'Fab package',ws:'Fab',d:7,draw:fab,cap:'Fab files',log:['fab_prep','export_gerber','bom_export','build_receipt'],add:[],s:['real','fab-prep gives 24 files for the FOC board.'],w:'Toolpath draws in the viewport while files fan out.'},
 {n:'The real thing',full:1,d:7,draw:real,cap:'',log:[],add:[],s:['build','The only shots outside the app. Order boards now.'],w:'Mill, power-up, spin. Seven seconds out of the window.'},
 {n:'Also this',ws:'Design',d:6,draw:fusor,cap:'Charged-particle solve',log:['simulate_charged_particles','optimize_electrodes'],add:['Fusor Grid'],s:['run','Solver is live. Needs viewing in the app.'],w:'Back in the app, with a different agent connected. Nothing about vcad changes. The same window solves a fusor.'},
 {n:'Last note',ws:'Design',out:1,d:10,draw:glock,cap:'Struck for real',log:['simulate_strike'],add:['Glockenspiel'],s:['real','Glockenspiel example is in the repo.'],w:'A local model tunes the bars and they get struck. The window falls away to the title.'}
