@@ -227,6 +227,8 @@ export function standHoles(specs = barSpecs()) {
  * The fold chain: two walls down off the long deck edges, then an outward
  * foot off each wall. Edge indices follow the CCW outline above (edge 0 is
  * the y=0 run, edge 4 the y=W run); on a wall panel, edge 2 is its free edge.
+ * The model is upside down: `Down` on the base folds to +Z, so the walls rise
+ * from the deck here, and the stand is turned over to be used.
  */
 export function standFlanges() {
   return [
