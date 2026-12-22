@@ -1351,7 +1351,7 @@ fn run_eval_json(path: &std::path::Path) -> Result<()> {
     vcad_render::report::warn_wrong_geometry(&report.parts);
     if report.parts_failed > 0 {
         anyhow::bail!(
-            "{} of {} part(s) failed to evaluate",
+            "{} of {} part(s) failed to evaluate or came out empty",
             report.parts_failed,
             report.parts_total
         );
@@ -2856,6 +2856,8 @@ fn write_step_strict(
     if roots.is_empty() {
         anyhow::bail!("Document has no geometry to export");
     }
+
+    vcad_eval::empty_root::refuse_empty_roots(&roots).map_err(anyhow::Error::msg)?;
 
     // Refuse per-root, naming the offenders, instead of a blanket refusal.
     let mesh_only: Vec<String> = roots

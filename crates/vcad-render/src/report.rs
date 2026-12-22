@@ -40,6 +40,9 @@ pub struct PartLog {
     /// that was skipped or provably missed, meshes concatenated instead of
     /// combined). Empty for a clean part and for a failed one.
     pub(crate) warnings: Vec<String>,
+    /// `failure` is set because the part evaluated cleanly to nothing, not
+    /// because its evaluation failed.
+    pub(crate) empty: bool,
 }
 
 impl PartLog {
@@ -51,6 +54,7 @@ impl PartLog {
             failure: None,
             eval_ms,
             warnings: Vec::new(),
+            empty: false,
         }
     }
 
@@ -62,6 +66,15 @@ impl PartLog {
             failure: Some(why),
             eval_ms: None,
             warnings: Vec::new(),
+            empty: false,
+        }
+    }
+
+    /// A part that evaluated without error to no geometry.
+    pub(crate) fn empty(kind: PartKind, id: String, name: String, why: String) -> Self {
+        PartLog {
+            empty: true,
+            ..Self::failed(kind, id, name, why)
         }
     }
 
@@ -169,14 +182,25 @@ pub(crate) fn root_log(
             .and_then(|n| n.name.clone())
             .unwrap_or_else(|| format!("root {id}"));
         let scope = all_index.get(&entry.root).map(|j| format!("root[{j}]"));
+        let warnings: Vec<String> = scene
+            .warnings
+            .iter()
+            .filter(|w| Some(&w.scope) == scope.as_ref() || w.node_id == entry.root)
+            .map(|w| w.error.clone())
+            .collect();
+        if let Some(e) = scene
+            .empty
+            .iter()
+            .find(|e| Some(&e.scope) == scope.as_ref())
+        {
+            let mut part =
+                PartLog::empty(PartKind::Root, id, name, e.error.clone()).with_warnings(warnings);
+            part.eval_ms = root_ms.get(i).copied();
+            log.push(part);
+            continue;
+        }
         // Same test the render path applies: a B-rep, or a non-empty mesh.
         if part.solid.is_some() || !part.mesh.indices.is_empty() {
-            let warnings = scene
-                .warnings
-                .iter()
-                .filter(|w| Some(&w.scope) == scope.as_ref() || w.node_id == entry.root)
-                .map(|w| w.error.clone())
-                .collect();
             log.push(
                 PartLog::ok(PartKind::Root, id, name, root_ms.get(i).copied())
                     .with_warnings(warnings),
@@ -199,8 +223,16 @@ pub(crate) fn root_log(
 /// The one-line stderr summary of dropped parts, plus one line per part.
 /// Silent when nothing was dropped.
 pub(crate) fn warn_dropped(log: &[PartLog]) {
+    print_empty(
+        log.iter()
+            .filter(|p| p.empty)
+            .map(|p| (&p.name, &p.id, &p.failure, &p.warnings)),
+    );
     warn_wrong(log);
-    let dropped: Vec<&PartLog> = log.iter().filter(|p| p.failure.is_some()).collect();
+    let dropped: Vec<&PartLog> = log
+        .iter()
+        .filter(|p| p.failure.is_some() && !p.empty)
+        .collect();
     if dropped.is_empty() {
         return;
     }
@@ -219,14 +251,50 @@ pub(crate) fn warn_dropped(log: &[PartLog]) {
     }
 }
 
-/// The stderr summary of parts that built but whose geometry the kernel
-/// knows is wrong. Silent when there are none.
+/// The stderr summary of parts that came out empty, and of parts that built
+/// but whose geometry the kernel knows is wrong. Silent when there are none.
 pub fn warn_wrong_geometry(parts: &[PartReport]) {
-    print_wrong(parts.iter().map(|p| (&p.name, &p.id, &p.warnings)));
+    print_empty(
+        parts
+            .iter()
+            .filter(|p| p.empty)
+            .map(|p| (&p.name, &p.id, &p.reason, &p.warnings)),
+    );
+    print_wrong(
+        parts
+            .iter()
+            .filter(|p| !p.empty)
+            .map(|p| (&p.name, &p.id, &p.warnings)),
+    );
 }
 
 fn warn_wrong(log: &[PartLog]) {
-    print_wrong(log.iter().map(|p| (&p.name, &p.id, &p.warnings)));
+    print_wrong(
+        log.iter()
+            .filter(|p| !p.empty)
+            .map(|p| (&p.name, &p.id, &p.warnings)),
+    );
+}
+
+/// One entry per empty part: its reason, then anything else known about it,
+/// so the part is never reported under two headings.
+fn print_empty<'a>(
+    parts: impl Iterator<Item = (&'a String, &'a String, &'a Option<String>, &'a Vec<String>)>,
+) {
+    let parts: Vec<_> = parts.collect();
+    if parts.is_empty() {
+        return;
+    }
+    eprintln!(
+        "vcad-render: {} part(s) came out empty and are omitted:",
+        parts.len()
+    );
+    for (name, id, why, warnings) in parts {
+        eprintln!("  - {name} ({id}): {}", why.as_deref().unwrap_or_default());
+        for w in warnings {
+            eprintln!("    {w}");
+        }
+    }
 }
 
 fn print_wrong<'a>(parts: impl Iterator<Item = (&'a String, &'a String, &'a Vec<String>)>) {
@@ -266,6 +334,11 @@ pub struct PartReport {
     /// `volume` describe the wrong solid; do not treat them as verified.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The part evaluated without error, to nothing: `ok` is false, `reason`
+    /// says which inputs had geometry, and `volume` is 0. Absent when false,
+    /// so `ok: false` without it is an evaluation failure.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub empty: bool,
     /// World-space axis-aligned bounds `[[min], [max]]` in mm, as posed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bbox: Option<[[f64; 3]; 2]>,
@@ -325,10 +398,12 @@ pub fn eval_report(raw_vcad: &str) -> Result<EvalReport, String> {
 
     let mut out = Vec::with_capacity(ev.log.len());
     for entry in ev.log {
-        let solid = match (&entry.failure, entry.kind) {
-            (Some(_), _) => None,
-            (None, PartKind::Root) => statics.next().map(|s| s.solid),
-            (None, PartKind::Instance) => parts.next().map(|p| {
+        // An empty part still has its (empty) solid in the lists: take it, so
+        // the later entries stay aligned.
+        let solid = match (entry.failure.is_some() && !entry.empty, entry.kind) {
+            (true, _) => None,
+            (false, PartKind::Root) => statics.next().map(|s| s.solid),
+            (false, PartKind::Instance) => parts.next().map(|p| {
                 let fallback = fallbacks
                     .get(p.instance_id.as_str())
                     .copied()
@@ -344,6 +419,7 @@ pub fn eval_report(raw_vcad: &str) -> Result<EvalReport, String> {
             ok: entry.failure.is_none(),
             reason: entry.failure,
             warnings: entry.warnings,
+            empty: entry.empty,
             bbox: stats.as_ref().and_then(|s| s.bbox),
             volume: stats.as_ref().map(|s| s.volume),
             triangles: stats.as_ref().map_or(0, |s| s.triangles),

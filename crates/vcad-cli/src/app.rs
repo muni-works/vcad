@@ -1371,6 +1371,9 @@ fn warn_root_failures(scene: &vcad_eval::EvaluatedScene) {
     for f in &scene.failures {
         eprintln!("warning: {} failed to evaluate: {}", f.scope, f.error);
     }
+    for e in &scene.empty {
+        eprintln!("warning: {} has no geometry: {}", e.scope, e.error);
+    }
 }
 
 /// `vcad_eval::Clock` impl backed by `std::time::Instant`. Lives in the CLI
