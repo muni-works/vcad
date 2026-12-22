@@ -103,7 +103,8 @@ pub fn run(args: &FabPrepArgs) -> Result<bool> {
             allow_blind_vias: args.allow_blind_vias,
         },
     };
-    let outcome = run_fab_prep(&mut pcb, &opts);
+    let mut outcome = run_fab_prep(&mut pcb, &opts);
+    outcome.report.tool = Some(format!("vcad {}", vcad_build_info::BUILD));
 
     // Narrate the verdict to stdout so a terminal run is readable without
     // opening the files. The full violation dump stays in drc_report.txt.

@@ -81,6 +81,9 @@ pub fn summary(report: &FabPrepReport) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "vcad fab-prep — DRC delta report");
     let _ = writeln!(s, "================================\n");
+    if let Some(tool) = &report.tool {
+        let _ = writeln!(s, "built by: {tool}");
+    }
     let _ = writeln!(s, "VERDICT: {}", report.headline());
     let _ = writeln!(s, "connectivity: {}", report.connectivity.status());
     let _ = writeln!(
@@ -247,6 +250,9 @@ pub fn fab_notes(report: &FabPrepReport) -> String {
         commas(report.board.traces),
         commas(report.board.vias),
     );
+    if let Some(tool) = &report.tool {
+        let _ = writeln!(s, "Tool build: `{tool}`.\n");
+    }
 
     if !report.connectivity.complete() {
         let _ = writeln!(s, "## NOT FULLY ROUTED\n");
@@ -494,6 +500,20 @@ mod tests {
             },
         )
         .report
+    }
+
+    /// Both documents name the build when the caller supplies one, and make no
+    /// claim when it doesn't.
+    #[test]
+    fn reports_name_the_build_when_known() {
+        let mut report = short_board_report();
+        for text in [drc_report(&report, &[]), fab_notes(&report)] {
+            assert!(!text.contains("built by:") && !text.contains("Tool build:"));
+        }
+        report.tool = Some("vcad 1.2.3 (abc)".into());
+        for text in [drc_report(&report, &[]), fab_notes(&report)] {
+            assert!(text.contains("vcad 1.2.3 (abc)"), "{text}");
+        }
     }
 
     #[test]

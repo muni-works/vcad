@@ -104,6 +104,7 @@ members = [
     "crates/vcad-tool-derive",
     "crates/vcad-mcp",
     "crates/vcad-i18n",
+    "crates/vcad-build-info",
     "crates/vcad-torture",
     "mecheval/graders",
 ]
@@ -207,6 +208,7 @@ default-members = [
     "crates/vcad-tool-derive",
     "crates/vcad-mcp",
     "crates/vcad-i18n",
+    "crates/vcad-build-info",
     "crates/vcad-torture",
     "mecheval/graders",
 ]
@@ -345,6 +347,7 @@ vcad-ecad-sim = { path = "crates/vcad-ecad-sim", version = "0.11.0" }
 vcad-ecad-diff = { path = "crates/vcad-ecad-diff", version = "0.11.0" }
 vcad-diff = { path = "crates/vcad-diff", version = "0.1" }
 vcad-i18n = { path = "crates/vcad-i18n", version = "0.11.0" }
+vcad-build-info = { path = "crates/vcad-build-info", version = "0.11.0" }
 vcad-render = { path = "crates/vcad-render", version = "0.11.0", default-features = false }
 nom = "8"
 rstar = "0.12"

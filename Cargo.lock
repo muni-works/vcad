@@ -5546,6 +5546,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "vcad-app",
+ "vcad-build-info",
  "vcad-crdt",
  "vcad-diff",
  "vcad-ecad-fabprep",
@@ -5611,6 +5612,10 @@ dependencies = [
  "vcad-slicer",
  "vcad-slicer-gcode",
 ]
+
+[[package]]
+name = "vcad-build-info"
+version = "0.11.0"
 
 [[package]]
 name = "vcad-chat"
@@ -5730,6 +5735,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "tracing",
+ "vcad-build-info",
  "vcad-ecad-export",
  "vcad-ecad-package",
  "vcad-ecad-sim",

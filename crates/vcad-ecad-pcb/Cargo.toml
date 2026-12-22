@@ -35,6 +35,8 @@ vcad-ecad-sim = { path = "../vcad-ecad-sim", version = "0.11.0" }
 tracing = "0.1"
 
 [dev-dependencies]
+# Examples only: the library must not carry a commit, it is linked into the WASM.
+vcad-build-info = { path = "../vcad-build-info" }
 vcad-ecad-export = { path = "../vcad-ecad-export" }
 vcad-ecad-symbols = { path = "../vcad-ecad-symbols" }
 env_logger = "0.11"

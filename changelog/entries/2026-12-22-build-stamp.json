@@ -1,0 +1,13 @@
+{
+  "id": "2026-12-22-build-stamp",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "feat",
+  "title": "vcad --version names the commit it was built from",
+  "summary": "vcad --version, vcad route, the KiCad board and project files it writes, and fab-prep reports name the commit vcad was built from, with -dirty for uncommitted source changes.",
+  "features": [
+    "cli",
+    "pcb",
+    "fab-prep"
+  ]
+}

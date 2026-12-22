@@ -280,6 +280,11 @@ fn connectivity_count(violations: &[vcad_ecad_pcb::drc::DrcViolation]) -> usize 
 /// The receipt: everything a reader needs to audit the run without rerunning it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FabPrepReport {
+    /// The build that produced this receipt, when the caller knows it. Passed in,
+    /// not baked in: this crate is linked into the WASM, whose bytes must not
+    /// depend on the commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
     /// True when route-attributable violations in [`ROUTE_FIXABLE`] rules
     /// reached zero. False means fail-closed: no fab package is written.
     pub converged: bool,
@@ -375,6 +380,7 @@ pub struct FabPrepOutcome {
 fn refused(pcb: &Pcb, opts: &FabPrepOptions, why: String) -> FabPrepOutcome {
     FabPrepOutcome {
         report: FabPrepReport {
+            tool: None,
             converged: false,
             blocker: Some(why),
             calibration_requested: opts.calibrate_rules,
@@ -721,6 +727,7 @@ pub fn run_fab_prep(pcb: &mut Pcb, opts: &FabPrepOptions) -> FabPrepOutcome {
 
     FabPrepOutcome {
         report: FabPrepReport {
+            tool: None,
             converged,
             blocker,
             calibration_requested: opts.calibrate_rules,

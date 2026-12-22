@@ -17,6 +17,7 @@ fn main() {
     let focus = args.next();
     let pcb: Pcb =
         serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+    println!("vcad {}", vcad_build_info::BUILD);
     let violations = check_drc(&pcb);
     let mut by_rule: BTreeMap<String, usize> = BTreeMap::new();
     let mut hard = 0usize;

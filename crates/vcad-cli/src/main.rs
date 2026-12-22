@@ -31,7 +31,7 @@ mod ui;
 #[derive(Parser)]
 #[command(name = "vcad")]
 #[command(about = "Full-featured parametric CAD in the terminal", long_about = None)]
-#[command(version)]
+#[command(version = vcad_build_info::BUILD)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -1478,7 +1478,10 @@ fn export_file(
             .pcb
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("{} has no board (EcadBoard)", input.display()))?;
-        fs::write(output, vcad_ecad_symbols::write_kicad_pcb_for_project(pcb))?;
+        fs::write(
+            output,
+            stamp_board(&vcad_ecad_symbols::write_kicad_pcb_for_project(pcb)),
+        )?;
         write_board_project(output, pcb)?;
         println!(
             "Exported board ({} footprints, {} nets) to {}",
@@ -2138,7 +2141,10 @@ fn route_file(
     );
     pcb.zones.extend(r.zones.iter().cloned());
     if let Some(raw) = std::env::var_os("VCAD_ROUTE_RAW") {
-        std::fs::write(&raw, vcad_ecad_symbols::write_kicad_pcb_for_project(&pcb))?;
+        std::fs::write(
+            &raw,
+            stamp_board(&vcad_ecad_symbols::write_kicad_pcb_for_project(&pcb)),
+        )?;
     }
     // Outer-layer pours are reinforcement the router ignored; KiCad's fill
     // carves overlapping ones and drops islands, so they can't be counted on
@@ -2338,8 +2344,12 @@ fn route_file(
     for m in missing_declared_pours(&declared_pours, &pcb.zones) {
         eprintln!("warning: declared {m} is missing from the routed board");
     }
-    std::fs::write(output, vcad_ecad_symbols::write_kicad_pcb_for_project(&pcb))?;
+    std::fs::write(
+        output,
+        stamp_board(&vcad_ecad_symbols::write_kicad_pcb_for_project(&pcb)),
+    )?;
     write_board_project(output, &pcb)?;
+    println!("vcad {}", vcad_build_info::BUILD);
     println!(
         "Routed {:.1}% of connections in {:.1} s: {} traces, {} vias, {} synthesized pours -> {}",
         r.routability * 100.0,
@@ -2374,6 +2384,34 @@ fn route_file(
     Ok(())
 }
 
+/// Record the build that wrote a `.kicad_pcb` in the file itself, as a KiCad
+/// board property, so a board can be traced after its log is gone. Done here and
+/// not in the writer because the writer is linked into the WASM.
+fn stamp_board(board: &str) -> String {
+    board.replacen(
+        "\n\t(net 0 ",
+        &format!(
+            "\n\t(property \"VCAD_BUILD\" \"{}\")\n\t(net 0 ",
+            vcad_build_info::BUILD
+        ),
+        1,
+    )
+}
+
+/// The same stamp as a project text variable. KiCad 10 rewrites the board's
+/// properties from the project's text variables when it saves, so a stamp in
+/// the board alone is lost.
+fn stamp_project(project: &str) -> String {
+    project.replacen(
+        "\"text_variables\": {}",
+        &format!(
+            "\"text_variables\": {{\n    \"VCAD_BUILD\": \"{}\"\n  }}",
+            vcad_build_info::BUILD
+        ),
+        1,
+    )
+}
+
 /// Declared pours (`EcadPour` / `EcadPourRect`) absent from `written`, one
 /// line each naming the net and layer. A pour counts as present when a zone
 /// on the same net and layer has the same outline.
@@ -2404,7 +2442,7 @@ fn write_board_project(board: &std::path::Path, pcb: &vcad_ir::ecad::Pcb) -> Res
         .unwrap_or("board");
     std::fs::write(
         board.with_extension("kicad_pro"),
-        vcad_ecad_symbols::write_kicad_pro_for_board(name, pcb),
+        stamp_project(&vcad_ecad_symbols::write_kicad_pro_for_board(name, pcb)),
     )?;
     Ok(())
 }
@@ -4603,6 +4641,41 @@ mod route_pour_tests {
             let missing = missing_declared_pours(&board().zones, &routed.zones);
             assert!(missing.is_empty(), "fast={fast}: {missing:?}");
         }
+    }
+
+    /// The build stamp is one KiCad board property, and changes nothing else
+    /// about the board.
+    #[test]
+    fn written_board_names_the_build_that_wrote_it() {
+        let plain = vcad_ecad_symbols::write_kicad_pcb(&board());
+        let stamped = stamp_board(&plain);
+        let line = format!(
+            "\t(property \"VCAD_BUILD\" \"{}\")\n",
+            vcad_build_info::BUILD
+        );
+        assert_eq!(stamped.matches(&line).count(), 1);
+        assert_eq!(stamped.replacen(&line, "", 1), plain);
+        assert_eq!(
+            serde_json::to_value(vcad_ecad_symbols::parse_kicad_pcb(&stamped).unwrap()).unwrap(),
+            serde_json::to_value(vcad_ecad_symbols::parse_kicad_pcb(&plain).unwrap()).unwrap(),
+        );
+    }
+
+    /// KiCad 10 drops a board property its project does not have, so the project
+    /// must carry the stamp too.
+    #[test]
+    fn written_project_names_the_build_that_wrote_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        write_board_project(&path, &board()).unwrap();
+        let project: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(path.with_extension("kicad_pro")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            project["text_variables"],
+            serde_json::json!({ "VCAD_BUILD": vcad_build_info::BUILD })
+        );
     }
 
     #[test]
