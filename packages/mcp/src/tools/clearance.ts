@@ -29,7 +29,7 @@ import type { Engine, TriangleMesh } from "@vcad/engine";
 import { unverifiableClaim } from "../receipt-unified.js";
 import { applyJointState, jointStateSchemaProp, type PoseInfo } from "./pose.js";
 import { getSession } from "./session-core.js";
-import { findPartCandidate, migrateLegacyPartId } from "./part-ids.js";
+import { findPartCandidate, migrateLegacyPartId, namesLooseCopy } from "./part-ids.js";
 import { asBool } from "./arg-coerce.js";
 import { refineClearances, staticPartIds, type MeasuredClearance } from "./clearance-refine.js";
 import {
@@ -268,6 +268,8 @@ export function computeGroupClearance(
   if (groupA.length === 0 || groupB.length === 0) {
     return { error: "Both `group_a` and `group_b` need at least one part id." };
   }
+  const loose = namesLooseCopy(doc, [...groupA, ...groupB]);
+  if (loose) return { error: loose };
   let base: PoseablePart[];
   try {
     base = memo?.base ?? poseableParts(doc, engine);
@@ -528,7 +530,8 @@ export function computeInterferenceAudit(
 ): { result?: InterferenceAudit; error?: string } {
   let base: PoseablePart[];
   try {
-    base = poseableParts(doc, engine);
+    // A placed part counts where it is placed, not where it was modelled.
+    base = poseableParts(doc, engine).filter((p) => p.instanceId || !namesLooseCopy(doc, [p.id]));
   } catch (e) {
     return { error: e instanceof Error ? e.message : String(e) };
   }
@@ -891,7 +894,9 @@ function auditClearance(
     ...(result.unresolved_ignores.length > 0
       ? {
           unresolved_ignores: result.unresolved_ignores,
-          note: `ignore_pairs named parts that do not exist: ${result.unresolved_ignores.join(", ")} — those pairs were NOT whitelisted.`,
+          note:
+            namesLooseCopy(doc, result.unresolved_ignores) ??
+            `ignore_pairs named parts that do not exist: ${result.unresolved_ignores.join(", ")} — those pairs were NOT whitelisted.`,
         }
       : {}),
     ...(label
@@ -956,6 +961,8 @@ function measureFitGap(
   min: number,
   max: number | undefined,
 ): { gap?: number; error?: string } {
+  const loose = namesLooseCopy(doc, [...groupA, ...groupB]);
+  if (loose) return { error: loose };
   try {
     const r = engine.signedRadialGap(JSON.stringify(doc), {
       label,
@@ -999,7 +1006,7 @@ export function clearanceReceiptClaims(doc: Document, engine: Engine | undefined
       );
       if (gap === undefined) {
         return {
-          ...unverifiableClaim(id, MECH_DOMAIN, fitDesc, CLEARANCE_ORACLE, error ?? "unmeasurable"),
+          ...unverifiableClaim(id, MECH_DOMAIN, fitDesc, CLEARANCE_ORACLE, `not proven: ${error ?? "unmeasurable"}`),
           subject,
         };
       }
@@ -1053,7 +1060,7 @@ export function clearanceReceiptClaims(doc: Document, engine: Engine | undefined
           MECH_DOMAIN,
           description,
           CLEARANCE_ORACLE,
-          error ?? "clearance could not be computed",
+          `not proven: ${error ?? "clearance could not be computed"}`,
         ),
         subject,
       };
@@ -1101,6 +1108,8 @@ export interface ClearanceCheckStatus {
   /** Distance measured against the current document. */
   measured_mm?: number;
   reason?: string;
+  /** False when nothing could be measured, so the claim is not proven. */
+  measurable?: false;
   /** Pose realizing the re-measured worst case (swept assertions only). */
   worst_pose?: Pose;
   /** Poses re-evaluated (swept assertions only). */
@@ -1151,7 +1160,7 @@ export function verifyClearanceClaims(
         ...(gap !== undefined ? { measured_mm: gap } : {}),
       };
       if (gap === undefined) {
-        checks.push({ ...common, status: "Violated", reason: error });
+        checks.push({ ...common, status: "Violated", measurable: false, reason: `not proven: ${error}` });
       } else if (!fitHolds(gap, stored.required_mm, max)) {
         checks.push({
           ...common,
@@ -1183,7 +1192,8 @@ export function verifyClearanceClaims(
         status: "Violated",
         required_mm: stored.required_mm,
         stored_mm: stored.measured_mm,
-        reason: error ?? "clearance could not be re-measured",
+        measurable: false,
+        reason: `not proven: ${error ?? "clearance could not be re-measured"}`,
       });
       continue;
     }

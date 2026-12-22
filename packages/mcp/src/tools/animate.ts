@@ -139,6 +139,8 @@ export interface SequenceClearanceReport {
     holds: boolean;
     worst_frame_t: number;
   }>;
+  /** Specs that couldn't be measured; with any of them `all_hold` is false. */
+  not_proven?: Array<{ label: string; reason: string }>;
   all_hold: boolean;
 }
 
@@ -166,18 +168,22 @@ export function verifySequenceClearance(
     observed_min_mm: Number.POSITIVE_INFINITY,
     worst_frame_t: 0,
   }));
+  const notProven = new Map<string, string>();
 
   for (const frame of sampled) {
     const posed = poseDocument(doc, frame);
     for (let si = 0; si < specs.length; si++) {
       const spec = specs[si]!;
-      const { result } = computeGroupClearance(
+      const { result, error } = computeGroupClearance(
         posed,
         engine,
         spec.group_a,
         spec.group_b,
       );
-      if (!result) continue;
+      if (!result) {
+        notProven.set(spec.label, error ?? "clearance could not be computed");
+        continue;
+      }
       if (result.distance_mm < worst[si]!.observed_min_mm) {
         worst[si]!.observed_min_mm = result.distance_mm;
         worst[si]!.worst_frame_t = frame.t;
@@ -192,11 +198,13 @@ export function verifySequenceClearance(
       observed_min_mm: Math.round(w.observed_min_mm * 1000) / 1000,
       holds: w.observed_min_mm >= w.required_min_mm,
     }));
-  if (out.length === 0) return null;
   return {
     frames_checked: sampled.length,
     specs: out,
-    all_hold: out.every((s) => s.holds),
+    ...(notProven.size > 0
+      ? { not_proven: [...notProven].map(([label, reason]) => ({ label, reason })) }
+      : {}),
+    all_hold: notProven.size === 0 && out.every((s) => s.holds),
   };
 }
 
@@ -1012,7 +1020,7 @@ function hudReadout(frame: SequenceFrame, timeline: Timeline): string {
 export function injectHud(
   svg: string,
   readout: string,
-  clearance: { label: string; holds: boolean; observed_min_mm: number } | null,
+  clearance: { label: string; holds: boolean; observed_min_mm?: number } | null,
 ): string {
   const m = svg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/);
   if (!m) return svg;
@@ -1024,7 +1032,9 @@ export function injectHud(
   let right = "";
   if (clearance) {
     const color = clearance.holds ? "#22c55e" : "#ef4444";
-    const text = `${clearance.label} ${clearance.observed_min_mm.toFixed(2)}mm ${clearance.holds ? "✓" : "✗"}`;
+    const measured =
+      clearance.observed_min_mm === undefined ? "not proven" : `${clearance.observed_min_mm.toFixed(2)}mm`;
+    const text = `${clearance.label} ${measured} ${clearance.holds ? "✓" : "✗"}`;
     right = `<text x="${w - pad}" y="${h - barH + fontSize + pad * 0.8}" text-anchor="end" font-family="monospace" font-size="${fontSize}" fill="${color}">${text}</text>`;
   }
   const hud = `<g id="vcad-hud"><rect x="0" y="${h - barH}" width="${w}" height="${barH}" fill="rgba(10,10,10,0.82)"/><text x="${pad}" y="${h - barH + fontSize + pad * 0.8}" font-family="monospace" font-size="${fontSize}" fill="#e5e5e5">${readout}</text>${right}</g>`;
@@ -1120,7 +1130,10 @@ export async function exportVideo(
               (b.observed_min_mm - b.required_min_mm),
         )[0]!
       : null;
-  const hudClearance = worstSpec
+  const unproven = verification?.not_proven?.[0];
+  const hudClearance = unproven && worstSpec?.holds !== false
+    ? { label: unproven.label, holds: false }
+    : worstSpec
     ? {
         label: worstSpec.label,
         holds: worstSpec.holds,

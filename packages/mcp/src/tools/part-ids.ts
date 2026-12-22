@@ -5,7 +5,7 @@
  * plus the MCP-only helpers below.
  */
 import type { Document } from "@vcad/ir";
-import { rootForPartId } from "@vcad/core";
+import { partIdForRoot, rootForPartId } from "@vcad/core";
 
 export {
   partIdForRoot,
@@ -50,4 +50,32 @@ export function migrateLegacyPartId(doc: Document, id: string): string {
   if (!/^\d+$/.test(id)) return id;
   const r = rootForPartId(doc, id);
   return r && r.matchedBy !== "stable" && r.matchedBy !== "name" ? r.partId : id;
+}
+
+/**
+ * Why `ids` can't be measured, or undefined if they can. A part that is
+ * placed in an assembly and is a scene root as well has a second, loose copy
+ * where it was modelled. An id that names the copy says nothing about where
+ * the part lies.
+ */
+export function namesLooseCopy(doc: Document, ids: string[]): string | undefined {
+  const visible = { ...doc, roots: doc.roots.filter((r) => r.visible !== false) };
+  const hints = new Set<string>();
+  for (const id of ids) {
+    if (doc.instances?.some((i) => i.id === id)) continue;
+    // A document without a stored id table still answers to its derived ids.
+    const root = (visible.roots.find((r) => partIdForRoot(doc, r) === id) ?? rootForPartId(visible, id)?.entry)?.root;
+    if (root === undefined) continue;
+    const placed = (doc.instances ?? [])
+      .filter((i) => doc.partDefs?.[i.partDefId]?.root === root)
+      .map((i) => i.id);
+    if (placed.length === 0) continue;
+    const name = doc.nodes[String(root)]?.name;
+    const list = placed.join(", ");
+    hints.add(
+      `'${name ?? id}'${name && name !== id ? ` (${id})` : ""} is placed in the assembly as ${list}. ` +
+        (placed.length === 1 ? `Name the placement: ${list}.` : `Name the placements you mean: ${list}.`),
+    );
+  }
+  return hints.size > 0 ? [...hints].join(" ") : undefined;
 }
