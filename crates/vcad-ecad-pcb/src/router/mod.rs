@@ -19,6 +19,12 @@ pub mod gpu_bridge;
 pub mod sco;
 pub mod si_claims;
 
+/// Threads the router searches on (`RAYON_NUM_THREADS`). A repeat of a route
+/// needs the same number, so callers print it with their result.
+pub fn thread_count() -> usize {
+    rayon::current_num_threads()
+}
+
 /// Wall-clock timer that is a no-op on wasm32 (where `Instant::now` traps).
 /// Elapsed milliseconds, or 0.0 when timing is unavailable.
 pub(crate) struct Stopwatch {

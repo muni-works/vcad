@@ -2373,6 +2373,7 @@ fn route_file(
         r.zones.len(),
         output.display()
     );
+    println!("router threads: {}", vcad_ecad_pcb::router::thread_count());
     if !r.unrouted_nets.is_empty() {
         println!(
             "unrouted nets ({}): {}",

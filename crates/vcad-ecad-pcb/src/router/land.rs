@@ -79,26 +79,34 @@ fn pad_local(fp: &Footprint, pad: &Pad, q: Vec2) -> (Vec2, Vec2, f64) {
     (Vec2::new(dx * co + dy * s, -dx * s + dy * co), c, rot)
 }
 
+/// The pad as a box swept by a radius: the box's half extents, and the radius.
+/// Exact for every shape but a custom outline, which only gets its bound. A
+/// rounded corner's radius is its ratio of the shorter side, as KiCad writes it.
+fn pad_core(shape: &PadShape) -> (Vec2, f64) {
+    let (w, h) = crate::geometry::pad_dimensions(shape);
+    let ratio = match shape {
+        PadShape::Rect { .. } | PadShape::Custom { .. } => 0.0,
+        PadShape::RoundRect { corner_ratio, .. } => corner_ratio.clamp(0.0, 0.5),
+        PadShape::Circle { .. } | PadShape::Oval { .. } => 0.5,
+    };
+    let r = ratio * w.min(h);
+    (Vec2::new(w / 2.0 - r, h / 2.0 - r), r)
+}
+
+/// The point of the box of half extents `half` nearest to `p`.
+fn clamp_to(p: Vec2, half: Vec2) -> Vec2 {
+    Vec2::new(p.x.clamp(-half.x, half.x), p.y.clamp(-half.y, half.y))
+}
+
 /// Whether `q` lies on the pad's real copper (its exact shape, not a bound).
 pub fn point_on_pad(fp: &Footprint, pad: &Pad, q: Vec2) -> bool {
     let (l, _, _) = pad_local(fp, pad, q);
     match &pad.shape {
-        PadShape::Circle { diameter } => l.x.hypot(l.y) <= diameter / 2.0 + ON_EPS,
-        PadShape::Rect { width, height } | PadShape::RoundRect { width, height, .. } => {
-            l.x.abs() <= width / 2.0 + ON_EPS && l.y.abs() <= height / 2.0 + ON_EPS
-        }
-        PadShape::Oval { width, height } => {
-            // a stadium: the core segment along the long axis, swept by r
-            let (hw, hh) = (width / 2.0, height / 2.0);
-            let (r, core) = if hw >= hh {
-                (hh, Vec2::new(hw - hh, 0.0))
-            } else {
-                (hw, Vec2::new(0.0, hh - hw))
-            };
-            let neg = Vec2::new(-core.x, -core.y);
-            dist(l, closest_on_segment(l, neg, core)) <= r + ON_EPS
-        }
         PadShape::Custom { vertices } => vertices.len() >= 3 && point_in_polygon(l, vertices),
+        shape => {
+            let (core, r) = pad_core(shape);
+            dist(l, clamp_to(l, core)) <= r + ON_EPS
+        }
     }
 }
 
@@ -107,31 +115,14 @@ fn pad_landing(fp: &Footprint, pad: &Pad, q: Vec2) -> Vec2 {
     let (l, c, rot) = pad_local(fp, pad, q);
     let inset = 1e-4;
     let local = match &pad.shape {
-        PadShape::Rect { width, height } | PadShape::RoundRect { width, height, .. } => {
-            let (hw, hh) = (
-                (width / 2.0 - inset).max(0.0),
-                (height / 2.0 - inset).max(0.0),
-            );
-            Vec2::new(l.x.clamp(-hw, hw), l.y.clamp(-hh, hh))
-        }
-        // round pads: the nearest point of the disc / stadium, pulled in
-        PadShape::Circle { diameter } => {
-            let r = (diameter / 2.0 - inset).max(0.0);
-            let n = l.x.hypot(l.y);
-            if n <= r {
-                l
-            } else {
-                Vec2::new(l.x * r / n, l.y * r / n)
-            }
-        }
-        PadShape::Oval { width, height } => {
-            let (hw, hh) = (width / 2.0, height / 2.0);
-            let (r, core) = if hw >= hh {
-                (hh, Vec2::new(hw - hh, 0.0))
-            } else {
-                (hw, Vec2::new(0.0, hh - hw))
-            };
-            let k = closest_on_segment(l, Vec2::new(-core.x, -core.y), core);
+        // A custom pad's anchor is always copper; its outline is only known
+        // as a hull, so land on the anchor.
+        PadShape::Custom { .. } => return c,
+        // the nearest point of the copper, pulled in from its rim
+        shape => {
+            let (core, r) = pad_core(shape);
+            let core = Vec2::new((core.x - inset).max(0.0), (core.y - inset).max(0.0));
+            let k = clamp_to(l, core);
             let (dx, dy) = (l.x - k.x, l.y - k.y);
             let (n, r) = (dx.hypot(dy), (r - inset).max(0.0));
             if n <= r {
@@ -140,9 +131,6 @@ fn pad_landing(fp: &Footprint, pad: &Pad, q: Vec2) -> Vec2 {
                 Vec2::new(k.x + dx * r / n, k.y + dy * r / n)
             }
         }
-        // A custom pad's anchor is always copper; its outline is only known
-        // as a hull, so land on the anchor.
-        PadShape::Custom { .. } => return c,
     };
     let (s, co) = rot.sin_cos();
     Vec2::new(
@@ -595,5 +583,88 @@ mod tests {
         let r = land_trace_ends(&mut pcb, &obstacles);
         assert_eq!(r.landed, 0);
         assert_eq!(pcb.traces.len(), 3);
+    }
+
+    /// One 2 x 1 mm pad at (10, 10), in the given shape and turned by `rot`.
+    fn pad_board(shape: PadShape, rot: f64) -> Pcb {
+        let mut pcb = board();
+        pcb.footprints.push(Footprint {
+            reference: "R1".into(),
+            value: String::new(),
+            footprint_name: "r".into(),
+            position: Vec2::new(10.0, 10.0),
+            rotation: rot,
+            front: true,
+            pads: vec![Pad {
+                number: "1".into(),
+                pad_type: PadType::SMD,
+                shape,
+                position: Vec2::new(0.0, 0.0),
+                rotation: 0.0,
+                layers: vec![PcbLayer::FCu],
+                drill: None,
+                net: Some("A".into()),
+            }],
+            graphics: vec![],
+            model_3d: None,
+            properties: Default::default(),
+        });
+        pcb
+    }
+
+    /// The corner a rounded pad does not have is not its copper: an end there is
+    /// inside the bounding rectangle, but KiCad leaves it open.
+    #[test]
+    fn end_in_a_rounded_pads_missing_corner_is_landed_on_its_copper() {
+        // (ratio, corner radius); 0.5 rounds the short side fully
+        for (corner_ratio, r) in [(0.25, 0.25), (0.5, 0.5)] {
+            for rot in [0.0, 30.0, 90.0] {
+                let shape = PadShape::RoundRect {
+                    width: 2.0,
+                    height: 1.0,
+                    corner_ratio,
+                };
+                let mut pcb = pad_board(shape, rot);
+                // `d` out from the corner arc's centre along its diagonal
+                let at = |d: f64| {
+                    let k = d * std::f64::consts::FRAC_1_SQRT_2;
+                    let (x, y) = (1.0 - r + k, 0.5 - r + k);
+                    let (s, c) = f64::to_radians(rot).sin_cos();
+                    Vec2::new(10.0 + x * c - y * s, 10.0 + x * s + y * c)
+                };
+                let (fp, pad) = (&pcb.footprints[0], &pcb.footprints[0].pads[0]);
+                let case = format!("ratio {corner_ratio}, turned {rot}");
+                assert!(point_on_pad(fp, pad, at(r - 0.002)), "inside, {case}");
+                assert!(!point_on_pad(fp, pad, at(r + 0.002)), "outside, {case}");
+
+                // still inside the rectangle, whose corner is at r * sqrt(2)
+                let q = at(r + 0.05);
+                let far = at(r + 3.0);
+                pcb.traces.push(trace((far.x, far.y), (q.x, q.y), "A"));
+                let obstacles = pcb.clone();
+                let landed = land_trace_ends(&mut pcb, &obstacles);
+                assert_eq!(landed.landed, 1, "{case}: {landed:?}");
+                let stub = pcb.traces.last().unwrap();
+                assert!(dist(stub.start, stub.end) < 0.06, "{case}: {stub:?}");
+                let (fp, pad) = (&pcb.footprints[0], &pcb.footprints[0].pads[0]);
+                assert!(
+                    point_on_pad(fp, pad, stub.end) || point_on_pad(fp, pad, stub.start),
+                    "{case}: {stub:?}"
+                );
+            }
+        }
+    }
+
+    /// A square-cornered pad keeps its corners.
+    #[test]
+    fn a_rect_pad_reaches_its_corners() {
+        let shape = PadShape::Rect {
+            width: 2.0,
+            height: 1.0,
+        };
+        let pcb = pad_board(shape, 0.0);
+        let (fp, pad) = (&pcb.footprints[0], &pcb.footprints[0].pads[0]);
+        assert!(point_on_pad(fp, pad, Vec2::new(10.998, 10.498)));
+        assert!(!point_on_pad(fp, pad, Vec2::new(11.002, 10.498)));
     }
 }
