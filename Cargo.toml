@@ -452,7 +452,7 @@ objc = { path = "third_party/objc" }
 # tracer (muni-works/kosm#46), and CPU area lights a camera ray can see past
 # (`camera_visible_lights`). Pinned by rev so a fresh clone builds; drop
 # this when kosm-render 0.2.x/0.3 is published.
-kosm-render = { git = "https://github.com/ecto/kosm", rev = "2379342164e8efbc4493e1d5e411346230ef90f8" }
+kosm-render = { git = "https://github.com/ecto/kosm", rev = "297c8aa186158719bfc99618bffc280c50fe3e6d" }
 # loon-lang 0.7.0 on crates.io is published from this rev; the patch keeps
 # local checkouts and CI on exactly that source.
 loon-lang = { git = "https://github.com/ecto/loon", rev = "7b78f05e65900dfe21d93e9cc315dd261d099013" }
