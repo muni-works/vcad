@@ -1,7 +1,6 @@
 // Hero: an interactive illustration of vcad.app.
-// The agent types a request, its cursor selects the top face, press-pulls a boss,
-// and the clearance receipt checks. Then the viewer can drag the boss height
-// and watch the receipt flip between Holds and Violated. Pure SVG, no kernel.
+// The agent types a request, its cursor selects the top face and press-pulls a
+// boss. Then the viewer can drag the boss height. Pure SVG, no kernel.
 
 const svg = document.getElementById("heroSvg");
 if (svg) init(svg);
@@ -18,9 +17,7 @@ function init(svg) {
   };
 
   // ---- model (mm) --------------------------------------------------------
-  const BASE_H = 16, COVER_Z = 46, MIN_CLEAR = 3, H_MAX = 38, AGENT_H = 26;
-  const clearance = (h) => COVER_Z - (BASE_H + h);
-  const massG = (h) => (160 * 100 * BASE_H + 40 * 40 * h) * 2.7e-3; // aluminium
+  const BASE_H = 16, COVER_Z = 46, H_MAX = 28, AGENT_H = 26; // H_MAX stops the boss below the cover
 
   // ---- isometric projection ---------------------------------------------
   const S = 2.35, CX = 600, CY = 410, C30 = Math.cos(Math.PI / 6), S30 = 0.5;
@@ -76,23 +73,15 @@ function init(svg) {
   el("text", { x: 40, y: 154, class: "hv-t" }, navBoss, "Boss");
   const navBossDim = el("text", { x: 196, y: 154, "text-anchor": "end", class: "hv-t hv-s hv-dim" }, navBoss, "");
   el("text", { x: 40, y: 186, class: "hv-t" }, root, "Cover");
-  el("text", { x: 32, y: 216, class: "hv-t hv-s hv-dim" }, root, "receipt · 1 claim");
 
-  // inspector / receipt
-  el("rect", { x: 984, y: 60, width: 200, height: 196, rx: 12, class: "hv-panel" }, root);
-  el("text", { x: 1000, y: 86, class: "hv-t hv-b" }, root, "Receipt");
+  // inspector
+  el("rect", { x: 984, y: 60, width: 200, height: 154, rx: 12, class: "hv-panel" }, root);
+  el("text", { x: 1000, y: 86, class: "hv-t hv-b" }, root, "Boss");
   el("line", { x1: 1000, y1: 98, x2: 1168, y2: 98, stroke: "#4a4a4f" }, root);
-  el("text", { x: 1000, y: 122, class: "hv-t hv-s hv-dim" }, root, "clearance ≥ 3 mm");
-  const recVal = el("text", { x: 1000, y: 146, class: "hv-t hv-big" }, root, "—");
-  const recState = el("text", { x: 1168, y: 146, "text-anchor": "end", class: "hv-t hv-b hv-dim" }, root, "Pending");
-  el("text", { x: 1000, y: 182, class: "hv-t hv-s hv-dim" }, root, "mass · aluminium 6061");
-  const massVal = el("text", { x: 1000, y: 204, class: "hv-t" }, root, "");
-  el("text", { x: 1000, y: 238, class: "hv-t hv-s hv-dim" }, root, "re-checks on every edit");
-
-  // viewport badge (top centre, like the live receipt badge)
-  const badge = el("g", { opacity: 0 }, root);
-  const badgeBg = el("rect", { x: 480, y: 96, width: 240, height: 28, rx: 14, fill: "none", "stroke-width": 1.5 }, badge);
-  const badgeTxt = el("text", { x: 600, y: 115, "text-anchor": "middle", class: "hv-t hv-b" }, badge, "");
+  el("text", { x: 1000, y: 122, class: "hv-t hv-s hv-dim" }, root, "height");
+  const heightVal = el("text", { x: 1000, y: 146, class: "hv-t hv-big" }, root, "—");
+  el("text", { x: 1000, y: 172, class: "hv-t hv-s hv-dim" }, root, "size");
+  el("text", { x: 1000, y: 194, class: "hv-t" }, root, "40 × 40 mm");
 
   // ---- parts -------------------------------------------------------------
   const scene = el("g", {}, root);
@@ -132,7 +121,7 @@ function init(svg) {
   [["#ff5f57", 318], ["#febc2e", 334], ["#28c840", 350]].forEach(([c, x]) => el("circle", { cx: x, cy: 574, r: 4.5, fill: c }, prompt));
   el("text", { x: 600, y: 578, "text-anchor": "middle", class: "hv-m hv-dim" }, prompt, "terminal — your agent, over local MCP");
   const promptTxt = el("text", { x: 318, y: 614, class: "hv-m" }, prompt, "");
-  const replyTxt = el("text", { x: 318, y: 644, class: "hv-m hv-ok" }, prompt, "");
+  const replyTxt = el("text", { x: 318, y: 644, class: "hv-m hv-dim" }, prompt, "");
 
   // toolbar
   el("rect", { x: 380, y: 690, width: 440, height: 44, rx: 22, class: "hv-panel" }, root);
@@ -146,7 +135,7 @@ function init(svg) {
   el("text", { x: 47, y: 36, "text-anchor": "middle", class: "hv-t hv-s hv-w" }, cursor, "agent");
 
   // ---- state + render ----------------------------------------------------
-  let h = 0, checked = false;
+  let h = 0;
   function render() {
     const f = boxFaces(-20, -20, BASE_H, 40, 40, Math.max(h, 0.01));
     bossTop.setAttribute("points", f.top);
@@ -162,20 +151,11 @@ function init(svg) {
     dimTxt.setAttribute("x", dx + 80); dimTxt.setAttribute("y", dy + 5);
     dimTxt.textContent = `h ${h.toFixed(1)} mm`;
     navBossDim.textContent = `${h.toFixed(1)} mm`;
-    massVal.textContent = `${massG(h).toFixed(0)} g`;
-    if (checked) setReceipt();
+    heightVal.textContent = h ? `${h.toFixed(1)} mm` : "—";
   }
-  function setReceipt() {
-    const c = clearance(h), ok = c >= MIN_CLEAR;
-    const col = ok ? "#3ecf8e" : "#ff4d5e";
-    recVal.textContent = c >= 0 ? `${c.toFixed(2)} mm` : `${(-c).toFixed(2)} mm into`;
-    recVal.setAttribute("fill", col);
-    recState.textContent = ok ? "Holds" : "Violated";
-    recState.setAttribute("fill", col);
-    badgeBg.setAttribute("stroke", col);
-    badgeTxt.setAttribute("fill", col);
-    badgeTxt.textContent = `${ok ? "✓" : "✕"} clearance ≥ 3 mm · ${c.toFixed(2)} mm`;
-  }
+
+  const ASK = "> add a boss under the cover, 26 mm tall";
+  const REPLY = "added a boss, 40 × 40 × 26 mm";
 
   // ---- animation helpers ---------------------------------------------------
   let run = 0;
@@ -207,17 +187,15 @@ function init(svg) {
 
   async function play() {
     const id = ++run;
-    h = 0; checked = false; render();
-    [pill, badge, navBoss, boss, handle, dim, cursor].forEach((n) => show(n, false));
+    h = 0; render();
+    [pill, navBoss, boss, handle, dim, cursor].forEach((n) => show(n, false));
     faceHi.setAttribute("opacity", 0);
-    recVal.textContent = "—"; recVal.removeAttribute("fill");
-    recState.textContent = "Pending"; recState.setAttribute("fill", "#8a8a90");
     cur = [900, 560]; cursor.setAttribute("transform", "translate(900 560)");
     hint.textContent = "Illustration of vcad.app";
     svg.classList.remove("hv-live");
 
     show(prompt);
-    const ask = "> add a boss under the cover, keep 3 mm clearance";
+    const ask = ASK;
     promptTxt.textContent = ""; replyTxt.textContent = "";
     if (reduced) promptTxt.textContent = ask;
     else for (const ch of ask) { if (!alive(id)) return; promptTxt.textContent += ch; await sleep(28); }
@@ -240,11 +218,9 @@ function init(svg) {
     cur = [fx + 4, startY - 44 - h * S];
     if (!alive(id)) return;
 
-    pillTxt.textContent = "agent · inspect_cad · checking…";
-    await sleep(700); if (!alive(id)) return;
-    checked = true; setReceipt(); show(badge);
-    pillTxt.textContent = "agent · done · 1 claim holds";
-    replyTxt.textContent = "✓ boss 26 mm · clearance 4.00 mm (holds)";
+    await sleep(500); if (!alive(id)) return;
+    pillTxt.textContent = "agent · done";
+    replyTxt.textContent = REPLY;
     await moveCursor([860, 600], 800); if (!alive(id)) return;
     show(cursor, false);
     await sleep(600); if (!alive(id)) return;
@@ -252,10 +228,10 @@ function init(svg) {
     goLive();
   }
   function goLive() {
-    checked = true; setReceipt(); render();
-    if (!replyTxt.textContent) { promptTxt.textContent = "> add a boss under the cover, keep 3 mm clearance"; replyTxt.textContent = "✓ boss 26 mm · clearance 4.00 mm (holds)"; }
+    render();
+    promptTxt.textContent = ASK; replyTxt.textContent = REPLY;
     show(prompt);
-    [boss, navBoss, handle, dim, badge].forEach((n) => show(n));
+    [boss, navBoss, handle, dim].forEach((n) => show(n));
     svg.classList.add("hv-live");
     hint.textContent = "Your turn: drag the blue arrow";
   }
@@ -295,7 +271,7 @@ function init(svg) {
 
   document.getElementById("heroReplay")?.addEventListener("click", play);
 
-  // phones: crop to the model, badge and prompt (the side panels would be unreadable)
+  // phones: crop to the model and prompt (the side panels would be unreadable)
   const mq = matchMedia("(max-width: 600px)");
   const fit = () => svg.setAttribute("viewBox", mq.matches ? "270 46 660 714" : "0 0 1200 760");
   fit(); mq.addEventListener("change", fit);

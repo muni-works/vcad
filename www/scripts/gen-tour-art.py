@@ -215,10 +215,10 @@ def card_assembly():
     # mated badge
     g.append('<g>' + anim_attr("opacity", "0;0;0;1;0", "0;0.2;0.5;0.56;1", D)
              + '<rect class="il-chip" x="138" y="22" width="124" height="22"/>'
-             + '<text class="il-t il-ok" x="200" y="37" text-anchor="middle">✓ mated · 0 clashes</text></g>')
+             + '<text class="il-t il-ok" x="200" y="37" text-anchor="middle">mated</text></g>')
     g.append('<g>' + anim_attr("opacity", "1;1;0;0;1", "0;0.18;0.22;0.86;1", D)
              + '<text class="il-t" x="200" y="37" text-anchor="middle">exploded</text></g>')
-    return svg("".join(g), "Exploded parts slide together onto a base plate and mate with no clashes")
+    return svg("".join(g), "Exploded parts slide together onto a base plate and mate")
 
 # ---------------------------------------------------------------- 5. versions
 def card_versions():

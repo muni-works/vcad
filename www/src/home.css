@@ -138,8 +138,6 @@ h2 { font-size: clamp(26px, 4vw, 36px); letter-spacing: -0.025em; margin-bottom:
 .more { text-align: center; margin-top: 24px; }
 .tag { display: inline-block; font-family: var(--mono); font-size: var(--s-xs); font-weight: 500; letter-spacing: var(--track); text-transform: uppercase; color: var(--flame-ink); background: color-mix(in oklab, var(--flame) 14%, transparent); padding: 1px 7px; margin-right: 4px; }
 
-.split { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: center; }
-.split figure { background: var(--surface); }
 .points { list-style: none; display: grid; gap: 16px; }
 .points li { color: var(--muted); }
 .points b { color: var(--fg); font-weight: 600; }
@@ -158,7 +156,7 @@ a.link { display: inline-block; margin-top: 10px; font-weight: 500; }
 @media (max-width: 760px) {
   section { padding: 48px 16px; }
   .nav-links a:not(.nav-dl):not([href="#agents"]) { display: none; }
-  .grid, .split, .pillars { grid-template-columns: 1fr; }
+  .grid, .pillars { grid-template-columns: 1fr; }
   .ex-grid { gap: 28px 14px; }
   .sub { font-size: var(--s-body); }
   .hero-shot { margin-top: 40px; }
@@ -185,7 +183,6 @@ a.link { display: inline-block; margin-top: 10px; font-weight: 500; }
 .replay { font: inherit; color: var(--flame-ink); background: none; border: 0; cursor: pointer; padding: 0 2px; }
 .replay:hover { background: var(--flame-ink); color: #fff; }
 .hv-m { font-family: var(--mono); font-size: 13px; fill: #e8e8ea; }
-.hv-ok { fill: #3ecf8e; }
 .il-rail { stroke: var(--fg); stroke-opacity: .3; stroke-width: 1; }
 .il-thumb { fill: var(--bg); stroke: var(--border); stroke-width: .8; }
 .il-thumb-on { fill: var(--bg); stroke: var(--flame-ink); stroke-width: 1.4; }
@@ -202,30 +199,6 @@ a.ex-name { margin: 0; padding: 0; color: var(--fg); }
 a.ex-name:hover { background: none; color: var(--flame-ink); }
 .ex-src { color: var(--flame-ink); font-size: var(--s-xs); margin-left: 4px; }
 
-/* agent section: live receipt figure */
-.split figure.receipt-fig { background: var(--surface); }
-.receipt-fig svg { aspect-ratio: 520 / 440; height: auto; }
-.rc-paper { fill: var(--bg); stroke: var(--border); stroke-width: .8; }
-.rc-cap { letter-spacing: .14em; font-size: 9.5px; }
-.rc-title { font-size: 14px; font-weight: 500; }
-.rc-perf { stroke: var(--border); stroke-width: 1; stroke-dasharray: 2 3; }
-.rc-pill { fill: color-mix(in oklab, var(--muted) 14%, transparent); }
-.rc-st { font-size: 9.5px; letter-spacing: .08em; font-weight: 500; }
-.rc-who { letter-spacing: .06em; text-transform: uppercase; font-size: 9.5px; }
-.rc-cover polygon { fill: color-mix(in oklab, #c9a24a 30%, var(--surface)); stroke: #b38d3a; stroke-width: 1; fill-opacity: .7; }
-.rc-under { fill: none; stroke: #b38d3a; stroke-opacity: .7; stroke-dasharray: 3 3; }
-.rc-bad { fill: color-mix(in oklab, #ff4d5e 40%, var(--surface)); stroke: #ff4d5e; stroke-width: 1.4; }
-.rc-gauge line { stroke-width: 1.2; }
-.rc-holds { fill: var(--green); stroke: var(--green); }
-.rc-stale, .rc-checking { fill: color-mix(in oklab, #ffb000 80%, var(--fg)); stroke: color-mix(in oklab, #ffb000 80%, var(--fg)); }
-.rc-violated { fill: #ff4d5e; stroke: #ff4d5e; }
-.rc-pending { fill: var(--muted); stroke: var(--muted); }
-text.rc-holds, text.rc-stale, text.rc-checking, text.rc-violated, text.rc-pending { stroke: none; }
-.rc-gauge text { stroke: none; }
-rect.rc-pill.rc-holds { fill: color-mix(in oklab, var(--green) 16%, transparent); stroke: none; }
-rect.rc-pill.rc-stale, rect.rc-pill.rc-checking { fill: color-mix(in oklab, #ffb000 18%, transparent); stroke: none; }
-rect.rc-pill.rc-violated { fill: color-mix(in oklab, #ff4d5e 18%, transparent); stroke: none; }
-rect.rc-pill.rc-pending { fill: color-mix(in oklab, var(--muted) 14%, transparent); stroke: none; }
 
 /* example loading states (kit/gallery.js loadStatus) */
 .ex-stage { position: relative; }
