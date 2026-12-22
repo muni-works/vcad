@@ -11,11 +11,14 @@ use crate::entities::{
     StepSolid,
 };
 use crate::error::StepError;
+use crate::outline::{runs_the_standard_way, Outline};
 use stepperoni::{Parser, StepFile, StepValue};
 
-use vcad_kernel_geom::{Curve3d, GeometryStore};
+use vcad_kernel_geom::{Curve3d, GeometryStore, SurfaceKind};
 use vcad_kernel_primitives::BRepSolid;
-use vcad_kernel_topo::{EdgeId, HalfEdgeId, LoopId, Orientation, ShellType, Topology, VertexId};
+use vcad_kernel_topo::{
+    EdgeId, Face, HalfEdgeId, LoopId, Orientation, ShellType, Topology, VertexId,
+};
 
 /// Number of intermediate points to sample along a curved edge (arc or B-spline).
 const CURVE_SAMPLE_COUNT: usize = 8;
@@ -55,11 +58,19 @@ fn loop_winding_in_uv(
     loop_id: LoopId,
     surface: &dyn vcad_kernel_geom::Surface,
 ) -> Option<f64> {
-    use vcad_kernel_math::Point2;
-    let mut pts: Vec<vcad_kernel_math::Point3> = topo
+    let pts = topo
         .loop_half_edges(loop_id)
         .map(|he| topo.vertices[topo.half_edges[he].origin].point)
         .collect();
+    winding_in_uv(pts, surface)
+}
+
+/// [`loop_winding_in_uv`] of a closed run of points.
+pub(crate) fn winding_in_uv(
+    mut pts: Vec<vcad_kernel_math::Point3>,
+    surface: &dyn vcad_kernel_geom::Surface,
+) -> Option<f64> {
+    use vcad_kernel_math::Point2;
     pts.dedup_by(|a, b| (*a - *b).norm() < 1e-12);
     if pts.len() < 3 {
         return None;
@@ -279,6 +290,58 @@ fn claim_loop_half_edges(topo: &mut Topology, hes: &mut [HalfEdgeId]) -> usize {
         copied += 1;
     }
     copied
+}
+
+/// Turn the outlines of reversed sphere faces about the surface normal.
+///
+/// A circle cuts a sphere in two, and only its direction says which side is
+/// the face. The kernel takes that about the surface normal, a file that
+/// follows the standard about the face normal, and vcad's own files up to 0.11
+/// about the surface normal too. The neighbours tell the two apart.
+fn turn_reversed_sphere_outlines(topo: &mut Topology, geom: &GeometryStore) {
+    let is_reversed_sphere = |face: &Face| {
+        face.orientation == Orientation::Reversed
+            && geom.surfaces[face.surface_index].surface_type() == SurfaceKind::Sphere
+    };
+    if !topo.faces.values().any(is_reversed_sphere) {
+        return;
+    }
+    let mut loops = Vec::new();
+    let mut outlines = Vec::new();
+    let mut numbers: HashMap<EdgeId, u64> = HashMap::default();
+    for face in topo.faces.values() {
+        let bounds = std::iter::once((face.outer_loop, true))
+            .chain(face.inner_loops.iter().map(|&l| (l, false)));
+        for (loop_id, is_outer) in bounds {
+            let hes: Vec<HalfEdgeId> = topo.loop_half_edges(loop_id).collect();
+            outlines.push(Outline {
+                edges: hes
+                    .iter()
+                    .filter_map(|&he| {
+                        let edge = topo.half_edges[he].edge?;
+                        let along = topo.edges[edge].half_edge;
+                        let sense = topo.half_edges[along].origin == topo.half_edges[he].origin;
+                        let next = numbers.len() as u64;
+                        Some((*numbers.entry(edge).or_insert(next), sense))
+                    })
+                    .collect(),
+                points: hes
+                    .iter()
+                    .map(|&he| topo.vertices[topo.half_edges[he].origin].point)
+                    .collect(),
+                surface: geom.surfaces[face.surface_index].as_ref(),
+                same_sense: face.orientation == Orientation::Forward,
+                is_outer,
+            });
+            loops.push((loop_id, is_reversed_sphere(face)));
+        }
+    }
+    let standard = runs_the_standard_way(&outlines);
+    for ((loop_id, reversed_sphere), standard) in loops.into_iter().zip(standard) {
+        if reversed_sphere && standard {
+            topo.reverse_loop(loop_id);
+        }
+    }
 }
 
 /// Read STEP file from a path.
@@ -1161,6 +1224,8 @@ impl<'a> StepReader<'a> {
                 if reoriented_faces == 1 { "" } else { "s" }
             ));
         }
+
+        turn_reversed_sphere_outlines(&mut topo, &geom);
 
         // Create shell and solid. vcad's topology has no open-shell kind: an
         // open face set rides in an Outer shell, and the report's

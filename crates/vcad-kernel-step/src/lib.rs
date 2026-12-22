@@ -47,6 +47,7 @@ mod assembly;
 mod edge_use;
 mod entities;
 mod error;
+mod outline;
 mod pmi;
 mod reader;
 mod reconstruct;

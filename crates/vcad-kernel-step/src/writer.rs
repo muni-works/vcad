@@ -14,6 +14,7 @@ use crate::entities::{
     write_vertex_point, AxisPlacement,
 };
 use crate::error::StepError;
+use crate::outline::{bound_flags, EdgePath, Outline};
 use crate::reconstruct::{
     canonical_split, classify_chain, fit_tol, plan_edge_merges, ChainGeom, ChainPlan,
     EdgeMergePlan, SegEnd,
@@ -333,6 +334,12 @@ struct StepWriter<'a> {
     surface_map: HashMap<usize, u64>,
     /// Maps vcad LoopId to STEP edge loop ID.
     loop_map: HashMap<LoopId, u64>,
+    /// The edges of each written loop with their senses, in loop order.
+    loop_edges: HashMap<LoopId, Vec<(u64, bool)>>,
+    /// The course of every EDGE_CURVE written.
+    edge_paths: HashMap<u64, EdgePath>,
+    /// The position of every VERTEX_POINT written.
+    vertex_points: HashMap<u64, Point3>,
     /// Maps vcad FaceId to STEP face bound ID.
     face_bound_map: HashMap<FaceId, u64>,
     /// Maps vcad FaceId to STEP face ID.
@@ -384,6 +391,9 @@ impl<'a> StepWriter<'a> {
             oriented_edge_map: HashMap::default(),
             surface_map: HashMap::default(),
             loop_map: HashMap::default(),
+            loop_edges: HashMap::default(),
+            edge_paths: HashMap::default(),
+            vertex_points: HashMap::default(),
             face_bound_map: HashMap::default(),
             face_map: HashMap::default(),
             plan: EdgeMergePlan::default(),
@@ -433,12 +443,13 @@ impl<'a> StepWriter<'a> {
     }
 
     fn write_vertices(&mut self) -> Result<(), StepError> {
-        for (vid, _) in &self.solid.topology.vertices {
+        for (vid, vertex) in &self.solid.topology.vertices {
             let point_id = self.point_map[&vid];
             let id = self.alloc_id();
             let entity = write_vertex_point("", point_id);
             self.emit(id, &entity);
             self.vertex_map.insert(vid, id);
+            self.vertex_points.insert(id, vertex.point);
         }
         Ok(())
     }
@@ -787,6 +798,7 @@ impl<'a> StepWriter<'a> {
                 let vertex_id = self.alloc_id();
                 self.emit(vertex_id, &write_vertex_point("", point_id));
                 synth_ids[i] = Some(vertex_id);
+                self.vertex_points.insert(vertex_id, p);
                 (vertex_id, p)
             }
         }
@@ -857,6 +869,22 @@ impl<'a> StepWriter<'a> {
         Some(hit)
     }
 
+    fn record_path(
+        &mut self,
+        id: u64,
+        start_vertex: u64,
+        end_vertex: u64,
+        arc: Option<(Point3, Dir3)>,
+    ) {
+        let path = EdgePath {
+            start: self.vertex_points[&start_vertex],
+            end: self.vertex_points[&end_vertex],
+            arc,
+            closed: start_vertex == end_vertex,
+        };
+        self.edge_paths.insert(id, path);
+    }
+
     fn cache_curve(&mut self, id: u64, start_vertex: u64, end_vertex: u64, geom: CachedGeom) {
         if !self.share_curves {
             return;
@@ -911,6 +939,7 @@ impl<'a> StepWriter<'a> {
         let step_edge_id = self.alloc_id();
         let entity = write_edge_curve("", start_vertex, end_vertex, line_id, true);
         self.emit(step_edge_id, &entity);
+        self.record_path(step_edge_id, start_vertex, end_vertex, None);
         if start_vertex != end_vertex {
             self.cache_curve(step_edge_id, start_vertex, end_vertex, CachedGeom::Line);
         }
@@ -955,6 +984,12 @@ impl<'a> StepWriter<'a> {
         let step_edge_id = self.alloc_id();
         let entity = write_edge_curve("", start_vertex, end_vertex, circle_id, true);
         self.emit(step_edge_id, &entity);
+        self.record_path(
+            step_edge_id,
+            start_vertex,
+            end_vertex,
+            Some((center, normal)),
+        );
         self.cache_curve(
             step_edge_id,
             start_vertex,
@@ -1012,11 +1047,12 @@ impl<'a> StepWriter<'a> {
             if let Some((center, radius, normal)) = self.free_circle_loop(loop_id) {
                 if let Some(cycle) = self.take_circle_cycle(center, radius, normal) {
                     let mut oes = Vec::with_capacity(cycle.len());
-                    for (sid, sense) in cycle {
+                    for &(sid, sense) in &cycle {
                         let oe_id = self.alloc_id();
                         self.emit(oe_id, &write_oriented_edge("", sid, sense));
                         oes.push(oe_id);
                     }
+                    self.loop_edges.insert(loop_id, cycle);
                     let el_id = self.alloc_id();
                     self.emit(el_id, &write_edge_loop("", &oes));
                     self.loop_map.insert(loop_id, el_id);
@@ -1058,6 +1094,7 @@ impl<'a> StepWriter<'a> {
             let rotated: Vec<HalfEdgeId> = (0..n).map(|i| he_ids[(start + i) % n]).collect();
 
             let mut oriented_edge_ids = Vec::new();
+            let mut loop_edges: Vec<(u64, bool)> = Vec::new();
             let mut i = 0;
             while i < n {
                 let he_id = rotated[i];
@@ -1072,12 +1109,14 @@ impl<'a> StepWriter<'a> {
                             let oe_id = self.alloc_id();
                             self.emit(oe_id, &write_oriented_edge("", sid, sense));
                             oriented_edge_ids.push(oe_id);
+                            loop_edges.push((sid, sense));
                         }
                     } else {
                         for (sid, sense) in seg_ids.into_iter().rev() {
                             let oe_id = self.alloc_id();
                             self.emit(oe_id, &write_oriented_edge("", sid, !sense));
                             oriented_edge_ids.push(oe_id);
+                            loop_edges.push((sid, !sense));
                         }
                     }
                     i += run_len;
@@ -1104,6 +1143,7 @@ impl<'a> StepWriter<'a> {
                         let oe_id = self.alloc_id();
                         self.emit(oe_id, &write_oriented_edge("", sid, sense));
                         oriented_edge_ids.push(oe_id);
+                        loop_edges.push((sid, sense));
                     }
                     i += run_len;
                     continue;
@@ -1112,7 +1152,14 @@ impl<'a> StepWriter<'a> {
                 let he = &self.solid.topology.half_edges[he_id];
                 let edge_id = he.edge.expect("checked above");
                 let (step_edge_id, sense) = self.edge_map[&edge_id];
-                let orientation = (self.solid.topology.edges[edge_id].half_edge == he_id) == sense;
+                // In a file with outlines the wrong way round, both sides of
+                // an edge can run the same way.
+                let topo = &self.solid.topology;
+                let first = topo.edges[edge_id].half_edge;
+                let ends = |h| (topo.half_edges[h].origin, topo.half_edge_dest(h));
+                let (from, to) = ends(he_id);
+                let along_first = he_id == first || (from != to && ends(first) == (from, to));
+                let orientation = along_first == sense;
 
                 let oe_id = self.alloc_id();
                 let entity = write_oriented_edge("", step_edge_id, orientation);
@@ -1120,6 +1167,7 @@ impl<'a> StepWriter<'a> {
                 self.oriented_edge_map.insert(he_id, oe_id);
 
                 oriented_edge_ids.push(oe_id);
+                loop_edges.push((step_edge_id, orientation));
                 i += 1;
             }
 
@@ -1127,6 +1175,7 @@ impl<'a> StepWriter<'a> {
             let entity = write_edge_loop("", &oriented_edge_ids);
             self.emit(el_id, &entity);
             self.loop_map.insert(loop_id, el_id);
+            self.loop_edges.insert(loop_id, loop_edges);
         }
 
         self.plan = plan;
@@ -1393,6 +1442,7 @@ impl<'a> StepWriter<'a> {
         let canonical_is_a = (self.solid.topology.edges[edge_id].half_edge == a) == line_sense;
 
         let mut oriented: Vec<u64> = Vec::new();
+        let mut loop_edges: Vec<(u64, bool)> = Vec::new();
         // Emit: a, circle at dest(a), b, circle at dest(b).
         for this_he in [a, b] {
             let orientation = if this_he == a {
@@ -1403,6 +1453,7 @@ impl<'a> StepWriter<'a> {
             let oe_id = self.alloc_id();
             self.emit(oe_id, &write_oriented_edge("", step_line_id, orientation));
             oriented.push(oe_id);
+            loop_edges.push((step_line_id, orientation));
 
             let v_end = self.solid.topology.half_edge_dest(this_he);
             let p_end = self.solid.topology.vertices[v_end].point;
@@ -1423,6 +1474,7 @@ impl<'a> StepWriter<'a> {
             self.emit(anti_point_id, &write_cartesian_point(&antipode, ""));
             let anti_vertex_id = self.alloc_id();
             self.emit(anti_vertex_id, &write_vertex_point("", anti_point_id));
+            self.vertex_points.insert(anti_vertex_id, antipode);
 
             let arc1 = self.write_arc_edge_curve(sv, anti_vertex_id, p_end, center, radius, normal);
             let arc2 =
@@ -1431,11 +1483,13 @@ impl<'a> StepWriter<'a> {
                 let oe_id = self.alloc_id();
                 self.emit(oe_id, &write_oriented_edge("", arc, sense));
                 oriented.push(oe_id);
+                loop_edges.push((arc, sense));
             }
         }
 
         let el_id = self.alloc_id();
         self.emit(el_id, &write_edge_loop("", &oriented));
+        self.loop_edges.insert(loop_id, loop_edges);
         Some(el_id)
     }
 
@@ -1498,7 +1552,39 @@ impl<'a> StepWriter<'a> {
     }
 
     fn write_faces(&mut self) -> Result<(), StepError> {
-        let topo = &self.solid.topology;
+        let solid = self.solid;
+        let topo = &solid.topology;
+
+        // Every face's outlines, the outer one first, in the order of the
+        // loop below.
+        let outline_of = |l: &LoopId| {
+            let edges = self.loop_edges[l].clone();
+            let points = edges
+                .iter()
+                .flat_map(|(id, sense)| self.edge_paths[id].points(*sense))
+                .collect();
+            (edges, points)
+        };
+        let outlines: Vec<Outline> = topo
+            .faces
+            .values()
+            .flat_map(|face| {
+                std::iter::once((&face.outer_loop, true))
+                    .chain(face.inner_loops.iter().map(|l| (l, false)))
+                    .map(|(l, is_outer)| {
+                        let (edges, points) = outline_of(l);
+                        Outline {
+                            edges,
+                            points,
+                            surface: solid.geometry.surfaces[face.surface_index].as_ref(),
+                            same_sense: face.orientation == Orientation::Forward,
+                            is_outer,
+                        }
+                    })
+            })
+            .collect();
+        let mut flags = bound_flags(&outlines).into_iter();
+        let mut next_flag = || flags.next().expect("one flag per outline");
 
         for (face_id, face) in &topo.faces {
             let surface_id = self.surface_map[&face.surface_index];
@@ -1506,7 +1592,7 @@ impl<'a> StepWriter<'a> {
             // Write outer bound
             let outer_loop_id = self.loop_map[&face.outer_loop];
             let outer_bound_id = self.alloc_id();
-            let entity = write_face_bound("", outer_loop_id, true, true);
+            let entity = write_face_bound("", outer_loop_id, next_flag(), true);
             self.emit(outer_bound_id, &entity);
 
             let mut bound_ids = vec![outer_bound_id];
@@ -1515,7 +1601,7 @@ impl<'a> StepWriter<'a> {
             for inner_loop in &face.inner_loops {
                 let inner_loop_id = self.loop_map[inner_loop];
                 let inner_bound_id = self.alloc_id();
-                let entity = write_face_bound("", inner_loop_id, true, false);
+                let entity = write_face_bound("", inner_loop_id, next_flag(), false);
                 self.emit(inner_bound_id, &entity);
                 bound_ids.push(inner_bound_id);
             }

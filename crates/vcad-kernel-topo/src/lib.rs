@@ -469,6 +469,28 @@ impl Topology {
         }
     }
 
+    /// Walk one loop the other way round. Which half-edges pair up or form an
+    /// edge stays the same, so its neighbours still find it.
+    pub fn reverse_loop(&mut self, loop_id: LoopId) {
+        let hes: Vec<HalfEdgeId> = self.loop_half_edges(loop_id).collect();
+        let n = hes.len();
+        let origins: Vec<VertexId> = hes.iter().map(|&he| self.half_edges[he].origin).collect();
+        for (i, &id) in hes.iter().enumerate() {
+            let he = &mut self.half_edges[id];
+            std::mem::swap(&mut he.next, &mut he.prev);
+            he.origin = origins[(i + 1) % n];
+        }
+        for (i, &vertex) in origins.iter().enumerate() {
+            if self.vertices[vertex].half_edge == Some(hes[i]) {
+                self.vertices[vertex].half_edge = Some(hes[(i + n - 1) % n]);
+            }
+        }
+        // It starts at its old last corner, as in `reverse_loops`.
+        if n >= 2 {
+            self.loops[loop_id].half_edge = hes[n - 2];
+        }
+    }
+
     /// Count half-edges in a loop.
     pub fn loop_len(&self, loop_id: LoopId) -> usize {
         self.loop_half_edges(loop_id).count()
@@ -597,6 +619,27 @@ mod tests {
         assert_eq!(topo.loop_vertices(wall), [high, high, low, low]);
         topo.reverse_loops();
         assert_eq!(topo.loop_half_edges(wall).collect::<Vec<_>>(), h);
+    }
+
+    /// One loop turned alone reads as it does when all are.
+    #[test]
+    fn one_loop_can_be_turned_alone() {
+        let mut topo = Topology::new();
+        let corners = [0.0, 1.0, 2.0, 3.0].map(|x| topo.add_vertex(Point3::new(x, x * x, 0.0)));
+        let h = corners.map(|v| topo.add_half_edge(v));
+        let turned = topo.add_loop(&h);
+        let g = corners.map(|v| topo.add_half_edge(v));
+        let other = topo.add_loop(&g);
+        topo.reverse_loop(turned);
+        let [a, b, c, d] = corners;
+        assert_eq!(topo.loop_vertices(turned), [d, c, b, a]);
+        assert_eq!(topo.loop_vertices(other), corners);
+        for v in corners {
+            let named = topo.vertices[v].half_edge.unwrap();
+            assert_eq!(topo.half_edges[named].origin, v);
+        }
+        topo.reverse_loop(turned);
+        assert_eq!(topo.loop_half_edges(turned).collect::<Vec<_>>(), h);
     }
 
     /// A half-edge wired into a second loop leaves the first loop's chain
