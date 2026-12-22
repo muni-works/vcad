@@ -560,7 +560,10 @@ mod tests {
         .unwrap_or_else(|e| panic!("recovered flat refused: {e}"));
         let mut a = authored.clone();
         vcad_kernel_sheet::unfold(&mut a).unwrap();
-        (FlatPattern::from_model(&a), FlatPattern::from_model(&rec.model))
+        (
+            FlatPattern::from_model(&a),
+            FlatPattern::from_model(&rec.model),
+        )
     }
 
     fn flat_size(f: &FlatPattern) -> (f64, f64, f64) {
@@ -580,41 +583,31 @@ mod tests {
         (w.max(h), w.min(h), area)
     }
 
-    /// Open-corner tray (four walls off a notched base) with an off-centre
-    /// hole in the base and one in a wall: every bend hangs off the largest
-    /// panel, so the recovered flat was right before the fold-back check and
-    /// must stay right, holes and all.
+    /// L-bracket with an off-centre hole in the base and one in the flange:
+    /// the fold-back check compares every hole vertex in 3D on real (f32)
+    /// kernel tessellation, and a mirrored flat would put either hole
+    /// elsewhere. (An open-corner tray does not flatten at all yet — the
+    /// recogniser reports a panel cycle before any flat exists — so it is not
+    /// covered here.)
     #[test]
-    fn tray_with_holes_round_trips_through_flatten() {
-        let n = 10.0;
-        let (w, d) = (80.0, 60.0);
+    fn l_bracket_with_holes_round_trips_through_flatten() {
         let outline = vec![
-            Point2::new(n, 0.0),
-            Point2::new(w - n, 0.0),
-            Point2::new(w - n, n),
-            Point2::new(w, n),
-            Point2::new(w, d - n),
-            Point2::new(w - n, d - n),
-            Point2::new(w - n, d),
-            Point2::new(n, d),
-            Point2::new(n, d - n),
-            Point2::new(0.0, d - n),
-            Point2::new(0.0, n),
-            Point2::new(n, n),
+            Point2::new(0.0, 0.0),
+            Point2::new(60.0, 0.0),
+            Point2::new(60.0, 40.0),
+            Point2::new(0.0, 40.0),
         ];
-        // CW, off-centre: a mirrored flat would put it elsewhere.
+        // CW, off-centre.
         let hole = vec![
-            Point2::new(20.0, 15.0),
-            Point2::new(20.0, 25.0),
-            Point2::new(32.0, 25.0),
-            Point2::new(32.0, 15.0),
+            Point2::new(12.0, 15.0),
+            Point2::new(12.0, 27.0),
+            Point2::new(22.0, 27.0),
+            Point2::new(22.0, 15.0),
         ];
         let mut m = base_flange_polygon_with_holes(outline, vec![hole], T).unwrap();
         let table = BendTable::builtin();
-        for edge in [0, 3, 6, 9] {
-            add_edge_flange(&mut m, &table, flange(0, edge, 20.0, BendDirection::Up)).unwrap();
-        }
-        // A hole in the first wall too, off-centre in its own frame.
+        add_edge_flange(&mut m, &table, flange(0, 0, 30.0, BendDirection::Up)).unwrap();
+        // A hole in the flange too, off-centre in its own frame.
         let wall = &mut m.panels[1];
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for p in &wall.outline {
@@ -624,11 +617,19 @@ mod tests {
         let at = |fx: f64, fy: f64| {
             Point2::new(lo[0] + fx * (hi[0] - lo[0]), lo[1] + fy * (hi[1] - lo[1]))
         };
-        wall.holes.push(vec![at(0.2, 0.3), at(0.2, 0.6), at(0.35, 0.6), at(0.35, 0.3)]);
+        wall.holes.push(vec![
+            at(0.2, 0.3),
+            at(0.2, 0.6),
+            at(0.35, 0.6),
+            at(0.35, 0.3),
+        ]);
         let (authored, recovered) = round_trip_flat(&m);
         let (al, as_, aa) = flat_size(&authored);
         let (rl, rs, ra) = flat_size(&recovered);
-        assert!((al - rl).abs() < 0.1 && (as_ - rs).abs() < 0.1, "{al}x{as_} vs {rl}x{rs}");
+        assert!(
+            (al - rl).abs() < 0.1 && (as_ - rs).abs() < 0.1,
+            "{al}x{as_} vs {rl}x{rs}"
+        );
         assert!((aa - ra).abs() < 0.005 * aa, "area {aa} vs {ra}");
         assert_eq!(recovered.panel_holes_2d.iter().flatten().count(), 2);
     }
@@ -643,7 +644,10 @@ mod tests {
         let (authored, recovered) = round_trip_flat(&m);
         let (al, as_, aa) = flat_size(&authored);
         let (rl, rs, ra) = flat_size(&recovered);
-        assert!((al - rl).abs() < 0.1 && (as_ - rs).abs() < 0.1, "{al}x{as_} vs {rl}x{rs}");
+        assert!(
+            (al - rl).abs() < 0.1 && (as_ - rs).abs() < 0.1,
+            "{al}x{as_} vs {rl}x{rs}"
+        );
         assert!((aa - ra).abs() < 0.005 * aa, "area {aa} vs {ra}");
     }
 

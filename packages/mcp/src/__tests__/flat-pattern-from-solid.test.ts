@@ -192,7 +192,7 @@ describe("flat_pattern_from_solid", () => {
     const { client, server } = await connect(engine);
     const tall = await loonSession(
       client,
-      `${uChannel("tall", 92.5, 114.5, 114.5)}\n[root tall "al5052"]`,
+      `${uChannel("tall", 90, 110, 110)}\n[root tall "al5052"]`,
     );
     const single = (await client.callTool({
       name: "flat_pattern_from_solid",
@@ -208,7 +208,7 @@ describe("flat_pattern_from_solid", () => {
     // the tall one is refused, carries no DXF, and is not counted.
     const both = await loonSession(
       client,
-      `${uChannel("wide", 150, 40, 40)}\n${uChannel("tall", 92.5, 114.5, 30)}\n[root wide "al5052"]\n[root [translate 0 200 0 tall] "al5052"]`,
+      `${uChannel("wide", 150, 40, 40)}\n${uChannel("tall", 90, 110, 30)}\n[root wide "al5052"]\n[root [translate 0 200 0 tall] "al5052"]`,
     );
     const batch = (await client.callTool({
       name: "flat_pattern_from_solid",

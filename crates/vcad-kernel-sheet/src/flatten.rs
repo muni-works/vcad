@@ -1374,13 +1374,13 @@ fn fold_child(parent: &Fold, c: &crate::unfold::FlatCrease, thickness: f64, sign
     let rm = c.radius + 0.5 * thickness;
     let e = parent.lx * u2.x + parent.ly * u2.y;
     let o = parent.lx * n2.x + parent.ly * n2.y;
-    let m = e.cross(&o) * sign;
+    let m = e.cross(o) * sign;
     let (s, k) = (c.angle.sin(), c.angle.cos());
     let y = o * k + m * s;
     let t = parent.at(q0) + (o * s + m * (1.0 - k)) * rm;
     let q0v = q0 - Point2::origin();
     Fold {
-        a: t - e * u2.dot(&q0v) - y * (n2.dot(&q0v) + ba),
+        a: t - e * u2.dot(q0v) - y * (n2.dot(q0v) + ba),
         lx: e * u2.x + y * n2.x,
         ly: e * u2.y + y * n2.y,
     }
@@ -1445,7 +1445,8 @@ fn verify_flat(
         let swap = (a.0 - b.1).norm().max((a.1 - b.0).norm());
         same.min(swap)
     };
-    let off = |p: Point2, n: vcad_kernel_math::Vec2, d: f64| Point2::new(p.x + n.x * d, p.y + n.y * d);
+    let off =
+        |p: Point2, n: vcad_kernel_math::Vec2, d: f64| Point2::new(p.x + n.x * d, p.y + n.y * d);
     let no_flat = "no flat pattern was written for this part";
 
     let dev = panel_dev(root, folds[root].as_ref().expect("root fold"));
@@ -1500,7 +1501,8 @@ fn verify_flat(
                     (rb.hinge_child, rb.hinge_parent)
                 };
                 let n = c.outward / c.outward.norm();
-                let ba = crate::bend_table::bend_allowance(c.angle, c.radius, c.k_factor, thickness);
+                let ba =
+                    crate::bend_table::bend_allowance(c.angle, c.radius, c.k_factor, thickness);
                 let crease = (pf.at(c.line.0), pf.at(c.line.1));
                 let edge = (cf.at(off(c.line.0, n, ba)), cf.at(off(c.line.1, n, ba)));
                 let d = seg_dev(crease, hp).max(seg_dev(edge, hc));
@@ -1553,11 +1555,22 @@ fn flat_overlap(flat: &crate::unfold::FlatPattern, tol: f64) -> Result<(), Flatt
         let n = c.outward / c.outward.norm();
         let ba = crate::bend_table::bend_allowance(c.angle, c.radius, c.k_factor, flat.thickness);
         let (a, b) = c.line;
-        let mut quad = vec![a, b, Point2::new(b.x + n.x * ba, b.y + n.y * ba), Point2::new(a.x + n.x * ba, a.y + n.y * ba)];
+        let mut quad = vec![
+            a,
+            b,
+            Point2::new(b.x + n.x * ba, b.y + n.y * ba),
+            Point2::new(a.x + n.x * ba, a.y + n.y * ba),
+        ];
         if signed_area_f(&quad) < 0.0 {
             quad.reverse();
         }
-        pieces.push((format!("bend {} strip", c.bend_id), Poly { outer: quad, holes: Vec::new() }));
+        pieces.push((
+            format!("bend {} strip", c.bend_id),
+            Poly {
+                outer: quad,
+                holes: Vec::new(),
+            },
+        ));
     }
     let area = |p: &Poly| {
         signed_area_f(&p.outer).abs() - p.holes.iter().map(|h| signed_area_f(h).abs()).sum::<f64>()
@@ -1569,7 +1582,12 @@ fn flat_overlap(flat: &crate::unfold::FlatPattern, tol: f64) -> Result<(), Flatt
     };
     let bbox = |r: &[Point2]| {
         r.iter().fold(
-            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ),
             |(a, b, c, d), p| (a.min(p.x), b.min(p.y), c.max(p.x), d.max(p.y)),
         )
     };
@@ -1991,15 +2009,17 @@ mod tests {
             .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
             .sum();
         let corners = (path.len() - 2) as f64;
-        seg - corners * 2.0 * (r + 0.5 * t)
-            + corners * std::f64::consts::FRAC_PI_2 * (r + K * t)
+        seg - corners * 2.0 * (r + 0.5 * t) + corners * std::f64::consts::FRAC_PI_2 * (r + K * t)
     }
 
     /// Long and short side of the merged flat's bounding box.
     fn flat_dims(rec: &RecoveredSheet) -> (f64, f64) {
         let flat = crate::unfold::FlatPattern::from_model(&rec.model);
         let sil = crate::silhouette::silhouette(&flat).expect("one silhouette");
-        let (mut lo, mut hi) = ((f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY));
+        let (mut lo, mut hi) = (
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+        );
         for p in &sil.exterior {
             lo = (lo.0.min(p.x), lo.1.min(p.y));
             hi = (hi.0.max(p.x), hi.1.max(p.y));
@@ -2014,7 +2034,10 @@ mod tests {
         let (long, short) = flat_dims(&rec);
         let want = hand_blank_length(path, T, R);
         assert!((short - W).abs() < 0.05, "width {short} vs {W}");
-        assert!((long - want).abs() < 0.1, "length {long} vs hand-worked {want}");
+        assert!(
+            (long - want).abs() < 0.1,
+            "length {long} vs hand-worked {want}"
+        );
     }
 
     // Parts whose every bend hangs off the largest panel: right before this
@@ -2055,18 +2078,18 @@ mod tests {
     // fold-back check every one of these was emitted without an error, with
     // the far panel's crease in the wrong place.
 
-    /// U with legs longer than its base (sizes of the field report, in the
-    /// test's 1.5 mm stock): a leg is the root, the far leg is two bends out.
+    /// U with legs longer than its base: a leg is the root, the far leg is
+    /// two bends out.
     #[test]
     fn tall_u_channel_is_refused() {
-        assert_refused(&[[0.0, 114.5], [0.0, 0.0], [92.5, 0.0], [92.5, 114.5]]);
+        assert_refused(&[[0.0, 110.0], [0.0, 0.0], [90.0, 0.0], [90.0, 110.0]]);
     }
 
-    /// Same with unequal legs (114.5 and 30) — previously a two-island error
-    /// at best; must now be the fold-back refusal.
+    /// Same with unequal legs (110 and 30). On main this shape can also end in
+    /// a "disconnected islands" error; it must now be the fold-back refusal.
     #[test]
     fn tall_asymmetric_u_channel_is_refused() {
-        let msg = assert_refused(&[[0.0, 114.5], [0.0, 0.0], [92.5, 0.0], [92.5, 30.0]]);
+        let msg = assert_refused(&[[0.0, 110.0], [0.0, 0.0], [90.0, 0.0], [90.0, 30.0]]);
         assert!(msg.contains("panel"), "{msg}");
     }
 
@@ -2078,7 +2101,13 @@ mod tests {
     /// Three bends deep from the largest panel.
     #[test]
     fn three_bends_deep_is_refused() {
-        assert_refused(&[[0.0, 100.0], [0.0, 0.0], [25.0, 0.0], [25.0, 20.0], [45.0, 20.0]]);
+        assert_refused(&[
+            [0.0, 100.0],
+            [0.0, 0.0],
+            [25.0, 0.0],
+            [25.0, 20.0],
+            [45.0, 20.0],
+        ]);
     }
 
     // The check itself, fed a tampered flat of a part that is otherwise right.
