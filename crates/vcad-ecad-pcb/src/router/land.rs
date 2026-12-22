@@ -163,13 +163,26 @@ fn via_on_layer(v: &Via, layer: PcbLayer) -> bool {
 /// copper the way KiCad joins it: another trace's width, a via, a pad's real
 /// shape, or a same-net zone on the layer.
 pub fn end_on_copper(pcb: &Pcb, ti: usize, q: Vec2, layer: PcbLayer, net: &str) -> bool {
+    on_copper(pcb, ti, q, layer, net, 1.0)
+}
+
+/// How far from a via's centre, as a fraction of its radius, an end must lie
+/// for the landing pass to leave it alone. KiCad joins an end anywhere inside
+/// the via, but one a micron inside the rim is an open after any rounding, so
+/// the pass snaps such ends to the centre.
+const VIA_FIRM: f64 = 0.5;
+
+/// [`end_on_copper`] with vias counted only within `via_reach` × radius.
+fn on_copper(pcb: &Pcb, ti: usize, q: Vec2, layer: PcbLayer, net: &str, via_reach: f64) -> bool {
     pcb.traces.iter().enumerate().any(|(j, u)| {
         j != ti
             && u.net == net
             && u.layer == layer
             && dist(q, closest_on_segment(q, u.start, u.end)) <= u.width / 2.0 + ON_EPS
     }) || pcb.vias.iter().any(|v| {
-        v.net == net && via_on_layer(v, layer) && dist(q, v.position) <= v.diameter / 2.0 + ON_EPS
+        v.net == net
+            && via_on_layer(v, layer)
+            && dist(q, v.position) <= via_reach * v.diameter / 2.0 + ON_EPS
     }) || pcb.footprints.iter().any(|fp| {
         fp.pads.iter().any(|p| {
             p.net.as_deref() == Some(net) && p.layers.contains(&layer) && point_on_pad(fp, p, q)
@@ -241,7 +254,7 @@ pub fn land_trace_ends(pcb: &mut Pcb, obstacles: &Pcb) -> LandReport {
     for ti in 0..pcb.traces.len() {
         let t = pcb.traces[ti].clone();
         for (is_end, q) in [(false, t.start), (true, t.end)] {
-            if end_on_copper(pcb, ti, q, t.layer, &t.net)
+            if on_copper(pcb, ti, q, t.layer, &t.net, VIA_FIRM)
                 || added
                     .iter()
                     .any(|s| s.net == t.net && s.layer == t.layer && dist(s.start, q) <= ON_EPS)
@@ -545,6 +558,33 @@ mod tests {
 
     /// An end already on copper (end-to-end joint, T onto the centre line,
     /// inside a rect pad) is left alone.
+    /// hart's +3V3: an F.Cu end 0.199 mm off the centre of a 0.4 mm via is
+    /// joined by KiCad, but only by a micron; it is snapped to the centre.
+    #[test]
+    fn end_on_a_via_rim_is_snapped_to_its_centre() {
+        let mut pcb = board();
+        pcb.traces
+            .push(trace((10.0, 55.44), (13.57, 55.44), "+3V3"));
+        pcb.vias.push(Via {
+            position: Vec2::new(13.547574, 55.242426),
+            diameter: 0.4,
+            drill: 0.2,
+            start_layer: PcbLayer::FCu,
+            end_layer: PcbLayer::BCu,
+            net: "+3V3".into(),
+            source: None,
+            via_type: None,
+        });
+        let obstacles = pcb.clone();
+        let r = land_trace_ends(&mut pcb, &obstacles);
+        assert_eq!(r.landed, 1, "{r:?}");
+        let stub = pcb.traces.last().unwrap();
+        assert!(
+            dist(stub.end, Vec2::new(13.547574, 55.242426)) < 1e-9
+                || dist(stub.start, Vec2::new(13.547574, 55.242426)) < 1e-9
+        );
+    }
+
     #[test]
     fn landed_ends_are_untouched() {
         let mut pcb = board();
