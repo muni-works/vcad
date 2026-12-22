@@ -385,23 +385,29 @@ mod tests {
     }
 
     /// Two nets: the stub would cross foreign copper, so it is not placed and
-    /// the end is reported instead of being silently left.
+    /// the end is reported instead of being silently left. Without the foreign
+    /// track the same stub is placed, so nothing else is what refuses it.
     #[test]
     fn illegal_stub_is_reported_not_placed() {
-        let mut pcb = board();
-        pcb.traces.push(trace((0.0, 0.0), (0.0, 5.0), "A"));
-        pcb.traces.push(trace((0.09, 2.5), (3.0, 2.5), "A"));
-        // a foreign track hugging the gap between the stem end and the bar
-        pcb.traces.push(trace((0.045, 1.0), (0.045, 4.0), "B"));
-        let obstacles = pcb.clone();
-        let n = pcb.traces.len();
-        let r = land_trace_ends(&mut pcb, &obstacles);
-        assert_eq!(pcb.traces.len(), n, "no stub may be placed");
-        assert_eq!(r.landed, 0);
-        assert!(r
-            .stranded
-            .iter()
-            .any(|(q, net, _)| net == "A" && dist(*q, Vec2::new(0.09, 2.5)) < 1e-9));
+        let land = |foreign: bool| {
+            let mut pcb = board();
+            pcb.traces.push(trace((20.0, 5.0), (20.0, 10.0), "A"));
+            pcb.traces.push(trace((20.09, 7.5), (23.0, 7.5), "A"));
+            if foreign {
+                // hugging the gap between the stem end and the bar
+                pcb.traces.push(trace((20.045, 6.0), (20.045, 9.0), "B"));
+            }
+            let obstacles = pcb.clone();
+            let n = pcb.traces.len();
+            let r = land_trace_ends(&mut pcb, &obstacles);
+            let reported = r
+                .stranded
+                .iter()
+                .any(|(q, net, _)| net == "A" && dist(*q, Vec2::new(20.09, 7.5)) < 1e-9);
+            (pcb.traces.len() - n, r.landed, reported)
+        };
+        assert_eq!(land(true), (0, 0, true), "no stub may be placed");
+        assert_eq!(land(false), (1, 1, false));
     }
 
     /// The stub would lie wholly inside a no-track area: same treatment. The
@@ -410,10 +416,10 @@ mod tests {
     fn no_stub_is_added_inside_a_no_track_area() {
         let landed = |layer: PcbLayer, no_tracks: bool| {
             let mut pcb = board();
-            pcb.traces.push(trace((0.0, 0.0), (0.0, 5.0), "A"));
-            pcb.traces.push(trace((0.09, 2.5), (3.0, 2.5), "A"));
+            pcb.traces.push(trace((20.0, 5.0), (20.0, 10.0), "A"));
+            pcb.traces.push(trace((20.09, 7.5), (23.0, 7.5), "A"));
             pcb.keepouts = vec![vcad_ir::ecad::Keepout {
-                outline: [(-1.0, 1.0), (4.0, 1.0), (4.0, 4.0), (-1.0, 4.0)]
+                outline: [(19.0, 6.0), (24.0, 6.0), (24.0, 9.0), (19.0, 9.0)]
                     .map(|(x, y)| Vec2::new(x, y))
                     .to_vec(),
                 layers: vec![layer],
@@ -427,7 +433,7 @@ mod tests {
             let reported = r
                 .stranded
                 .iter()
-                .any(|(q, _, _)| dist(*q, Vec2::new(0.09, 2.5)) < 1e-9);
+                .any(|(q, _, _)| dist(*q, Vec2::new(20.09, 7.5)) < 1e-9);
             (r.landed, reported)
         };
         assert_eq!(landed(PcbLayer::FCu, true), (0, true));
@@ -610,16 +616,20 @@ mod tests {
         );
     }
 
+    /// Ends that KiCad already joins get no stub: a T onto the centre line, one
+    /// inside the bar's width but off its centre line, and end-to-end joints.
     #[test]
     fn landed_ends_are_untouched() {
         let mut pcb = board();
-        pcb.traces.push(trace((0.0, 0.0), (0.0, 5.0), "A"));
-        pcb.traces.push(trace((0.0, 2.5), (3.0, 2.5), "A"));
-        pcb.traces.push(trace((3.0, 2.5), (3.0, 4.0), "A"));
+        pcb.traces.push(trace((20.0, 5.0), (20.0, 10.0), "A"));
+        pcb.traces.push(trace((20.0, 7.5), (23.0, 7.5), "A"));
+        pcb.traces.push(trace((23.0, 7.5), (23.0, 9.0), "A"));
+        pcb.traces.push(trace((20.03, 9.0), (23.0, 9.0), "A"));
         let obstacles = pcb.clone();
         let r = land_trace_ends(&mut pcb, &obstacles);
-        assert_eq!(r.landed, 0);
-        assert_eq!(pcb.traces.len(), 3);
+        assert_eq!(r.landed, 0, "{r:?}");
+        assert!(r.stranded.is_empty(), "{r:?}");
+        assert_eq!(pcb.traces.len(), 4);
     }
 
     /// One 2 x 1 mm pad at (10, 10), in the given shape and turned by `rot`.
