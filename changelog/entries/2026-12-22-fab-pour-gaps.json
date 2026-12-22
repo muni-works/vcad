@@ -1,0 +1,17 @@
+{
+  "id": "2026-12-22-fab-pour-gaps",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Gerber pours keep their gaps; touching pours refused",
+  "summary": "Copper pours could be made without the gaps around pads, tracks and cutouts. The gaps are now cleared. Export now refuses a board whose pours of different nets overlap or touch.",
+  "features": [
+    "pcb",
+    "gerber",
+    "copper-pour"
+  ],
+  "mcpTools": [
+    "export_gerber",
+    "fab_prep"
+  ]
+}

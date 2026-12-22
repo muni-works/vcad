@@ -121,6 +121,169 @@ pub(crate) fn fill_zone(pcb: &Pcb, zone: &Zone) -> FilledZone {
     }
 }
 
+/// One connected piece of poured copper: an outline and the gaps in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PourPiece {
+    /// Net the copper belongs to.
+    pub net: String,
+    /// Outer ring (CCW, not closed).
+    pub outer: Vec<Vec2>,
+    /// Gaps inside `outer` (CW, not closed).
+    pub holes: Vec<Vec<Vec2>>,
+}
+
+/// Two pours of different nets touch or cover the same area.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error(
+    "the copper pours of nets \"{a}\" and \"{b}\" on {layer:?} touch or overlap, which would short them. \
+     vcad doesn't use zone priorities yet. If this board comes from KiCad, export its \
+     fabrication files from KiCad; otherwise change the outlines so that there is a gap between them"
+)]
+pub struct PourOverlap {
+    /// Net of one pour.
+    pub a: String,
+    /// Net of the other pour.
+    pub b: String,
+    /// Layer both are on.
+    pub layer: PcbLayer,
+}
+
+/// The poured copper of one layer, in an order that is safe to paint.
+///
+/// Fab formats paint a piece by filling its outline and then clearing its gaps,
+/// and clearing removes whatever was painted there before. So no two pieces may
+/// share copper, and a piece has to come before those inside its gaps: a plane
+/// before the island in it, and that before an island in the island.
+///
+/// Pours of one net, or of nets joined by a net tie, are merged where they meet.
+/// Pours of other nets that meet are an error, even if they only share an edge.
+pub fn pours_in_paint_order(pcb: &Pcb, layer: PcbLayer) -> Result<Vec<PourPiece>, PourOverlap> {
+    // The pieces of each zone. Pieces of one zone never overlap.
+    let zones: Vec<(&str, Vec<Poly>)> = pcb
+        .zones
+        .iter()
+        .filter(|z| z.layer == layer)
+        .map(|zone| (zone.net.as_str(), pieces_of(fill_zone(pcb, zone))))
+        .collect();
+
+    // Merge the zones that share copper; `group[i]` is the lowest zone in it.
+    let mut group: Vec<usize> = (0..zones.len()).collect();
+    for i in 0..zones.len() {
+        for j in 0..i {
+            if !pours_meet(&zones[i].1, &zones[j].1) {
+                continue;
+            }
+            let (a, b) = (zones[j].0, zones[i].0);
+            let tied = |t: &vcad_ir::ecad::NetTie| {
+                t.nets.iter().any(|n| n == a) && t.nets.iter().any(|n| n == b)
+            };
+            if a != b && !pcb.net_ties.iter().any(tied) {
+                return Err(PourOverlap {
+                    a: a.to_string(),
+                    b: b.to_string(),
+                    layer,
+                });
+            }
+            let (from, to) = (group[i].max(group[j]), group[i].min(group[j]));
+            group
+                .iter_mut()
+                .filter(|g| **g == from)
+                .for_each(|g| *g = to);
+        }
+    }
+
+    let mut pieces: Vec<(&str, Poly)> = Vec::new();
+    for g in 0..zones.len() {
+        let members: Vec<usize> = (0..zones.len()).filter(|&i| group[i] == g).collect();
+        let polys: Vec<Poly> = members.iter().flat_map(|&i| zones[i].1.clone()).collect();
+        let polys = if members.len() > 1 {
+            poly2d::union_all(&polys)
+        } else {
+            polys
+        };
+        pieces.extend(polys.into_iter().map(|p| (zones[g].0, p)));
+    }
+
+    // Nothing overlaps any more, so a piece inside a gap is smaller than the
+    // outline around it.
+    pieces.sort_by(|a, b| outline_area(&b.1).total_cmp(&outline_area(&a.1)));
+    Ok(pieces
+        .into_iter()
+        .map(|(net, p)| PourPiece {
+            net: net.to_string(),
+            outer: pts_to_ring(&p.outer),
+            holes: p.holes.iter().map(|h| pts_to_ring(h)).collect(),
+        })
+        .collect())
+}
+
+/// Area inside the outer ring, gaps included.
+fn outline_area(piece: &Poly) -> f64 {
+    poly2d::signed_area_f(&piece.outer).abs()
+}
+
+/// The pieces of a fill, which lists each outline followed by its own gaps.
+fn pieces_of(fill: FilledZone) -> Vec<Poly> {
+    let mut pieces: Vec<Poly> = Vec::new();
+    for ring in fill.polygons.iter().filter(|r| r.len() >= 3) {
+        let ring = ring_to_pts(ring);
+        match pieces.last_mut() {
+            Some(piece) if poly2d::signed_area_f(&ring) < 0.0 => piece.holes.push(ring),
+            _ => pieces.push(Poly::new(ccw(ring))),
+        }
+    }
+    pieces
+}
+
+/// Whether the copper of two fills overlaps or touches, on poly2d's 1 µm grid.
+fn pours_meet(a: &[Poly], b: &[Poly]) -> bool {
+    a.iter().any(|p| {
+        let ((px0, py0), (px1, py1)) = p.bbox();
+        let g = poly2d::GRID_MM;
+        let near: Vec<&Poly> = b
+            .iter()
+            .filter(|q| {
+                let ((qx0, qy0), (qx1, qy1)) = q.bbox();
+                px0 <= qx1 + g && px1 + g >= qx0 && py0 <= qy1 + g && py1 + g >= qy0
+            })
+            .collect();
+        // Pieces that overlap or share an edge come out of a union as one.
+        // Corners that only touch stay apart there, so look for those as well.
+        near.iter().any(|q| {
+            poly2d::union_all(&[p.clone(), (*q).clone()]).len() < 2
+                || corner_on_edge(p, q)
+                || corner_on_edge(q, p)
+        })
+    })
+}
+
+/// Whether a corner of `p` lies on an edge of `q`.
+fn corner_on_edge(p: &Poly, q: &Poly) -> bool {
+    let g = poly2d::GRID_MM;
+    let ((x0, y0), (x1, y1)) = q.bbox();
+    let corners: Vec<Point2> = std::iter::once(&p.outer)
+        .chain(&p.holes)
+        .flatten()
+        .filter(|c| c.x >= x0 - g && c.x <= x1 + g && c.y >= y0 - g && c.y <= y1 + g)
+        .copied()
+        .collect();
+    std::iter::once(&q.outer).chain(&q.holes).any(|ring| {
+        (0..ring.len()).any(|i| {
+            let (s, e) = (ring[i], ring[(i + 1) % ring.len()]);
+            let (dx, dy) = (e.x - s.x, e.y - s.y);
+            let l2 = dx * dx + dy * dy;
+            corners.iter().any(|c| {
+                let t = if l2 > 0.0 {
+                    (((c.x - s.x) * dx + (c.y - s.y) * dy) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (c.x - s.x - t * dx).hypot(c.y - s.y - t * dy) <= g
+            })
+        })
+    })
+}
+
 /// Points where the zone's own net has copper that the pour can flood into: its
 /// pads on this layer, its vias (a via floods every layer it spans), and its
 /// traces on this layer — sampled along their length, since a trace can cross an

@@ -5684,8 +5684,10 @@ dependencies = [
 name = "vcad-ecad-export"
 version = "0.11.0"
 dependencies = [
+ "serde_json",
  "thiserror 2.0.21",
  "vcad-ecad-pcb",
+ "vcad-ecad-symbols",
  "vcad-ir 0.11.0",
 ]
 

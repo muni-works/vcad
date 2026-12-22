@@ -10,3 +10,7 @@ repository.workspace = true
 vcad-ir = { workspace = true }
 vcad-ecad-pcb = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+vcad-ecad-symbols = { workspace = true }
