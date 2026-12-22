@@ -555,6 +555,18 @@ jobs:
       - id: diff
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
+            # Non-PR runs (push, schedule, dispatch) build Swift, except a
+            # commit that only touches the kernel WASM artifacts: that is
+            # wasm-refresh's bot/wasm-refresh verification, which nothing
+            # Swift links. Without this it waits ~90 min on macos-26 runners
+            # that have been cancelling at 15 min with no steps.
+            if git rev-parse -q --verify HEAD^ >/dev/null; then
+              changed=$(git diff --name-only HEAD^ HEAD)
+              echo "$changed"
+              if [ -n "$changed" ] && ! echo "$changed" | grep -qv '^packages/kernel-wasm/'; then
+                echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+              fi
+            fi
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           base="${{ github.event.pull_request.base.sha }}"
