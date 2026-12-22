@@ -32,7 +32,18 @@
 //!    authored parts, so unfold/refold stay exact inverses.
 //! 5. **Volume verification.** `Σ panel_area·t + Σ bend_volume` is compared
 //!    against the mesh's own signed volume. A part that isn't really constant
-//!    thickness fails here rather than silently emitting a wrong outline.
+//!    thickness fails here. This proves the panel/bend *inventory* (every
+//!    wall and arc of the solid was found), **not the layout**: it sums
+//!    measured panel areas, so it passes a flat whose panels are misplaced.
+//! 6. **Fold-back verification.** The flat pattern actually written is folded
+//!    back up crease by crease, using the physical bend geometry, and every
+//!    outline vertex, hole vertex and bend tangent line must land on the
+//!    solid; the laid-out flat (panels + allowance strips) must not overlap
+//!    itself. A misplaced crease, a mirrored flat or a wrong up/down label
+//!    fails here with [`FlattenError::FlatMismatch`] instead of being written.
+//!    What it cannot see: it folds with the same bend allowance the flat was
+//!    laid out with, so a wrong K-factor moves flat and refold together and
+//!    still passes. Each [`BendReport`] carries `k_factor_source` for that.
 //!
 //! Every step fails loudly with a typed [`FlattenError`]; nothing is guessed.
 
@@ -119,6 +130,11 @@ pub enum FlattenError {
     BadBend(String),
     /// Unfold of the recovered model failed.
     Unfold(UnfoldError),
+    /// The unfolded pattern does not fold back into the solid: a bend's crease
+    /// landed somewhere the solid's own tangent lines say it isn't, the flat
+    /// panels overlap, or a fold points the wrong way. Refused rather than
+    /// emitted, because the cut part would be wrong.
+    FlatMismatch(String),
 }
 
 impl std::fmt::Display for FlattenError {
@@ -153,6 +169,9 @@ impl std::fmt::Display for FlattenError {
             ),
             FlattenError::BadBend(why) => write!(f, "bend recognition failed: {why}"),
             FlattenError::Unfold(e) => write!(f, "unfold failed: {e}"),
+            FlattenError::FlatMismatch(why) => {
+                write!(f, "flat pattern does not fold back into the solid: {why}")
+            }
         }
     }
 }
@@ -191,6 +210,11 @@ pub struct BendReport {
     pub direction: &'static str,
     /// K-factor applied.
     pub k_factor: f64,
+    /// Where `k_factor` came from: `manual` (given), `builtin:<row>`,
+    /// `shop:<id>/<row>`, or `measured:fallback …` (no table row — a
+    /// default). The fold-back check cannot catch a wrong K-factor: it folds
+    /// with the same allowance the flat was laid out with.
+    pub k_factor_source: String,
 }
 
 /// A sheet-metal model recovered from a solid, plus the evidence for it.
@@ -498,6 +522,18 @@ pub fn flatten_solid(
     table: &BendTable,
     opts: &FlattenOptions,
 ) -> Result<RecoveredSheet, FlattenError> {
+    flatten_solid_checked(mesh, table, opts, &|_| {})
+}
+
+/// [`flatten_solid`] with a hook that may alter the flat pattern before the
+/// fold-back check sees it — how the tests prove that a mirrored, mislabelled
+/// or overlapping flat is refused.
+fn flatten_solid_checked(
+    mesh: MeshView<'_>,
+    table: &BendTable,
+    opts: &FlattenOptions,
+    tamper: &dyn Fn(&mut crate::unfold::FlatPattern),
+) -> Result<RecoveredSheet, FlattenError> {
     let (verts, faces) = weld(mesh);
     if faces.is_empty() || verts.len() < 4 {
         return Err(FlattenError::EmptyMesh);
@@ -652,6 +688,9 @@ pub fn flatten_solid(
         .max_by(|&a, &b| geo[a].area.total_cmp(&geo[b].area))
         .unwrap_or(0);
     let model = assemble(&geo, &found, &kept, thickness, root, table, opts)?;
+    let mut flat = crate::unfold::FlatPattern::from_model(&model);
+    tamper(&mut flat);
+    verify_flat(&geo, &found, &model, &flat, thickness)?;
 
     // ── round-trip: does the recovered sheet account for the solid? ──
     let mut recovered: f64 = geo.iter().map(|g| g.area * thickness).sum();
@@ -698,6 +737,10 @@ pub fn flatten_solid(
                 BendDirection::Down => "down",
             },
             k_factor: b.k_factor,
+            k_factor_source: b
+                .k_factor_source
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
         })
         .collect();
 
@@ -1273,6 +1316,286 @@ fn assemble(
     Ok(model)
 }
 
+/// How far (mm) a refolded point may sit from the solid and still count as
+/// the same point. See [`refold_tolerance`].
+const REFOLD_TOL_ABS_MM: f64 = 0.1;
+
+/// Positional tolerance for the fold-back check (mm).
+///
+/// Two things move a correct refold off the solid, both far below a cut
+/// tolerance: the mesh arrives through `f32` (≈1e-4 relative — 0.01 mm at
+/// 100 mm), and each bend's radius is recovered from the area of a
+/// *faceted* arc, which reads slightly small (a chord polygon of n facets
+/// per 90° under-reads by ≈(π/2n)²/6 — 0.15% at 16 facets, 0.6% at 8). A
+/// radius error ΔR moves everything downstream of the bend by about 2·ΔR.
+/// `0.1 mm` absolute covers the first with margin and matches the ±0.127 mm
+/// (±0.005") a laser shop holds; the `2%` of `R + t` term per bend covers
+/// coarse arc facets on large radii. The defects this guards against are
+/// whole panels misplaced by millimetres to tens of millimetres.
+fn refold_tolerance(model: &SheetMetalModel) -> f64 {
+    let worst_bend = model
+        .bends
+        .iter()
+        .map(|b| b.radius + model.thickness)
+        .fold(0.0, f64::max);
+    REFOLD_TOL_ABS_MM + 0.02 * worst_bend * model.bends.len() as f64
+}
+
+/// Affine map from global flat 2D into world 3D for one panel: the pose the
+/// written flat pattern puts that panel in once every bend is folded.
+#[derive(Clone, Copy)]
+struct Fold {
+    a: Point3,
+    lx: Vec3,
+    ly: Vec3,
+}
+
+impl Fold {
+    fn at(&self, p: Point2) -> Point3 {
+        self.a + self.lx * p.x + self.ly * p.y
+    }
+}
+
+/// Fold one crease of the flat: the child's pose given its parent's.
+///
+/// Physical bend geometry, not the panel/bend model's virtual-sharp frames:
+/// the child's mid-plane tangent line sits on the mid-surface arc of radius
+/// `R + t/2`, swept `θ` from the parent's tangent line, and the child's flat
+/// starts one bend allowance beyond the crease. The fold side comes from the
+/// crease's up/down label with the same rotation convention the kernel's
+/// refold uses, so a wrong label folds the child the wrong way here too.
+fn fold_child(parent: &Fold, c: &crate::unfold::FlatCrease, thickness: f64, sign: f64) -> Fold {
+    use crate::bend_table::bend_allowance;
+    let (q0, q1) = c.line;
+    let d = q1 - q0;
+    let u2 = d / d.norm();
+    let n2 = c.outward / c.outward.norm();
+    let ba = bend_allowance(c.angle, c.radius, c.k_factor, thickness);
+    let rm = c.radius + 0.5 * thickness;
+    let e = parent.lx * u2.x + parent.ly * u2.y;
+    let o = parent.lx * n2.x + parent.ly * n2.y;
+    let m = e.cross(&o) * sign;
+    let (s, k) = (c.angle.sin(), c.angle.cos());
+    let y = o * k + m * s;
+    let t = parent.at(q0) + (o * s + m * (1.0 - k)) * rm;
+    let q0v = q0 - Point2::origin();
+    Fold {
+        a: t - e * u2.dot(&q0v) - y * (n2.dot(&q0v) + ba),
+        lx: e * u2.x + y * n2.x,
+        ly: e * u2.y + y * n2.y,
+    }
+}
+
+/// Check the written flat pattern against the solid it came from by folding
+/// it back up and measuring, in 3D, against what was measured on the solid —
+/// never against the crease positions `assemble` chose.
+///
+/// After refolding every crease (BFS from the root panel, whose flat frame
+/// *is* its measured pose): every outline vertex and every hole vertex of
+/// every panel must land on the solid's own vertex, and every bend's two
+/// tangent lines — the parent-side crease and the child-side edge one bend
+/// allowance beyond it — must land on the tangent lines measured on the
+/// solid. A mirrored flat, a misplaced crease or a flipped up/down label
+/// moves whole panels and fails. Then the laid-out flat (panels plus bend
+/// strips) must not overlap itself.
+///
+/// The volume round-trip cannot see any of this — it sums measured panel
+/// areas, so a pattern with a leg laid over the base passes it untouched.
+fn verify_flat(
+    geo: &[PanelGeo],
+    raw: &[RawBend],
+    model: &SheetMetalModel,
+    flat: &crate::unfold::FlatPattern,
+    thickness: f64,
+) -> Result<(), FlattenError> {
+    let tol = refold_tolerance(model);
+    let root = model.root;
+    let rf = model.panels[root].frame_flat;
+    let mut folds: Vec<Option<Fold>> = vec![None; geo.len()];
+    folds[root] = Some(Fold {
+        a: rf.origin,
+        lx: rf.x_dir,
+        ly: rf.y_dir,
+    });
+
+    // Worst distance between a panel's refolded flat and its solid face.
+    let panel_dev = |p: usize, f: &Fold| -> f64 {
+        let g = &geo[p];
+        let mut worst: f64 = 0.0;
+        let mut ring = |flat_ring: &[Point2], solid_ring: &[Point2]| {
+            if flat_ring.len() != solid_ring.len() {
+                worst = f64::INFINITY;
+                return;
+            }
+            for (q, s) in flat_ring.iter().zip(solid_ring) {
+                worst = worst.max((f.at(*q) - g.to_world(*s)).norm());
+            }
+        };
+        ring(&flat.panel_outlines_2d[p], &g.outline);
+        if flat.panel_holes_2d[p].len() != g.holes.len() {
+            return f64::INFINITY;
+        }
+        for (fh, sh) in flat.panel_holes_2d[p].iter().zip(&g.holes) {
+            ring(fh, sh);
+        }
+        worst
+    };
+    let seg_dev = |a: (Point3, Point3), b: (Point3, Point3)| -> f64 {
+        let same = (a.0 - b.0).norm().max((a.1 - b.1).norm());
+        let swap = (a.0 - b.1).norm().max((a.1 - b.0).norm());
+        same.min(swap)
+    };
+    let off = |p: Point2, n: vcad_kernel_math::Vec2, d: f64| Point2::new(p.x + n.x * d, p.y + n.y * d);
+    let no_flat = "no flat pattern was written for this part";
+
+    let dev = panel_dev(root, folds[root].as_ref().expect("root fold"));
+    if dev > tol {
+        return Err(FlattenError::FlatMismatch(format!(
+            "panel {root} (root) lands {dev:.2} mm from the solid in the flat \
+             (tolerance {tol:.2} mm) — mirrored or distorted outline; {no_flat}"
+        )));
+    }
+
+    // BFS over the creases from the root.
+    let mut queue = vec![root];
+    while let Some(p) = queue.pop() {
+        let pf = folds[p].expect("parent folded before child");
+        for c in &flat.creases {
+            let b = &model.bends[c.bend_id];
+            if b.parent != p || folds[b.child].is_some() {
+                continue;
+            }
+            let child = b.child;
+            let sign = c.direction.sign();
+            let cf = fold_child(&pf, c, thickness, sign);
+            let dev = panel_dev(child, &cf);
+            if dev > tol {
+                let flipped = panel_dev(child, &fold_child(&pf, c, thickness, -sign));
+                let why = if flipped <= tol {
+                    format!(
+                        "bend {} (panel {p} → panel {child}) is labelled {:?} but the solid \
+                         folds it the other way",
+                        c.bend_id, c.direction
+                    )
+                } else {
+                    format!(
+                        "after refolding bend {} (panel {p} → panel {child}), panel {child} \
+                         lands up to {dev:.2} mm from where the solid has it",
+                        c.bend_id
+                    )
+                };
+                return Err(FlattenError::FlatMismatch(format!(
+                    "{why} (tolerance {tol:.2} mm); {no_flat}"
+                )));
+            }
+            // The bend lines: the crease on the parent, and the child's edge
+            // one allowance beyond it, against the solid's tangent lines.
+            if let Some(rb) = raw
+                .iter()
+                .find(|r| (r.parent, r.child) == (p, child) || (r.parent, r.child) == (child, p))
+            {
+                let (hp, hc) = if rb.parent == p {
+                    (rb.hinge_parent, rb.hinge_child)
+                } else {
+                    (rb.hinge_child, rb.hinge_parent)
+                };
+                let n = c.outward / c.outward.norm();
+                let ba = crate::bend_table::bend_allowance(c.angle, c.radius, c.k_factor, thickness);
+                let crease = (pf.at(c.line.0), pf.at(c.line.1));
+                let edge = (cf.at(off(c.line.0, n, ba)), cf.at(off(c.line.1, n, ba)));
+                let d = seg_dev(crease, hp).max(seg_dev(edge, hc));
+                if d > tol {
+                    return Err(FlattenError::FlatMismatch(format!(
+                        "bend {} (panel {p} → panel {child}): refolded bend line is {d:.2} mm \
+                         from the solid's (tolerance {tol:.2} mm); {no_flat}",
+                        c.bend_id
+                    )));
+                }
+            }
+            folds[child] = Some(cf);
+            queue.push(child);
+        }
+    }
+    if let Some(p) = folds.iter().position(|f| f.is_none()) {
+        return Err(FlattenError::FlatMismatch(format!(
+            "panel {p} is not reached by any crease from the root; {no_flat}"
+        )));
+    }
+
+    flat_overlap(flat, tol)
+}
+
+/// The laid-out flat — every panel and every bend-allowance strip — must
+/// not overlap itself. Pieces that merely share an edge (a panel and its
+/// strip along a crease) pass: their pairwise overlap is ~0. The allowance
+/// per pair is a band one positional tolerance wide along half the smaller
+/// piece's perimeter, i.e. the same tolerance as the refold, as an area.
+fn flat_overlap(flat: &crate::unfold::FlatPattern, tol: f64) -> Result<(), FlattenError> {
+    use crate::poly2d::{union_all, Poly};
+    let mut pieces: Vec<(String, Poly)> = Vec::new();
+    for (i, (o, h)) in flat
+        .panel_outlines_2d
+        .iter()
+        .zip(&flat.panel_holes_2d)
+        .enumerate()
+    {
+        if o.len() >= 3 {
+            pieces.push((
+                format!("panel {i}"),
+                Poly {
+                    outer: o.clone(),
+                    holes: h.clone(),
+                },
+            ));
+        }
+    }
+    for c in &flat.creases {
+        let n = c.outward / c.outward.norm();
+        let ba = crate::bend_table::bend_allowance(c.angle, c.radius, c.k_factor, flat.thickness);
+        let (a, b) = c.line;
+        let mut quad = vec![a, b, Point2::new(b.x + n.x * ba, b.y + n.y * ba), Point2::new(a.x + n.x * ba, a.y + n.y * ba)];
+        if signed_area_f(&quad) < 0.0 {
+            quad.reverse();
+        }
+        pieces.push((format!("bend {} strip", c.bend_id), Poly { outer: quad, holes: Vec::new() }));
+    }
+    let area = |p: &Poly| {
+        signed_area_f(&p.outer).abs() - p.holes.iter().map(|h| signed_area_f(h).abs()).sum::<f64>()
+    };
+    let perim = |r: &[Point2]| {
+        (0..r.len())
+            .map(|i| (r[(i + 1) % r.len()] - r[i]).norm())
+            .sum::<f64>()
+    };
+    let bbox = |r: &[Point2]| {
+        r.iter().fold(
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            |(a, b, c, d), p| (a.min(p.x), b.min(p.y), c.max(p.x), d.max(p.y)),
+        )
+    };
+    for i in 0..pieces.len() {
+        for j in i + 1..pieces.len() {
+            let (bi, bj) = (bbox(&pieces[i].1.outer), bbox(&pieces[j].1.outer));
+            if bi.2 <= bj.0 || bj.2 <= bi.0 || bi.3 <= bj.1 || bj.3 <= bi.1 {
+                continue;
+            }
+            let pair = [pieces[i].1.clone(), pieces[j].1.clone()];
+            let union: f64 = union_all(&pair).iter().map(area).sum();
+            let overlap = area(&pair[0]) + area(&pair[1]) - union;
+            let allowed = tol * 0.5 * perim(&pair[0].outer).min(perim(&pair[1].outer));
+            if overlap > allowed {
+                return Err(FlattenError::FlatMismatch(format!(
+                    "{} and {} overlap by {overlap:.1} mm² in the flat (allowed {allowed:.1} mm²) — \
+                     the part cannot be cut from one sheet as laid out; no flat pattern was written \
+                     for this part",
+                    pieces[i].0, pieces[j].0
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn reproject(p: Point3, frame: &Frame) -> Point2 {
     let r = p - frame.origin;
     Point2::new(r.dot(frame.x_dir), r.dot(frame.y_dir))
@@ -1608,6 +1931,230 @@ mod tests {
         assert_eq!(rec.bends[0].direction, rec.bends[1].direction);
         let flat = crate::unfold::FlatPattern::from_model(&rec.model);
         crate::silhouette::silhouette(&flat).expect("one silhouette");
+    }
+
+    // ── fold-back verification ───────────────────────────────────────
+
+    const T: f64 = 1.5;
+    const R: f64 = 1.5;
+    const W: f64 = 25.0;
+    const K: f64 = 0.44;
+
+    fn path_mesh(path: &[[f64; 2]], t: f64, r: f64) -> (Vec<f64>, Vec<u32>) {
+        let section = thick_path(path, t, r, 16);
+        extrude_yz(&section, W)
+    }
+
+    fn flatten_path_with(
+        path: &[[f64; 2]],
+        t: f64,
+        r: f64,
+        tamper: &dyn Fn(&mut crate::unfold::FlatPattern),
+    ) -> Result<RecoveredSheet, FlattenError> {
+        let (pos, idx) = path_mesh(path, t, r);
+        let opts = FlattenOptions {
+            manual_k: Some(K),
+            ..FlattenOptions::default()
+        };
+        flatten_solid_checked(
+            MeshView {
+                positions: &pos,
+                indices: &idx,
+            },
+            &BendTable::builtin(),
+            &opts,
+            tamper,
+        )
+    }
+
+    fn flatten_path(path: &[[f64; 2]]) -> Result<RecoveredSheet, FlattenError> {
+        flatten_path_with(path, T, R, &|_| {})
+    }
+
+    fn assert_refused(path: &[[f64; 2]]) -> String {
+        let err = flatten_path(path).expect_err("a wrong flat must not be emitted");
+        assert!(
+            matches!(err, FlattenError::FlatMismatch(_)),
+            "expected FlatMismatch, got {err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("no flat pattern was written"), "{msg}");
+        msg
+    }
+
+    /// Hand-worked blank length of a 90°-cornered strip along `path`: every
+    /// corner trims `R + t/2` off both neighbouring straights (the tangent
+    /// set-back) and adds one bend allowance `π/2·(R + K·t)`.
+    fn hand_blank_length(path: &[[f64; 2]], t: f64, r: f64) -> f64 {
+        let seg: f64 = path
+            .windows(2)
+            .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
+            .sum();
+        let corners = (path.len() - 2) as f64;
+        seg - corners * 2.0 * (r + 0.5 * t)
+            + corners * std::f64::consts::FRAC_PI_2 * (r + K * t)
+    }
+
+    /// Long and short side of the merged flat's bounding box.
+    fn flat_dims(rec: &RecoveredSheet) -> (f64, f64) {
+        let flat = crate::unfold::FlatPattern::from_model(&rec.model);
+        let sil = crate::silhouette::silhouette(&flat).expect("one silhouette");
+        let (mut lo, mut hi) = ((f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY));
+        for p in &sil.exterior {
+            lo = (lo.0.min(p.x), lo.1.min(p.y));
+            hi = (hi.0.max(p.x), hi.1.max(p.y));
+        }
+        let (a, b) = (hi.0 - lo.0, hi.1 - lo.1);
+        (a.max(b), a.min(b))
+    }
+
+    fn assert_passes_with_hand_size(path: &[[f64; 2]]) {
+        let rec = flatten_path(path).expect("correct flat passes the fold-back check");
+        assert_eq!(rec.bends.len(), path.len() - 2);
+        let (long, short) = flat_dims(&rec);
+        let want = hand_blank_length(path, T, R);
+        assert!((short - W).abs() < 0.05, "width {short} vs {W}");
+        assert!((long - want).abs() < 0.1, "length {long} vs hand-worked {want}");
+    }
+
+    // Parts whose every bend hangs off the largest panel: right before this
+    // check, and still right — same sizes, worked by hand.
+    #[test]
+    fn l_bracket_passes_with_hand_worked_size() {
+        assert_passes_with_hand_size(&[[0.0, 18.0], [0.0, 0.0], [40.0, 0.0]]);
+    }
+
+    #[test]
+    fn wide_u_channel_passes_with_hand_worked_size() {
+        assert_passes_with_hand_size(&[[0.0, 18.0], [0.0, 0.0], [40.0, 0.0], [40.0, 18.0]]);
+    }
+
+    #[test]
+    fn asymmetric_wide_u_passes_with_hand_worked_size() {
+        assert_passes_with_hand_size(&[[0.0, 18.0], [0.0, 0.0], [40.0, 0.0], [40.0, 10.0]]);
+    }
+
+    /// Hat on a wide base flange: the base is the largest panel and the hat's
+    /// wall, crown and far foot hang one, two and three bends from it. A chain
+    /// of four bends always has a panel two or more bends from its largest,
+    /// so no hat section unfolded correctly; refused until the frame fix.
+    #[test]
+    fn hat_on_base_is_refused() {
+        let msg = assert_refused(&[
+            [0.0, 0.0],
+            [60.0, 0.0],
+            [60.0, 15.0],
+            [75.0, 15.0],
+            [75.0, 0.0],
+            [90.0, 0.0],
+        ]);
+        assert!(msg.contains("mm from where the solid has it"), "{msg}");
+    }
+
+    // Parts with a bend two or more steps from the largest panel. Before the
+    // fold-back check every one of these was emitted without an error, with
+    // the far panel's crease in the wrong place.
+
+    /// U with legs longer than its base (sizes of the field report, in the
+    /// test's 1.5 mm stock): a leg is the root, the far leg is two bends out.
+    #[test]
+    fn tall_u_channel_is_refused() {
+        assert_refused(&[[0.0, 114.5], [0.0, 0.0], [92.5, 0.0], [92.5, 114.5]]);
+    }
+
+    /// Same with unequal legs (114.5 and 30) — previously a two-island error
+    /// at best; must now be the fold-back refusal.
+    #[test]
+    fn tall_asymmetric_u_channel_is_refused() {
+        let msg = assert_refused(&[[0.0, 114.5], [0.0, 0.0], [92.5, 0.0], [92.5, 30.0]]);
+        assert!(msg.contains("panel"), "{msg}");
+    }
+
+    #[test]
+    fn z_bracket_is_refused() {
+        assert_refused(&[[0.0, 60.0], [0.0, 0.0], [30.0, 0.0], [30.0, -20.0]]);
+    }
+
+    /// Three bends deep from the largest panel.
+    #[test]
+    fn three_bends_deep_is_refused() {
+        assert_refused(&[[0.0, 100.0], [0.0, 0.0], [25.0, 0.0], [25.0, 20.0], [45.0, 20.0]]);
+    }
+
+    // The check itself, fed a tampered flat of a part that is otherwise right.
+
+    const ASYM_U: [[f64; 2]; 4] = [[0.0, 18.0], [0.0, 0.0], [40.0, 0.0], [40.0, 10.0]];
+
+    /// A mirrored flat of an asymmetric part cuts the mirror-image part. The
+    /// refold lands the panels on the wrong side and must refuse it.
+    #[test]
+    fn mirrored_flat_of_asymmetric_part_is_refused() {
+        let err = flatten_path_with(&ASYM_U, T, R, &|f| {
+            let m = |p: &mut Point2| p.x = -p.x;
+            for ring in &mut f.panel_outlines_2d {
+                ring.iter_mut().for_each(m);
+                ring.reverse();
+            }
+            for holes in &mut f.panel_holes_2d {
+                for h in holes {
+                    h.iter_mut().for_each(m);
+                    h.reverse();
+                }
+            }
+            for c in &mut f.creases {
+                m(&mut c.line.0);
+                m(&mut c.line.1);
+                c.outward.x = -c.outward.x;
+            }
+        })
+        .expect_err("mirrored flat must be refused");
+        assert!(matches!(err, FlattenError::FlatMismatch(_)), "{err}");
+    }
+
+    #[test]
+    fn flipped_bend_label_is_refused_and_named() {
+        let err = flatten_path_with(&ASYM_U, T, R, &|f| {
+            f.creases[0].direction = match f.creases[0].direction {
+                BendDirection::Up => BendDirection::Down,
+                BendDirection::Down => BendDirection::Up,
+            };
+        })
+        .expect_err("wrong label must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("labelled"), "{msg}");
+        assert!(msg.contains("no flat pattern was written"), "{msg}");
+    }
+
+    #[test]
+    fn crease_moved_by_a_millimetre_is_refused() {
+        let err = flatten_path_with(&ASYM_U, T, R, &|f| {
+            let c = &mut f.creases[0];
+            let n = c.outward / c.outward.norm();
+            c.line.0 += n;
+            c.line.1 += n;
+        })
+        .expect_err("moved crease must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("bend 0"), "{msg}");
+        assert!(msg.contains("1.41 mm"), "names how far off: {msg}");
+    }
+
+    /// Overlap is judged on the whole laid-out flat, strips included; pieces
+    /// that only share a crease edge pass.
+    #[test]
+    fn overlap_check_passes_touching_pieces_and_fails_overlapping_ones() {
+        let rec = flatten_path(&ASYM_U).expect("asymmetric U is right");
+        let mut flat = crate::unfold::FlatPattern::from_model(&rec.model);
+        flat_overlap(&flat, REFOLD_TOL_ABS_MM).expect("touching along creases is fine");
+        // Slide one leg back across its bend strip onto the base.
+        let c = flat.creases[0].clone();
+        let leg = rec.model.bends[c.bend_id].child;
+        let n = c.outward / c.outward.norm();
+        for p in &mut flat.panel_outlines_2d[leg] {
+            *p -= n * 5.0;
+        }
+        let err = flat_overlap(&flat, REFOLD_TOL_ABS_MM).expect_err("overlap must fail");
+        assert!(err.to_string().contains("overlap"), "{err}");
     }
 
     /// Rectangular plate `w × d × t` with a concentric rectangular hole.

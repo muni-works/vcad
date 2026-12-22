@@ -256,6 +256,8 @@ export interface SheetMetalBendReport {
   length: number;
   direction: "up" | "down";
   k_factor: number;
+  /** Where `k_factor` came from: `manual`, `builtin:<row>`, `shop:<id>/<row>`, or `measured:fallback …` (no table row; a default). */
+  k_factor_source?: string;
 }
 
 /** What the kernel recovered from a solid that wasn't authored as sheet metal. */

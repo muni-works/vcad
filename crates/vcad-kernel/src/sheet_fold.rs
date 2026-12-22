@@ -538,6 +538,115 @@ mod tests {
         assert!((max[1] - 40.0 - rho - T / 2.0).abs() < 0.1);
     }
 
+    /// Author → fold into a solid → tessellate → recover the flat from the
+    /// mesh alone. The recovered flat must pass the fold-back check and match
+    /// the authored flat's size and area.
+    fn round_trip_flat(authored: &SheetMetalModel) -> (FlatPattern, FlatPattern) {
+        let solid = folded_sheet_solid(authored, 32).unwrap();
+        let mesh = solid.to_mesh(32);
+        let positions: Vec<f64> = mesh.vertices.iter().map(|&v| v as f64).collect();
+        let opts = vcad_kernel_sheet::FlattenOptions {
+            manual_k: Some(K),
+            ..Default::default()
+        };
+        let rec = vcad_kernel_sheet::flatten_solid(
+            vcad_kernel_sheet::MeshView {
+                positions: &positions,
+                indices: &mesh.indices,
+            },
+            &BendTable::builtin(),
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("recovered flat refused: {e}"));
+        let mut a = authored.clone();
+        vcad_kernel_sheet::unfold(&mut a).unwrap();
+        (FlatPattern::from_model(&a), FlatPattern::from_model(&rec.model))
+    }
+
+    fn flat_size(f: &FlatPattern) -> (f64, f64, f64) {
+        let sil = vcad_kernel_sheet::silhouette(f).unwrap();
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in &sil.exterior {
+            lo = [lo[0].min(p.x), lo[1].min(p.y)];
+            hi = [hi[0].max(p.x), hi[1].max(p.y)];
+        }
+        let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
+        let area = vcad_kernel_sheet::poly2d::signed_area_f(&sil.exterior).abs()
+            - sil
+                .holes
+                .iter()
+                .map(|r| vcad_kernel_sheet::poly2d::signed_area_f(r).abs())
+                .sum::<f64>();
+        (w.max(h), w.min(h), area)
+    }
+
+    /// Open-corner tray (four walls off a notched base) with an off-centre
+    /// hole in the base and one in a wall: every bend hangs off the largest
+    /// panel, so the recovered flat was right before the fold-back check and
+    /// must stay right, holes and all.
+    #[test]
+    fn tray_with_holes_round_trips_through_flatten() {
+        let n = 10.0;
+        let (w, d) = (80.0, 60.0);
+        let outline = vec![
+            Point2::new(n, 0.0),
+            Point2::new(w - n, 0.0),
+            Point2::new(w - n, n),
+            Point2::new(w, n),
+            Point2::new(w, d - n),
+            Point2::new(w - n, d - n),
+            Point2::new(w - n, d),
+            Point2::new(n, d),
+            Point2::new(n, d - n),
+            Point2::new(0.0, d - n),
+            Point2::new(0.0, n),
+            Point2::new(n, n),
+        ];
+        // CW, off-centre: a mirrored flat would put it elsewhere.
+        let hole = vec![
+            Point2::new(20.0, 15.0),
+            Point2::new(20.0, 25.0),
+            Point2::new(32.0, 25.0),
+            Point2::new(32.0, 15.0),
+        ];
+        let mut m = base_flange_polygon_with_holes(outline, vec![hole], T).unwrap();
+        let table = BendTable::builtin();
+        for edge in [0, 3, 6, 9] {
+            add_edge_flange(&mut m, &table, flange(0, edge, 20.0, BendDirection::Up)).unwrap();
+        }
+        // A hole in the first wall too, off-centre in its own frame.
+        let wall = &mut m.panels[1];
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in &wall.outline {
+            lo = [lo[0].min(p.x), lo[1].min(p.y)];
+            hi = [hi[0].max(p.x), hi[1].max(p.y)];
+        }
+        let at = |fx: f64, fy: f64| {
+            Point2::new(lo[0] + fx * (hi[0] - lo[0]), lo[1] + fy * (hi[1] - lo[1]))
+        };
+        wall.holes.push(vec![at(0.2, 0.3), at(0.2, 0.6), at(0.35, 0.6), at(0.35, 0.3)]);
+        let (authored, recovered) = round_trip_flat(&m);
+        let (al, as_, aa) = flat_size(&authored);
+        let (rl, rs, ra) = flat_size(&recovered);
+        assert!((al - rl).abs() < 0.1 && (as_ - rs).abs() < 0.1, "{al}x{as_} vs {rl}x{rs}");
+        assert!((aa - ra).abs() < 0.005 * aa, "area {aa} vs {ra}");
+        assert_eq!(recovered.panel_holes_2d.iter().flatten().count(), 2);
+    }
+
+    /// U-channel authored off its base: both walls hang off the largest panel.
+    #[test]
+    fn u_channel_round_trips_through_flatten() {
+        let mut m = base_flange_rect(80.0, 40.0, T).unwrap();
+        let table = BendTable::builtin();
+        add_edge_flange(&mut m, &table, flange(0, 0, 25.0, BendDirection::Up)).unwrap();
+        add_edge_flange(&mut m, &table, flange(0, 2, 25.0, BendDirection::Up)).unwrap();
+        let (authored, recovered) = round_trip_flat(&m);
+        let (al, as_, aa) = flat_size(&authored);
+        let (rl, rs, ra) = flat_size(&recovered);
+        assert!((al - rl).abs() < 0.1 && (as_ - rs).abs() < 0.1, "{al}x{as_} vs {rl}x{rs}");
+        assert!((aa - ra).abs() < 0.005 * aa, "area {aa} vs {ra}");
+    }
+
     #[test]
     fn panel_hole_is_subtracted() {
         let outline = vec![

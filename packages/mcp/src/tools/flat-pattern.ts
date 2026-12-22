@@ -13,9 +13,15 @@
  * counterpart of `board_from_solid`. It recognises constant-thickness walls
  * and the cylindrical bends between them (kernel: `vcad_kernel_sheet::flatten`),
  * emits the profile as a fab-ready DXF plus a bend table, and **verifies** the
- * result by re-extruding it: if the recovered pattern doesn't account for the
- * solid's volume the part wasn't really sheet metal and the call fails rather
- * than emitting a wrong outline.
+ * result twice. The volume round-trip (re-extrude the recovered panels and
+ * bends) proves the solid's walls and arcs were all *found*: a part that isn't
+ * really constant-thickness sheet fails it. It does **not** prove the layout —
+ * it sums measured panel areas, so a flat with a misplaced crease passes it.
+ * The kernel's fold-back check proves the layout: the written flat is folded
+ * back up and every outline vertex, hole vertex and bend tangent line must
+ * land on the solid, with no overlap in the flat. A part that fails it is
+ * *refused* — reported under `refused`, no DXF, not counted — rather than
+ * emitted wrong.
  *
  * Batch is the default: called without `part_id` it flattens every solid in
  * the document and groups identical parts into one pattern × N, so eight
@@ -43,6 +49,8 @@ interface FlatPatternGroup {
     length_mm: number;
     direction: "up" | "down";
     k_factor: number;
+    /** given (`manual_k`), bend table row, or default (no row matched). */
+    k_factor_source: string;
     allowance_mm: number;
     line: number[][];
   }>;
@@ -55,6 +63,21 @@ interface FlatPatternGroup {
   violations: SheetMetalFromSolid["violations"];
   warnings: string[];
   dxf?: string;
+}
+
+/** Plain-words provenance of a bend's K-factor. */
+function kSource(label: string | undefined): string {
+  if (!label) return "unknown";
+  if (label === "manual") return "given (manual_k)";
+  if (label.startsWith("builtin:")) return `bend table (${label.slice(8)})`;
+  if (label.startsWith("shop:")) return `shop table (${label.slice(5)})`;
+  if (label.includes("fallback")) return `default — ${label.replace(/^measured:/, "")}`;
+  return label;
+}
+
+/** The kernel's fold-back refusal (`FlattenError::FlatMismatch`). */
+function isFoldBackRefusal(reason: string): boolean {
+  return reason.includes("does not fold back into the solid");
 }
 
 /** Rounded to a fixed number of decimals, with `-0` normalised away. */
@@ -205,17 +228,22 @@ export function flatPatternFromSolid(
 
   const groups = new Map<string, FlatPatternGroup>();
   const failed: Array<{ part_id: string; root_id: number; name?: string; reason: string }> = [];
+  // Sheet metal, but the flat the kernel produced does not fold back into the
+  // solid. Distinct from `failed` (not sheet metal): the part *should* have a
+  // flat pattern, and this tool could not produce a correct one.
+  const refused: Array<{ part_id: string; root_id: number; name?: string; reason: string }> = [];
 
   for (const part of targets) {
     let r: SheetMetalFromSolid;
     try {
       r = engine.flattenSolidToSheetMetal(part.mesh, options);
     } catch (e) {
-      failed.push({
+      const reason = e instanceof Error ? e.message : String(e);
+      (isFoldBackRefusal(reason) ? refused : failed).push({
         part_id: part.id,
         root_id: part.rootId,
         ...(part.name ? { name: part.name } : {}),
-        reason: e instanceof Error ? e.message : String(e),
+        reason,
       });
       continue;
     }
@@ -251,6 +279,7 @@ export function flatPatternFromSolid(
         length_mm: b.length,
         direction: b.direction,
         k_factor: b.k_factor,
+        k_factor_source: kSource(b.k_factor_source),
         allowance_mm:
           (b.angle_deg * Math.PI) / 180 * (b.radius + b.k_factor * r.thickness),
         line: creases[i] ? (creases[i].line as unknown as number[][]) : [],
@@ -268,6 +297,18 @@ export function flatPatternFromSolid(
   }
 
   const patterns = [...groups.values()];
+  const label = (f: { name?: string; root_id: number }) => f.name ?? String(f.root_id);
+  if (patterns.length === 0 && refused.length > 0) {
+    throw new Error(
+      `No flat pattern written. ${refused
+        .map((f) => `${label(f)}: ${f.reason}`)
+        .join("; ")}${
+        failed.length > 0
+          ? `; not sheet metal: ${failed.map((f) => `${label(f)}: ${f.reason}`).join("; ")}`
+          : ""
+      }`,
+    );
+  }
   if (patterns.length === 0) {
     throw new Error(
       `No part in this document is constant-thickness sheet. ${failed
@@ -284,8 +325,15 @@ export function flatPatternFromSolid(
         type: "text" as const,
         text: JSON.stringify(
           {
+            ...(refused.length > 0
+              ? {
+                  INCOMPLETE: `${refused.length} of ${targets.length} part(s) REFUSED — their flat pattern did not fold back into the solid and no DXF was written for them. This result is NOT a complete cut set; do not order from it as-is. See \`refused\`.`,
+                }
+              : {}),
             success: true,
+            complete: refused.length === 0,
             patterns,
+            ...(refused.length > 0 ? { refused } : {}),
             ...(failed.length > 0 ? { not_sheet_metal: failed } : {}),
             nest_input: patterns.map((p) => ({
               name: p.pattern_id,
@@ -293,9 +341,15 @@ export function flatPatternFromSolid(
               height_mm: p.flat.height_mm,
               quantity: p.quantity,
             })),
-            summary: `${patterns.length} unique pattern(s) covering ${totalParts} part(s), ${bends} bend(s) total${
+            summary: `${
+              refused.length > 0 ? `INCOMPLETE SET: ${refused.length} part(s) refused, no DXF. ` : ""
+            }${patterns.length} unique pattern(s) covering ${totalParts} part(s), ${bends} bend(s) total${
+              refused.length > 0
+                ? `; ${refused.length} part(s) REFUSED — their flat did not fold back into the solid, no DXF written, see \`refused\``
+                : ""
+            }${
               failed.length > 0 ? `; ${failed.length} part(s) are not sheet metal` : ""
-            }. Every pattern is volume-verified against its solid.`,
+            }. Every pattern returned is volume-verified and fold-back-verified against its solid. The fold-back uses the same bend allowance the flat was laid out with, so it cannot catch a wrong K-factor — check each bend's k_factor_source.`,
             note: "Each DXF is a fab-ready merged silhouette in millimetres: one closed exterior polyline + hole loops on CUT, DASHED bend centerlines on BEND_UP/BEND_DOWN. DXF carries no bend angles — use `bend_table` (angle, inside radius, direction, allowance, crease line) when entering them in the fab's UI. Hand `nest_input` to sheet_metal_nest, then sheet_metal_cost, for a quote.",
           },
           null,
@@ -311,7 +365,7 @@ export const toolDefs: ToolDef[] = [
     name: "flat_pattern_from_solid",
     pack: "sheet_metal",
     description:
-      "Emit the flat pattern (DXF + bend table) for a part that was modelled as an ordinary solid — extruded sketch, boolean, imported STEP — with no sheet-metal authoring required. The mechanical counterpart of board_from_solid: it detects the constant-thickness walls and the cylindrical bends between them, returns the cut profile (outer boundary + every interior hole) with the detected thickness, and a bend table (line positions, angles, direction, allowance) for bent parts. Called without part_id it batches the whole document and groups identical parts into one pattern × quantity (mirror images stay separate). Fails closed: re-extruding the emitted profile by the detected thickness must reproduce the solid's volume, so a part that isn't really constant-thickness sheet is reported as such instead of yielding a wrong outline.",
+      "Emit the flat pattern (DXF + bend table) for a part that was modelled as an ordinary solid — extruded sketch, boolean, imported STEP — with no sheet-metal authoring required. The mechanical counterpart of board_from_solid: it detects the constant-thickness walls and the cylindrical bends between them, returns the cut profile (outer boundary + every interior hole) with the detected thickness, and a bend table (line positions, angles, direction, allowance) for bent parts. Called without part_id it batches the whole document and groups identical parts into one pattern × quantity (mirror images stay separate). Fails closed twice: re-extruding the recovered panels and bends must reproduce the solid's volume (proves every wall was found, so a part that isn't constant-thickness sheet is reported as such), and the written flat must fold back onto the solid — every outline vertex, hole vertex and bend line within tolerance, no overlap in the flat (proves the layout). A part that fails the fold-back is listed under `refused` with the panel or bend and how far off it is; no DXF is written for it and it is not counted.",
     inputSchema: flatPatternFromSolidSchema,
     handler: (a, c) => flatPatternFromSolid(a, c.engine),
     behavior: behavior({ geometry: true }),

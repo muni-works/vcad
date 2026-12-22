@@ -1,0 +1,16 @@
+{
+  "id": "2026-12-22-flat-pattern-fold-back-check",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Flat patterns that don't fold back are refused",
+  "summary": "Wrong flats are now refused, no DXF. Affected: hat sections, C-channels with lips, any chain of 3+ bends, and U/Z parts whose largest panel is a flange. Adding holes can change which.",
+  "features": [
+    "sheet-metal",
+    "flat-pattern",
+    "dxf"
+  ],
+  "mcpTools": [
+    "flat_pattern_from_solid"
+  ]
+}
