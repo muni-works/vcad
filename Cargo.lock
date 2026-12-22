@@ -2774,7 +2774,7 @@ dependencies = [
 [[package]]
 name = "loon-lang"
 version = "0.7.0"
-source = "git+https://github.com/ecto/loon?rev=7b78f05e65900dfe21d93e9cc315dd261d099013#7b78f05e65900dfe21d93e9cc315dd261d099013"
+source = "git+https://github.com/ecto/loon?rev=ec23e54299350e95169837463379364c9497a3a3#ec23e54299350e95169837463379364c9497a3a3"
 dependencies = [
  "codespan-reporting 0.11.1",
  "dirs-next",

@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-22-loon-div-always-float",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "breaking",
+  "title": "Loon / always returns a float; quot for integer division",
+  "summary": "[/ 7 2] is now 3.5, not 3, so integer loop indices no longer collapse geometry. Use quot (with rem/mod) where integer division is meant; division by zero errors.",
+  "features": ["loon"]
+}
