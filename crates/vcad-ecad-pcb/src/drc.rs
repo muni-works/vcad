@@ -11,7 +11,8 @@ use vcad_ir::Vec2;
 #[cfg(feature = "gpu")]
 use crate::spatial::CopperElement;
 use crate::spatial::{
-    pad_geom, point_in_polygon, segment_polygon_intersects, CopperGeom, SpatialIndex,
+    pad_geom, point_in_polygon, segment_polygon_intersects, segment_segment_distance, CopperGeom,
+    SpatialIndex,
 };
 
 /// DRC rule type.
@@ -243,8 +244,13 @@ fn check_drc_scoped(pcb: &Pcb, region: Option<DrcRegion>) -> Vec<DrcViolation> {
     check_microvia_stack(pcb, region, &mut violations);
     check_keepout(pcb, region, &mut violations);
     check_courtyard_overlap(pcb, region, &mut violations);
+    // The pours are filled once, for both checks below.
+    let fills = current_fills(pcb);
+    check_pour_edge(pcb, &fills, region, &mut violations);
     // Board-global by construction (a union-find over ALL copper): never scoped.
+    let prev = FROZEN_FILLS.with(|c| c.replace(Some(fills)));
     check_connectivity(pcb, &net_ties, &mut violations);
+    FROZEN_FILLS.with(|c| *c.borrow_mut() = prev);
 
     violations
 }
@@ -1164,6 +1170,99 @@ fn check_edge_clearance(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut 
     }
 }
 
+/// Check that poured copper keeps its distance from the board's outer edge and
+/// from every cutout. The fill cuts itself back, so an error here means that a
+/// fill doesn't fit the board it is on. One violation per pour, at its worst spot.
+fn check_pour_edge(
+    pcb: &Pcb,
+    fills: &[crate::copper_pour::FilledZone],
+    region: Option<&DrcRegion>,
+    violations: &mut Vec<DrcViolation>,
+) {
+    // The fill lies on a 1 µm grid.
+    const TOLERANCE_MM: f64 = 0.002;
+    let required = pcb.rules.pour_edge_distance();
+    let outline = &pcb.outline.vertices;
+    if outline.len() < 3 {
+        return;
+    }
+    let cutouts: Vec<&Vec<Vec2>> = pcb
+        .outline
+        .cutouts
+        .iter()
+        .filter(|c| c.len() >= 3)
+        .collect();
+    let edges: Vec<(Vec2, Vec2)> = std::iter::once(outline)
+        .chain(cutouts.iter().copied())
+        .flat_map(|ring| (0..ring.len()).map(|i| (ring[i], ring[(i + 1) % ring.len()])))
+        .collect();
+
+    for fill in fills {
+        let mut worst: Option<(f64, Vec2)> = None;
+        let mut note = |distance: f64, at: Vec2| {
+            if distance < required - TOLERANCE_MM
+                && worst.is_none_or(|(d, _)| distance < d)
+                && in_scope(region, |r| r.hits_point(at, required))
+            {
+                worst = Some((distance, at));
+            }
+        };
+        for ring in fill.polygons.iter().filter(|r| r.len() >= 3) {
+            for (i, &p) in ring.iter().enumerate() {
+                let q = ring[(i + 1) % ring.len()];
+                for &(a, b) in &edges {
+                    let apart = p.x.min(q.x) - required > a.x.max(b.x)
+                        || p.x.max(q.x) + required < a.x.min(b.x)
+                        || p.y.min(q.y) - required > a.y.max(b.y)
+                        || p.y.max(q.y) + required < a.y.min(b.y);
+                    if !apart {
+                        note(segment_segment_distance(p, q, a, b), p);
+                    }
+                }
+                // Copper far outside, or inside a cutout, is near no edge.
+                if !point_in_polygon(p, outline) || cutouts.iter().any(|c| point_in_polygon(p, c)) {
+                    note(-min_distance_to_edges(p, &edges), p);
+                }
+            }
+        }
+        // A cutout the copper simply runs across.
+        for cutout in &cutouts {
+            let c = cutout[0];
+            let around = |r: &&Vec<Vec2>| r.len() >= 3 && point_in_polygon(c, r);
+            if fill.polygons.iter().filter(around).count() % 2 == 1 {
+                note(0.0, c);
+            }
+        }
+        if let Some((actual, position)) = worst {
+            let what = if actual < 0.0 {
+                format!("runs {:.3}mm past the board's edge", -actual)
+            } else {
+                format!("is {actual:.3}mm from the board's edge")
+            };
+            violations.push(DrcViolation {
+                rule: DrcRuleType::EdgeClearance,
+                severity: DrcSeverity::Error,
+                position,
+                message: format!(
+                    "Copper pour net '{}' on {:?} {what}, {required:.3}mm required",
+                    fill.net, fill.layer
+                ),
+                actual,
+                required,
+                provenance: DrcProvenance::Routing,
+                generated: false,
+            });
+        }
+    }
+}
+
+fn min_distance_to_edges(p: Vec2, edges: &[(Vec2, Vec2)]) -> f64 {
+    edges
+        .iter()
+        .map(|(a, b)| point_to_segment_distance(&p, a, b))
+        .fold(f64::MAX, f64::min)
+}
+
 /// Check hole-to-hole spacing.
 fn check_hole_to_hole(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Vec<DrcViolation>) {
     let min_spacing = pcb.rules.hole_to_hole;
@@ -1915,6 +2014,14 @@ pub fn with_frozen_fills<R>(
     r
 }
 
+/// The frozen fills if there are any for this board, else fresh ones.
+fn current_fills(pcb: &Pcb) -> std::sync::Arc<Vec<crate::copper_pour::FilledZone>> {
+    FROZEN_FILLS
+        .with(|f| f.borrow().clone())
+        .filter(|f| f.len() == pcb.zones.len())
+        .unwrap_or_else(|| std::sync::Arc::new(crate::copper_pour::fill_zones(pcb)))
+}
+
 /// Build connectivity nodes from all copper on the board.
 fn build_conn_nodes(pcb: &Pcb) -> Vec<ConnNode> {
     let mut nodes = Vec::new();
@@ -1974,10 +2081,7 @@ fn build_conn_nodes(pcb: &Pcb) -> Vec<ConnNode> {
     // clearance voids), not the raw rectangle — otherwise a ground plane reads
     // as touching every net it overlaps. `fill_zones` returns one result per
     // zone in order, so the index lines up with `pcb.zones`.
-    let filled = FROZEN_FILLS
-        .with(|f| f.borrow().clone())
-        .filter(|f| f.len() == pcb.zones.len())
-        .unwrap_or_else(|| std::sync::Arc::new(crate::copper_pour::fill_zones(pcb)));
+    let filled = current_fills(pcb);
     for (i, zone) in pcb.zones.iter().enumerate() {
         if zone.outline.len() < 3 {
             continue;
@@ -6411,6 +6515,142 @@ mod tests {
             thermal_gap: Some(0.5),
             thermal_spoke_width: Some(0.5),
             priority: 0,
+        }
+    }
+
+    /// A board with one front pour of net 3 drawn 2 mm past the outline.
+    fn poured_past_the_edge(edge_clearance: f64, pads: &[(f64, f64)]) -> Pcb {
+        let mut pcb = clean_pcb();
+        pcb.traces.clear();
+        pcb.vias.clear();
+        pcb.zones.clear();
+        pcb.nets.push(Net {
+            id: "3".to_string(),
+            name: "3V3".to_string(),
+        });
+        pcb.rules.edge_clearance = edge_clearance;
+        let past = [
+            Vec2::new(-2.0, -2.0),
+            Vec2::new(102.0, -2.0),
+            Vec2::new(102.0, 82.0),
+            Vec2::new(-2.0, 82.0),
+        ];
+        pcb.zones.push(plane_zone(&past, "3", PcbLayer::FCu));
+        pcb.footprints = pads
+            .iter()
+            .enumerate()
+            .map(|(i, &at)| {
+                footprint(
+                    &format!("U{i}"),
+                    at,
+                    0.0,
+                    vec![smd_pad("1", (0.0, 0.0), "3")],
+                )
+            })
+            .collect();
+        pcb
+    }
+
+    fn rect_ring(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Vec2> {
+        vec![
+            Vec2::new(x0, y0),
+            Vec2::new(x1, y0),
+            Vec2::new(x1, y1),
+            Vec2::new(x0, y1),
+        ]
+    }
+
+    /// The fill cuts itself back, so its own result passes. A fill that doesn't
+    /// is an error at the outline and at a cutout, with the distance named.
+    #[test]
+    fn a_pour_too_close_to_an_edge_is_an_error() {
+        let mut pcb = poured_past_the_edge(0.5, &[(20.0, 20.0)]);
+        pcb.outline.cutouts = vec![rect_ring(40.0, 30.0, 60.0, 50.0)];
+        let edge = |pcb: &Pcb| {
+            check_drc(pcb)
+                .into_iter()
+                .filter(|v| v.rule == DrcRuleType::EdgeClearance)
+                .collect::<Vec<_>>()
+        };
+        assert!(edge(&pcb).is_empty(), "{:?}", edge(&pcb));
+
+        let hole = |ring: Vec<Vec2>| ring.into_iter().rev().collect::<Vec<_>>();
+        let inner = || hole(rect_ring(39.5, 29.5, 60.5, 50.5));
+        for (what, rings, actual) in [
+            (
+                "past the outline",
+                vec![rect_ring(-2.0, 1.0, 99.0, 79.0), inner()],
+                -2.0,
+            ),
+            (
+                "on the outline",
+                vec![rect_ring(0.0, 1.0, 99.0, 79.0), inner()],
+                0.0,
+            ),
+            (
+                "near the outline",
+                vec![rect_ring(0.3, 1.0, 99.0, 79.0), inner()],
+                0.3,
+            ),
+            (
+                "near the cutout",
+                vec![
+                    rect_ring(1.0, 1.0, 99.0, 79.0),
+                    hole(rect_ring(39.8, 29.5, 60.5, 50.5)),
+                ],
+                0.2,
+            ),
+            (
+                "over the cutout",
+                vec![rect_ring(1.0, 1.0, 99.0, 79.0)],
+                0.0,
+            ),
+        ] {
+            let fill = crate::copper_pour::FilledZone {
+                polygons: rings,
+                net: "3".to_string(),
+                layer: PcbLayer::FCu,
+            };
+            let found = with_frozen_fills(vec![fill], || edge(&pcb));
+            assert_eq!(found.len(), 1, "{what}: {found:?}");
+            assert_eq!(found[0].severity, DrcSeverity::Error, "{what}");
+            assert!((found[0].actual - actual).abs() < 1e-6, "{what}: {found:?}");
+            assert!(found[0].message.contains("0.500mm required"), "{found:?}");
+        }
+    }
+
+    /// Where the cut-back separates a pour, or takes a pad's only connection
+    /// away, the net counts as open. With no room lost it is connected.
+    #[test]
+    fn a_connection_lost_at_the_edge_is_reported() {
+        let open = |pcb: &Pcb| {
+            check_drc(pcb)
+                .into_iter()
+                .filter(|v| v.severity == DrcSeverity::Error)
+                .map(|v| v.message)
+                .collect::<Vec<_>>()
+        };
+        // Two necks of 1 mm, above and below a cutout, join the halves.
+        let split = |edge: f64| {
+            let mut pcb = poured_past_the_edge(edge, &[(10.0, 40.0), (90.0, 40.0)]);
+            pcb.outline.cutouts = vec![rect_ring(30.0, 1.0, 70.0, 79.0)];
+            pcb
+        };
+        // The second pad ends 1.1 mm from the edge.
+        let pad = |edge: f64| poured_past_the_edge(edge, &[(50.0, 40.0), (50.0, 0.6)]);
+        for (what, connected, lost) in [
+            ("split", split(0.05), split(0.6)),
+            ("pad", pad(0.05), pad(1.5)),
+        ] {
+            assert!(
+                open(&connected).is_empty(),
+                "{what}: {:?}",
+                open(&connected)
+            );
+            assert!(
+                !open(&lost).is_empty(),
+                "{what}: the open net isn't reported"
+            );
         }
     }
 

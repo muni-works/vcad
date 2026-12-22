@@ -64,17 +64,9 @@ pub(crate) fn fill_zone(pcb: &Pcb, zone: &Zone) -> FilledZone {
     // Clip: the union of every clearance void to remove from the pour.
     let mut clips = collect_clearance_regions(pcb, zone);
 
-    // Board cutouts (mounting slots, internal openings) carry no copper — punch
-    // them out of every pour so a flood never fills a hole in the board (which
-    // would otherwise also ship as copper in the Gerber).
-    for cutout in &pcb.outline.cutouts {
-        if cutout.len() >= 3 {
-            clips.push(Poly {
-                outer: ccw(ring_to_pts(cutout)),
-                holes: vec![],
-            });
-        }
-    }
+    // Copper ends before the board does: at its outer edge, and around cutouts
+    // and slots, where it would lie bare on the milled wall.
+    clips.extend(edge_regions(pcb, zone));
 
     let filled = if clips.is_empty() {
         vec![subject]
@@ -281,6 +273,63 @@ fn corner_on_edge(p: &Poly, q: &Poly) -> bool {
                 (c.x - s.x - t * dx).hypot(c.y - s.y - t * dy) <= g
             })
         })
+    })
+}
+
+/// What a pour has to stay out of at the board's edge: everything outside the
+/// outline, every cutout, and a band as wide as the edge distance along both.
+fn edge_regions(pcb: &Pcb, zone: &Zone) -> Vec<Poly> {
+    let distance = pcb.rules.pour_edge_distance();
+    let (lo, hi) = bounds(&zone.outline);
+    let mut regions = Vec::new();
+
+    let outline = &pcb.outline.vertices;
+    if outline.len() >= 3 {
+        // A frame around the zone and the board, with the board as its hole.
+        let (blo, bhi) = bounds(outline);
+        let (x0, y0) = (lo.x.min(blo.x) - 1.0, lo.y.min(blo.y) - 1.0);
+        let (x1, y1) = (hi.x.max(bhi.x) + 1.0, hi.y.max(bhi.y) + 1.0);
+        regions.push(Poly {
+            outer: vec![
+                Point2::new(x0, y0),
+                Point2::new(x1, y0),
+                Point2::new(x1, y1),
+                Point2::new(x0, y1),
+            ],
+            holes: vec![cw(ring_to_pts(outline))],
+        });
+    }
+    let cutouts = pcb.outline.cutouts.iter().filter(|c| c.len() >= 3);
+    for ring in cutouts.clone() {
+        regions.push(Poly::new(ccw(ring_to_pts(ring))));
+    }
+
+    for ring in std::iter::once(outline)
+        .filter(|o| o.len() >= 3)
+        .chain(cutouts)
+    {
+        for (i, &a) in ring.iter().enumerate() {
+            let b = ring[(i + 1) % ring.len()];
+            let near = a.x.min(b.x) - distance <= hi.x
+                && a.x.max(b.x) + distance >= lo.x
+                && a.y.min(b.y) - distance <= hi.y
+                && a.y.max(b.y) + distance >= lo.y;
+            if near && (b.x - a.x).hypot(b.y - a.y) > 1e-9 {
+                regions.push(band_poly(a, b, distance));
+            }
+        }
+    }
+    regions
+}
+
+/// Lower and upper corner of a ring's bounding box.
+fn bounds(ring: &[Vec2]) -> (Vec2, Vec2) {
+    let empty = (Vec2::new(f64::MAX, f64::MAX), Vec2::new(f64::MIN, f64::MIN));
+    ring.iter().fold(empty, |(lo, hi), p| {
+        (
+            Vec2::new(lo.x.min(p.x), lo.y.min(p.y)),
+            Vec2::new(hi.x.max(p.x), hi.y.max(p.y)),
+        )
     })
 }
 
@@ -511,6 +560,26 @@ pub(crate) fn capsule_poly(a: Vec2, b: Vec2, r: f64) -> Poly {
     for k in 1..CAP_SEG {
         let t = base + pi - pi * (k as f64) / (CAP_SEG as f64);
         pts.push(Point2::new(a.x + r * t.cos(), a.y + r * t.sin()));
+    }
+    Poly::new(ccw(pts))
+}
+
+/// Everything within `r` of the segment `a`–`b`, like [`capsule_poly`], but with
+/// round ends that lie outside the true circle instead of inside it: copper cut
+/// back by this keeps the full distance everywhere.
+fn band_poly(a: Vec2, b: Vec2, r: f64) -> Poly {
+    let along = (b.y - a.y).atan2(b.x - a.x);
+    let (half, quarter) = (
+        std::f64::consts::PI / (2 * CAP_SEG) as f64,
+        std::f64::consts::FRAC_PI_2,
+    );
+    let tip = r / half.cos();
+    let mut pts = Vec::with_capacity(2 * CAP_SEG + 4);
+    for (end, from) in [(b, along - quarter), (a, along + quarter)] {
+        let at = |angle: f64, r: f64| Point2::new(end.x + r * angle.cos(), end.y + r * angle.sin());
+        pts.push(at(from, r));
+        pts.extend((0..CAP_SEG).map(|k| at(from + half * (2 * k + 1) as f64, tip)));
+        pts.push(at(from + 2.0 * quarter, r));
     }
     Poly::new(ccw(pts))
 }
@@ -778,10 +847,11 @@ mod tests {
 
         let filled = fill_zones(&pcb);
         let area = area_of(&filled[0]);
-        // The lower piece is ~50 x 24.4 (minus the pad's thermal relief); the
-        // orphan upper piece is ~50 x 14.4 and must be gone.
+        // The pour keeps 0.5 mm off the edge. The lower piece is ~49 x 24.05
+        // (minus the pad's thermal relief); the orphan upper piece is
+        // ~49 x 14.05 and must be gone.
         assert!(
-            (1200.0..1230.0).contains(&area),
+            (1160.0..1180.0).contains(&area),
             "only the pad-bearing piece should remain, got {area} mm^2"
         );
 
@@ -790,7 +860,7 @@ mod tests {
         pcb.footprints.clear();
         let bare = area_of(&fill_zones(&pcb)[0]);
         assert!(
-            (1200.0..1240.0).contains(&bare),
+            (1170.0..1185.0).contains(&bare),
             "a zone with no same-net copper keeps its largest piece, got {bare} mm^2"
         );
     }

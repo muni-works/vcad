@@ -271,7 +271,12 @@ fn convert_pcb(root: &SExpr<'_>) -> Result<(Pcb, Vec<String>), ParseError> {
     let outline = parse_board_outline(root, thickness);
 
     // 4. Parse layers for stackup
-    let mut early_warnings = Vec::new();
+    let mut early_warnings = vec![format!(
+        "a .kicad_pcb doesn't contain the distance between copper and the board's edge (KiCad keeps \
+         it in the project file). KiCad's default of {} mm is used; set the board's edge clearance \
+         if yours is different",
+        vcad_ir::ecad::DEFAULT_EDGE_CLEARANCE
+    )];
     let stackup = parse_stackup(root, &mut early_warnings);
     let ctx = Ctx {
         net_map: &net_map,
@@ -1039,7 +1044,7 @@ fn parse_design_rules(root: &SExpr<'_>) -> DesignRules {
         // in `(setup …)` makes it refuse the file), so this one constraint
         // travels only in the project file and cannot round-trip through a
         // board on its own.
-        edge_clearance: 0.25,
+        edge_clearance: vcad_ir::ecad::DEFAULT_EDGE_CLEARANCE,
         hole_to_hole,
         min_annular_ring,
         min_drill,
@@ -1568,7 +1573,10 @@ mod tests {
     #[test]
     fn tht_wildcard_pad_lands_on_every_board_copper_layer() {
         let (pcb, warnings) = parse_kicad_pcb_with_warnings(FOUR_LAYER_THT).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        // Only the note about the edge distance, which every board file gets.
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("default of 0.5 mm"), "{warnings:?}");
+        assert_eq!(pcb.rules.edge_clearance, 0.5);
         let pad = &pcb.footprints[0].pads[0];
         assert_eq!(
             pad.layers,

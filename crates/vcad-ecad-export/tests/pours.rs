@@ -456,3 +456,148 @@ fn a_pour_does_not_touch_other_nets_vias() {
     let ops = front(&pcb);
     pcb.vias.iter().for_each(|v| assert_bare_around(&ops, v));
 }
+
+// ---------------------------------------------------------------------------
+// The board's edge
+// ---------------------------------------------------------------------------
+
+fn fixture(name: &str) -> String {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pour_edge/");
+    std::fs::read_to_string(format!("{dir}{name}")).unwrap()
+}
+
+/// What KiCad 10.0.9 paints, in board coordinates.
+fn kicad(name: &str) -> Vec<(bool, Shape)> {
+    let up = |p: Vec2| Vec2::new(p.x, -p.y);
+    read(&fixture(&format!("{name}-F_Cu.gbr")))
+        .into_iter()
+        .map(|(dark, shape)| {
+            let shape = match shape {
+                Shape::Contour(c) => Shape::Contour(c.into_iter().map(up).collect()),
+                Shape::Stroke(a, b, r) => Shape::Stroke(up(a), up(b), r),
+            };
+            (dark, shape)
+        })
+        .collect()
+}
+
+/// A rectangular cutout, and a slot 2 mm wide with round ends.
+fn cutouts() -> Value {
+    let end = |x: f64, from: f64| {
+        (0..=16).map(move |i| {
+            let a = (from + f64::from(i) * 180.0 / 16.0).to_radians();
+            json!({"x": x + a.cos(), "y": 21.0 + a.sin()})
+        })
+    };
+    let slot: Vec<Value> = end(32.0, -90.0).chain(end(24.0, 90.0)).collect();
+    json!([rect(10.0, 12.0, 16.0, 20.0), slot])
+}
+
+/// The boards of `fixtures/pour_edge`, made in vcad: 40 x 30 mm, the pour's
+/// outline `past` mm outside the edge.
+fn edge_board(past: f64, cutouts: Value) -> Pcb {
+    let mut pcb = board(
+        vec![zone(
+            "A",
+            rect(-past, -past, 40.0 + past, 30.0 + past),
+            json!([]),
+        )],
+        vec![via("A", 6.0, 6.0), via("B", 34.0, 6.0)],
+        vec![],
+    );
+    pcb.vias.iter_mut().for_each(|v| v.diameter = 0.8);
+    pcb.outline.vertices = serde_json::from_value(rect(0.0, 0.0, 40.0, 30.0)).unwrap();
+    pcb.outline.cutouts = serde_json::from_value(cutouts).unwrap();
+    pcb
+}
+
+/// A pour drawn up to the edge or past it ends where KiCad ends it, at the
+/// outline, a cutout and a slot, on boards from KiCad and boards made in vcad.
+#[test]
+fn a_pour_keeps_off_the_edge_like_kicads() {
+    let imported = |name: &str| {
+        vcad_ecad_symbols::parse_kicad_pcb(&fixture(&format!("{name}.kicad_pcb"))).unwrap()
+    };
+    for (name, reference, pcb) in [
+        ("on, imported", "on", imported("on")),
+        ("past, imported", "past", imported("past")),
+        ("on, made in vcad", "on", edge_board(0.0, json!([]))),
+        ("past, made in vcad", "past", edge_board(2.0, json!([]))),
+        ("cutouts", "cutouts", edge_board(2.0, cutouts())),
+    ] {
+        assert_eq!(pcb.rules.edge_clearance, 0.5, "{name}");
+        let (ours, theirs) = (front(&pcb), kicad(reference));
+        // KiCad rounds the pour's corners a little, so what is less than 0.06 mm
+        // from an edge of its copper doesn't count here.
+        let e = 0.06;
+        let mut compared = 0;
+        for i in 0..=450 {
+            for j in 0..=350 {
+                let p = Vec2::new(-2.5137 + f64::from(i) * 0.1, -2.5171 + f64::from(j) * 0.1);
+                let want = copper(&theirs, p);
+                let near_edge = (0..8).any(|k| {
+                    let (s, c) = (f64::from(k) * 45.0).to_radians().sin_cos();
+                    copper(&theirs, Vec2::new(p.x + e * c, p.y + e * s)) != want
+                });
+                if !near_edge {
+                    assert_eq!(copper(&ours, p), want, "{name}: copper at {p:?}");
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 100_000, "{name}: {compared}");
+
+        // Along straight edges the two agree to 0.002 mm: from bare to copper.
+        let mut ways = vec![
+            ((-3.0, 15.0), (4.0, 15.0)),
+            ((43.0, 15.0), (36.0, 15.0)),
+            ((20.0, -3.0), (20.0, 4.0)),
+            ((20.0, 33.0), (20.0, 26.0)),
+        ];
+        if reference == "cutouts" {
+            ways.extend([
+                ((13.0, 16.0), (8.0, 16.0)),
+                ((13.0, 16.0), (18.0, 16.0)),
+                ((13.0, 16.0), (13.0, 10.0)),
+                ((13.0, 16.0), (13.0, 22.0)),
+                ((28.0, 21.0), (28.0, 18.0)),
+                ((28.0, 21.0), (28.0, 24.0)),
+            ]);
+        }
+        for (from, to) in ways {
+            let start = |ops: &[(bool, Shape)]| {
+                let at =
+                    |t: f64| Vec2::new(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+                let (mut bare, mut dark) = (0.0, 1.0);
+                assert!(
+                    !copper(ops, at(bare)) && copper(ops, at(dark)),
+                    "{name}: {from:?}"
+                );
+                for _ in 0..30 {
+                    let mid = (bare + dark) / 2.0;
+                    *(if copper(ops, at(mid)) {
+                        &mut dark
+                    } else {
+                        &mut bare
+                    }) = mid;
+                }
+                at(dark)
+            };
+            let (v, k) = (start(&ours), start(&theirs));
+            let off = (v.x - k.x).hypot(v.y - k.y);
+            assert!(off < 0.002, "{name}: {v:?}, KiCad {k:?}");
+        }
+    }
+}
+
+/// The board's own distance counts; KiCad's default only stands in for none.
+#[test]
+fn the_boards_own_edge_distance_is_used() {
+    for (own, expected) in [(0.2, 0.2), (1.5, 1.5), (0.0, 0.5)] {
+        let mut pcb = edge_board(2.0, json!([]));
+        pcb.rules.edge_clearance = own;
+        let ops = front(&pcb);
+        assert!(!copper(&ops, Vec2::new(expected - 0.003, 15.0)), "{own}");
+        assert!(copper(&ops, Vec2::new(expected + 0.003, 15.0)), "{own}");
+    }
+}

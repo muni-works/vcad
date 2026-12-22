@@ -1584,6 +1584,22 @@ pub const PLANE_MAX_SIGNAL_SHARE: f64 = 0.03;
 /// pour nets together, for a split plane).
 pub const PLANE_MIN_COVERAGE: f64 = 0.6;
 
+/// KiCad's default distance between copper and the board's edge, mm.
+pub const DEFAULT_EDGE_CLEARANCE: f64 = 0.5;
+
+impl DesignRules {
+    /// Distance copper pours keep from the board's edge and its cutouts, mm: the
+    /// board's own [`edge_clearance`](Self::edge_clearance), or KiCad's default
+    /// when it has none.
+    pub fn pour_edge_distance(&self) -> f64 {
+        if self.edge_clearance > 0.0 {
+            self.edge_clearance
+        } else {
+            DEFAULT_EDGE_CLEARANCE
+        }
+    }
+}
+
 impl Pcb {
     /// Copper layers of this board, front to back (the full stack when the
     /// stackup is empty).

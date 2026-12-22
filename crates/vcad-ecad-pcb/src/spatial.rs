@@ -233,7 +233,7 @@ fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 }
 
 /// Minimum distance between two line segments (centerlines), 0 if they cross.
-fn segment_segment_distance(p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2) -> f64 {
+pub(crate) fn segment_segment_distance(p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2) -> f64 {
     if segments_intersect(p1, p2, p3, p4) {
         return 0.0;
     }
