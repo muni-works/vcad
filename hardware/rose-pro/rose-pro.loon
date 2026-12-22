@@ -1,3 +1,4 @@
+; Do not make parts from this file yet: some exported parts have wrong geometry (windows with rounded corners).
 ; rose-pro - original 22-DOF humanoid, structure in 3 mm 5052 sheet.
 ;
 ; Not a K1 clone. The K1's joint axes are too tightly packed for off-the-shelf
