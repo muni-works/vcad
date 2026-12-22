@@ -4692,6 +4692,70 @@ mod route_pour_tests {
         );
     }
 
+    /// The same board, byte for byte, on any number of threads: more
+    /// connections than one batch holds, scrambled so that they conflict.
+    #[test]
+    fn a_route_does_not_depend_on_the_thread_count() {
+        let mut pcb = board();
+        pcb.stackup
+            .layers
+            .retain(|l| matches!(l.layer, PcbLayer::FCu | PcbLayer::BCu));
+        pcb.zones.clear();
+        pcb.footprints.clear();
+        pcb.nets.clear();
+        let (cols, rows) = (18, 3);
+        for i in 0..cols * rows {
+            let net = format!("N{i}");
+            pcb.nets.push(Net {
+                id: net.clone(),
+                name: net.clone(),
+            });
+            let at = |k: usize| (3.0 + 2.0 * (k % cols) as f64, 1.8 * (k / cols) as f64);
+            let ((x, y), (u, v)) = (at(i), at(i * 7 % (cols * rows)));
+            pcb.footprints
+                .push(smd(&format!("A{i}"), x, 2.0 + y, &net, false));
+            pcb.footprints
+                .push(smd(&format!("B{i}"), u, 14.0 + v, &net, false));
+        }
+        let mut doc = vcad_ir::Document::new();
+        doc.pcb = Some(pcb);
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("p.vcad");
+        std::fs::write(&input, serde_json::to_string(&doc).unwrap()).unwrap();
+        let boards: Vec<String> = [1, 3, 24]
+            .into_iter()
+            .map(|n| {
+                let output = dir.path().join(format!("p{n}.kicad_pcb"));
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build()
+                    .unwrap();
+                pool.install(|| {
+                    route_file(
+                        &input,
+                        &output,
+                        None,
+                        &[],
+                        false,
+                        false,
+                        None,
+                        false,
+                        0.1,
+                        vec![],
+                        vec![],
+                        None,
+                        None,
+                    )
+                })
+                .unwrap();
+                std::fs::read_to_string(&output).unwrap()
+            })
+            .collect();
+        assert!(boards[0].matches("(segment").count() > 54);
+        assert!(boards[0] == boards[1], "1 and 3 threads differ");
+        assert!(boards[0] == boards[2], "1 and 24 threads differ");
+    }
+
     #[test]
     fn missing_declared_pours_names_each_absent_pour() {
         let declared = board().zones;
@@ -4975,7 +5039,7 @@ fn direct_links(
     vcad_ecad_pcb::drc::with_frozen_fills(fills, || {
         let t0 = std::time::Instant::now();
         for (ni, net) in nets.iter().enumerate() {
-            if t0.elapsed() > REPAIR_BUDGET {
+            if vcad_ecad_pcb::router::auto::past_deadline(t0, REPAIR_BUDGET) {
                 progress(format!(
                     "link: {:?} budget spent, {} nets left as they are",
                     REPAIR_BUDGET,
@@ -5016,7 +5080,8 @@ fn direct_links(
             let mut before = vcad_ecad_pcb::drc::analyze_net_continuity(&work, net).islands;
             'pairs: for i in 0..pads.len() {
                 for j in i + 1..pads.len() {
-                    if before <= 1 || t0.elapsed() > REPAIR_BUDGET {
+                    if before <= 1 || vcad_ecad_pcb::router::auto::past_deadline(t0, REPAIR_BUDGET)
+                    {
                         break 'pairs;
                     }
                     let (a, b) = (pads[i].0, pads[j].0);
@@ -5117,7 +5182,7 @@ fn stitch_to_planes(
     vcad_ecad_pcb::drc::with_frozen_fills(fills, || {
         let t0 = std::time::Instant::now();
         for (ni, net) in nets.iter().enumerate() {
-            if t0.elapsed() > REPAIR_BUDGET {
+            if vcad_ecad_pcb::router::auto::past_deadline(t0, REPAIR_BUDGET) {
                 progress(format!(
                     "stitch: {:?} budget spent, {} nets left as they are",
                     REPAIR_BUDGET,
@@ -5180,7 +5245,7 @@ fn stitch_to_planes(
                 let Some(&layer) = layers.iter().find(|l| l.is_copper()) else {
                     continue;
                 };
-                if t0.elapsed() > REPAIR_BUDGET {
+                if vcad_ecad_pcb::router::auto::past_deadline(t0, REPAIR_BUDGET) {
                     break;
                 }
                 if before <= 1 {

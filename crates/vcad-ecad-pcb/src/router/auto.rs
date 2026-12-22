@@ -703,6 +703,7 @@ fn route_all_once(
         let use_push_shove = opts.use_push_shove && round > 0;
         let last_round_flag = polish || round + 1 == rounds;
         let sw_round = Stopwatch::start();
+        let work_round = WorkBudget::searches(0);
         let (session, placed, pending) = if round == 0 {
             // Full pass, longest connections first: the historical baseline.
             let mut ordered = rats.clone();
@@ -755,7 +756,9 @@ fn route_all_once(
             )
         };
         if round == 0 {
-            baseline_ms = sw_round.ms();
+            #[cfg(test)]
+            super::test_clock::slow_first_round();
+            baseline_ms = spent_ms(&sw_round, &work_round);
         }
 
         log::info!(
@@ -2274,11 +2277,12 @@ fn incremental_round(
         &HashMap::new(),
     );
     log::info!(
-        "incremental round: stuck={n_stuck} -> placed={} pending={} in {:.1}s (budget {:.0}s)",
+        "incremental round: stuck={n_stuck} -> placed={} pending={} in {:.1}s (budget {:.0}s, {} searches)",
         placed.len(),
         pending.len(),
         sw.ms() / 1000.0,
         budget_ms / 1000.0,
+        WorkBudget::for_ms(budget_ms).units,
     );
 
     (session, placed, pending)
@@ -2371,7 +2375,6 @@ fn route_batch(
     let mut batches = 0usize;
     let mut committed = 0usize;
     let mut conflicts = 0usize;
-    let batch_size = rayon::current_num_threads().max(1) * 2;
     let work = deadline_ms.map(WorkBudget::for_ms);
     while !queue.is_empty() {
         if let Some(w) = work.filter(|w| w.over()) {
@@ -2404,7 +2407,7 @@ fn route_batch(
         }
         batches += 1;
         let sw_batch = Stopwatch::start();
-        let batch: Vec<(Conn, usize)> = queue.drain(..batch_size.min(queue.len())).collect();
+        let batch: Vec<(Conn, usize)> = queue.drain(..ROUTE_BATCH.min(queue.len())).collect();
         let batch_len = batch.len();
         let candidates: Vec<Option<Candidate>> = batch
             .par_iter()
@@ -4461,6 +4464,12 @@ fn fanout_pads(placed: &[Placed]) -> Vec<Vec2> {
         .collect()
 }
 
+/// Connections searched against one snapshot of the board before any of them is
+/// committed. Fixed, not per thread: the batch decides which connections see
+/// each other's copper, so a size that follows the machine routes a different
+/// board on every thread count.
+const ROUTE_BATCH: usize = 48;
+
 /// Whether the router's wall-clock budgets are live. They make a route
 /// load-dependent: the same full-CM5 route deferred 2 connections at load ~8
 /// and 10 at load ~20 (routability 0.998 vs 0.985), so A/B measurements
@@ -4504,6 +4513,23 @@ impl WorkBudget {
     pub(super) fn over(&self) -> bool {
         self.spent() > self.units
     }
+}
+
+/// What a scope has spent so far, in ms: wall clock when deadlines are live,
+/// else its WORK converted back to ms, so a budget sized from it does not
+/// follow the machine's load.
+fn spent_ms(sw: &Stopwatch, work: &WorkBudget) -> f64 {
+    if wall_budgets() {
+        sw.ms()
+    } else {
+        work.spent() as f64 / work_per_ms()
+    }
+}
+
+/// Whether a scope begun at `start` is past its wall-clock `limit`. Never under
+/// `VCAD_ROUTE_NO_DEADLINES=1`, whose boards must not depend on the clock.
+pub fn past_deadline(start: std::time::Instant, limit: std::time::Duration) -> bool {
+    wall_budgets() && start.elapsed() > limit
 }
 
 /// What is left of a `total_ms` scope budget for a nested call: wall clock
@@ -7227,6 +7253,63 @@ mod tests {
         assert_eq!(a.unrouted_nets, b.unrouted_nets);
         assert_eq!(a.traces.len(), b.traces.len());
         assert_eq!(a.vias.len(), b.vias.len());
+    }
+
+    /// Not a check of its own: the route the clock test compares, run by it in a
+    /// child process so the environment and the search count are its alone.
+    #[test]
+    #[ignore = "run by no_deadlines_leaves_no_limit_on_the_clock"]
+    fn clock_child() {
+        let pcb = single_layer(crossing_bus(32.0, 16, 1.7));
+        let opts = RouteOptions {
+            negotiation_rounds: 3,
+            ..Default::default()
+        };
+        let r = route_all_with_opts(&pcb, 0.25, &[], &opts);
+        let past = past_deadline(std::time::Instant::now(), std::time::Duration::ZERO);
+        println!("CHILD past={past} open={}", r.unrouted_nets.len());
+        let mut routed = pcb.clone();
+        apply(&mut routed, &r);
+        let board = vcad_ecad_symbols::write_kicad_pcb(&routed);
+        std::fs::write(std::env::var("VCAD_TEST_BOARD_OUT").unwrap(), board).unwrap();
+    }
+
+    /// `VCAD_ROUTE_NO_DEADLINES=1` means no limit follows the clock, however it
+    /// is spelled: a clock running a million times fast, or a first round an hour
+    /// slower, must route the same board. The board stays partly open, so the later
+    /// rounds, whose budget is sized from the first, do run.
+    #[test]
+    fn no_deadlines_leaves_no_limit_on_the_clock() {
+        let dir = std::env::temp_dir().join(format!("vcad-clock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let route = |speed: &str, slow_ms: &str| {
+            let file = dir.join(format!("{speed}-{slow_ms}.kicad_pcb"));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "--nocapture"])
+                .arg("router::auto::tests::clock_child")
+                .env("VCAD_ROUTE_NO_DEADLINES", "1")
+                .env("VCAD_TEST_CLOCK_SPEED", speed)
+                .env("VCAD_TEST_BOARD_OUT", &file)
+                .env("VCAD_TEST_SLOW_FIRST_ROUND_MS", slow_ms)
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            let line = text.lines().find_map(|l| l.split_once("CHILD "));
+            let line = line.unwrap_or_else(|| panic!("no route: {text}")).1;
+            (line.to_string(), std::fs::read(&file).unwrap())
+        };
+        let real = route("1", "0");
+        assert!(real.0.starts_with("past=false"), "a limit is still live");
+        assert!(!real.0.ends_with("open=0"), "the later rounds must run");
+        assert!(
+            real == route("1000000", "0"),
+            "a fast clock changed the route"
+        );
+        assert!(
+            real == route("1", "3600000"),
+            "a slow first round changed the route"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The shove fixture: a walled channel with a stuck horizontal net "A"

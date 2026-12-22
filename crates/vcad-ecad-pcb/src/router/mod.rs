@@ -19,11 +19,44 @@ pub mod gpu_bridge;
 pub mod sco;
 pub mod si_claims;
 
+/// A clock the tests can bend, set by environment in a child process, to show
+/// that no limit follows it.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static LOST_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn env(name: &str, default: f64) -> f64 {
+        let v = std::env::var(name).ok();
+        v.and_then(|s| s.parse().ok()).unwrap_or(default)
+    }
+
+    /// `real` ms as every [`super::Stopwatch`] shows it: sped up
+    /// `VCAD_TEST_CLOCK_SPEED` times.
+    pub(super) fn shown_ms(real: f64) -> f64 {
+        real * env("VCAD_TEST_CLOCK_SPEED", 1.0)
+    }
+
+    /// Time lost so far to an artificially slow first round (ms).
+    pub(super) fn lost_ms() -> u64 {
+        LOST_MS.load(Relaxed)
+    }
+
+    /// Make the first round look `VCAD_TEST_SLOW_FIRST_ROUND_MS` slower.
+    pub(crate) fn slow_first_round() {
+        let ms = env("VCAD_TEST_SLOW_FIRST_ROUND_MS", 0.0);
+        LOST_MS.fetch_add(ms as u64, Relaxed);
+    }
+}
+
 /// Wall-clock timer that is a no-op on wasm32 (where `Instant::now` traps).
 /// Elapsed milliseconds, or 0.0 when timing is unavailable.
 pub(crate) struct Stopwatch {
     #[cfg(not(target_arch = "wasm32"))]
     start: std::time::Instant,
+    #[cfg(test)]
+    lost: u64,
 }
 
 impl Stopwatch {
@@ -31,13 +64,18 @@ impl Stopwatch {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             start: std::time::Instant::now(),
+            #[cfg(test)]
+            lost: test_clock::lost_ms(),
         }
     }
 
     pub(crate) fn ms(&self) -> f64 {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.start.elapsed().as_secs_f64() * 1000.0
+            let ms = self.start.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(test)]
+            let ms = test_clock::shown_ms(ms) + (test_clock::lost_ms() - self.lost) as f64;
+            ms
         }
         #[cfg(target_arch = "wasm32")]
         {
