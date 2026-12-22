@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-22-kicad-merge-zones",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "KiCad export merges overlapping pours, keeps cutouts",
+  "summary": "Overlapping same-plane pours export as one KiCad zone, so filled copper can change on re-export: unconnected islands are now removed. Zone cutouts survive import and export.",
+  "features": ["ecad", "kicad-export", "kicad-import", "zones"]
+}
