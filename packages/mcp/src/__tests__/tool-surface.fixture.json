@@ -9558,7 +9558,7 @@
         },
         "part_id": {
           "type": "string",
-          "description": "Root id of a single part to flatten (from `read`). Omit to flatten every solid part in the document and group identical parts into one pattern × quantity."
+          "description": "Root id of a single part to flatten (from `read`), or the instance id of one placement. A part that is placed in an assembly counts once per placement. Omit to flatten every solid part in the document and group identical parts into one pattern × quantity."
         },
         "material": {
           "type": "string",

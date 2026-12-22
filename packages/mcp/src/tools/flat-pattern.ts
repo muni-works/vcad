@@ -23,10 +23,17 @@
  * exactly the shape `sheet_metal_nest` and `sheet_metal_cost` want.
  */
 
-import { refuseMissingParts, type Engine, type SheetMetalFromSolid } from "@vcad/engine";
+import {
+  refuseMissingParts,
+  transformMesh,
+  type Engine,
+  type SheetMetalFromSolid,
+  type TriangleMesh,
+} from "@vcad/engine";
 import type { Document } from "@vcad/ir";
+import { withPartsOnce } from "../export/scene-units.js";
 import { getSession } from "./session.js";
-import { findPartCandidate, partIdForNode } from "./part-ids.js";
+import { partIdForNode, rootForPartId } from "./part-ids.js";
 import { behavior, type ToolDef } from "./tool-def.js";
 
 interface FlatPatternGroup {
@@ -114,26 +121,78 @@ function patternSignature(r: SheetMetalFromSolid): string {
   return `t${q(r.thickness)}|${outer}|H:${holes}|B:${bends}`;
 }
 
-/** Solid parts of a document, paired with their evaluated meshes. */
-function solidParts(doc: Document, engine: Engine, wholeDocument: boolean) {
+/**
+ * The mesh at a placement's scale. Where a part lies doesn't change its flat
+ * pattern; its scale does, and a mirrored placement is the other hand.
+ */
+function scaledMesh(mesh: TriangleMesh, scale?: { x: number; y: number; z: number }): TriangleMesh {
+  if (!scale || (scale.x === 1 && scale.y === 1 && scale.z === 1)) return mesh;
+  const zero = { x: 0, y: 0, z: 0 };
+  const out = transformMesh(mesh, { translate: zero, rotate: zero, scale });
+  if (scale.x * scale.y * scale.z > 0) return out;
+  // Mirroring turns every triangle inside out; swap two corners to turn it back.
+  const indices = out.indices.slice();
+  for (let i = 0; i < indices.length; i += 3) {
+    [indices[i + 1], indices[i + 2]] = [indices[i + 2], indices[i + 1]];
+  }
+  return { ...out, indices };
+}
+
+/** One piece to cut: a loose part, or one placement of a part. */
+interface SolidPart {
+  id: string;
+  rootId: number;
+  name?: string;
+  mesh: TriangleMesh;
+  /** The same for pieces with the same mesh, so each shape is flattened once. */
+  shape: string;
+}
+
+/**
+ * Every solid piece of a document with its evaluated mesh. A placed part
+ * counts once per placement, not once more for the root it was modelled as.
+ */
+function solidParts(full: Document, engine: Engine, wholeDocument: boolean): SolidPart[] {
+  const doc = withPartsOnce(full);
   const scene = engine.evaluate(doc);
   // The batch counts patterns × quantity: a part that failed would be short.
   if (wholeDocument) refuseMissingParts(scene, doc);
   const visibleRoots = doc.roots.filter((e) => e.visible !== false);
-  const out: Array<{
-    rootId: number;
-    id: string;
-    name?: string;
-    mesh: { positions: ArrayLike<number>; indices: ArrayLike<number> };
-  }> = [];
+  const out: SolidPart[] = [];
   for (let i = 0; i < scene.parts.length && i < visibleRoots.length; i++) {
     const rootId = visibleRoots[i].root;
     const node = doc.nodes[String(rootId)];
     const mesh = scene.parts[i].mesh;
     if (!mesh || mesh.positions.length === 0) continue;
-    out.push({ rootId, id: partIdForNode(doc, rootId), name: node?.name ?? undefined, mesh });
+    out.push({ rootId, id: partIdForNode(doc, rootId), name: node?.name ?? undefined, mesh, shape: String(rootId) });
+  }
+  for (const inst of scene.instances ?? []) {
+    const def = doc.partDefs?.[inst.partDefId];
+    if (!def || inst.mesh.positions.length === 0) continue;
+    const scale = inst.transform?.scale;
+    out.push({
+      rootId: def.root,
+      id: inst.instanceId,
+      name: inst.name ?? def.name ?? doc.nodes[String(def.root)]?.name ?? undefined,
+      mesh: scaledMesh(inst.mesh, scale),
+      shape: `${def.root}@${scale ? [scale.x, scale.y, scale.z].join() : "1,1,1"}`,
+    });
   }
   return out;
+}
+
+/** The pieces `part_id` names: one placement, one loose part, or every placement of a part. */
+function pickParts(doc: Document, all: SolidPart[], partId: string): SolidPart[] {
+  const exact = all.find((p) => p.id === partId);
+  if (exact) return [exact];
+  const def = Object.values(doc.partDefs ?? {}).find((d) => d.id === partId || d.name === partId);
+  // A document without a stored id table still answers to its derived ids.
+  const root =
+    doc.roots.find((r) => partIdForNode(doc, r.root) === partId)?.root ??
+    rootForPartId(doc, partId)?.entry.root ??
+    def?.root;
+  const ofRoot = all.filter((p) => p.rootId === root || String(p.rootId) === partId);
+  return ofRoot.length > 0 ? ofRoot : all.filter((p) => p.name === partId);
 }
 
 export const flatPatternFromSolidSchema = {
@@ -146,7 +205,7 @@ export const flatPatternFromSolidSchema = {
     part_id: {
       type: "string" as const,
       description:
-        "Root id of a single part to flatten (from `read`). Omit to flatten every solid part in the document and group identical parts into one pattern × quantity.",
+        "Root id of a single part to flatten (from `read`), or the instance id of one placement. A part that is placed in an assembly counts once per placement. Omit to flatten every solid part in the document and group identical parts into one pattern × quantity.",
     },
     material: {
       type: "string" as const,
@@ -195,8 +254,7 @@ export function flatPatternFromSolid(
   if (all.length === 0) {
     throw new Error("Document has no solid parts to flatten");
   }
-  const picked = partId ? findPartCandidate(doc, all, partId) : undefined;
-  const targets = partId ? (picked ? [picked] : []) : all;
+  const targets = partId ? pickParts(doc, all, partId) : all;
   if (targets.length === 0) {
     throw new Error(
       `No part with id "${partId}". Available: ${all
@@ -208,16 +266,28 @@ export function flatPatternFromSolid(
   const groups = new Map<string, FlatPatternGroup>();
   const failed: Array<{ part_id: string; root_id: number; name?: string; reason: string }> = [];
 
+  const flattened = new Map<string, SheetMetalFromSolid | Error>();
+  const flatten = (part: SolidPart) => {
+    let r = flattened.get(part.shape);
+    if (!r) {
+      try {
+        r = engine.flattenSolidToSheetMetal(part.mesh, options);
+      } catch (e) {
+        r = e instanceof Error ? e : new Error(String(e));
+      }
+      flattened.set(part.shape, r);
+    }
+    return r;
+  };
+
   for (const part of targets) {
-    let r: SheetMetalFromSolid;
-    try {
-      r = engine.flattenSolidToSheetMetal(part.mesh, options);
-    } catch (e) {
+    const r = flatten(part);
+    if (r instanceof Error) {
       failed.push({
         part_id: part.id,
         root_id: part.rootId,
         ...(part.name ? { name: part.name } : {}),
-        reason: e instanceof Error ? e.message : String(e),
+        reason: r.message,
       });
       continue;
     }
