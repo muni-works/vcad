@@ -601,3 +601,58 @@ fn the_boards_own_edge_distance_is_used() {
         assert!(copper(&ops, Vec2::new(expected + 0.003, 15.0)), "{own}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Holes drawn into a zone
+// ---------------------------------------------------------------------------
+
+/// A hole drawn into a KiCad zone has no copper in the Gerber, after import and
+/// again after vcad has written the board and read it back.
+#[test]
+fn a_hole_drawn_into_a_kicad_zone_is_bare_in_the_gerber() {
+    let line = |x0, y0, x1, y1| {
+        format!("(gr_line (start {x0} {y0}) (end {x1} {y1}) (layer \"Edge.Cuts\") (width 0.05))")
+    };
+    let text = format!(
+        r#"(kicad_pcb (version 20240108) (generator test)
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (setup (clearance 0.2))
+  (net 0 "") (net 1 "GND")
+  {} {} {} {}
+  (zone (net 1) (net_name "GND") (layer "F.Cu")
+    (connect_pads (clearance 0.2)) (min_thickness 0.25)
+    (polygon (pts (xy 2 2) (xy 38 2) (xy 38 18) (xy 2 18)))
+    (polygon (pts (xy 6 6) (xy 14 6) (xy 14 14) (xy 6 14)))
+    (polygon (pts (xy 24 6) (xy 34 6) (xy 24 14)))))"#,
+        line(0, 0, 40, 0),
+        line(40, 0, 40, 20),
+        line(40, 20, 0, 20),
+        line(0, 20, 0, 0),
+    );
+    let imported = vcad_ecad_symbols::parse_kicad_pcb(&text).unwrap();
+    let again =
+        vcad_ecad_symbols::parse_kicad_pcb(&vcad_ecad_symbols::write_kicad_pcb(&imported)).unwrap();
+    for (name, pcb) in [("imported", &imported), ("written and read back", &again)] {
+        assert_copper_matches(pcb, name);
+        let ops = front(pcb);
+        for (x, y) in [
+            (10.0, 10.0),
+            (6.1, 6.1),
+            (13.9, 13.9),
+            (25.0, 7.0),
+            (24.5, 12.5),
+        ] {
+            assert!(
+                !copper(&ops, Vec2::new(x, y)),
+                "{name}: copper in a hole at {x}, {y}"
+            );
+        }
+        for (x, y) in [(4.0, 10.0), (18.0, 10.0), (32.0, 12.0), (36.0, 16.0)] {
+            assert!(
+                copper(&ops, Vec2::new(x, y)),
+                "{name}: no copper at {x}, {y}"
+            );
+        }
+    }
+}

@@ -1265,9 +1265,12 @@ fn write_zone(e: &mut Emitter, z: &Zone, nets: &NetTable) {
         ),
     );
     e.line(2, ")");
-    e.line(2, "(polygon");
-    write_pts(e, 3, &z.outline);
-    e.line(2, ")");
+    // KiCad reads the first polygon as the outline and the others as holes.
+    for ring in std::iter::once(&z.outline).chain(&z.holes) {
+        e.line(2, "(polygon");
+        write_pts(e, 3, ring);
+        e.line(2, ")");
+    }
     e.line(1, ")");
 }
 
