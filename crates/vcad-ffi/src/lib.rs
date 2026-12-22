@@ -1733,7 +1733,8 @@ fn build_gripper_slice1() -> Document {
             },
         },
     );
-    // Fold edge 2 (the back edge (70,18)->(0,18)) up so the upstand rises BEHIND
+    // Fold edge 2 (the back edge (70,18)->(0,18)) to +Z, which on the base flange
+    // is `Down`, so the upstand rises BEHIND
     // the connector body (Y≈2..16) and backs it, rather than in front of the board.
     doc.nodes.insert(
         11,

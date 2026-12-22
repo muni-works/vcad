@@ -134,7 +134,8 @@ export const sheetMetalCreateSchema = {
           direction: {
             type: "string" as const,
             enum: ["Up", "Down"],
-            description: "Fold direction. Default Up.",
+            description:
+              "Fold direction, counted from the parent panel's own outside face. On the base flange `Up` folds to -Z and `Down` to +Z (the names mislead). On a flange: the same direction twice gives a Z, one of each a U. Default Up.",
           },
           panel_id: {
             type: "number" as const,
@@ -151,7 +152,7 @@ export const sheetMetalCreateSchema = {
     jogs: {
       type: "array" as const,
       description:
-        "Optional jogs (Z-shaped offsets) applied after all flanges and hems. Two 90° bends in series.",
+        "Don't use for real parts yet: the shape is wrong. Meant as a Z-shaped offset, a jog comes out as a U (the tail folds back under the base) and the planes are further apart than `offset` (10 gives 13 at 1 mm thickness and radius). For a Z, use two flanges with the same direction, the second with `panel_id` of the first and `edge_index` 2.",
       items: {
         type: "object" as const,
         properties: {
@@ -161,7 +162,8 @@ export const sheetMetalCreateSchema = {
           },
           offset: {
             type: "number" as const,
-            description: "Vertical offset (mm) between parent and tail planes.",
+            description:
+              "Length of the riser (mm); the planes end up further apart.",
           },
           length: {
             type: "number" as const,
@@ -175,7 +177,8 @@ export const sheetMetalCreateSchema = {
           direction: {
             type: "string" as const,
             enum: ["Up", "Down"],
-            description: "Direction of the first fold. Default Up.",
+            description:
+              "Direction of the first fold; on the base flange `Up` folds to -Z. Default Up.",
           },
           panel_id: {
             type: "number" as const,
@@ -188,7 +191,7 @@ export const sheetMetalCreateSchema = {
     hems: {
       type: "array" as const,
       description:
-        "Optional hems (180° folds) applied after all flanges. Use for edge stiffening / burr removal.",
+        "Optional hems (180° folds) applied after all flanges. Use for edge stiffening / burr removal. The flat pattern is right; the 3D preview draws the hem inside the parent's sheet, and STEP export of the folded part refuses it.",
       items: {
         type: "object" as const,
         properties: {
@@ -215,7 +218,8 @@ export const sheetMetalCreateSchema = {
           direction: {
             type: "string" as const,
             enum: ["Up", "Down"],
-            description: "Fold direction. Default Up.",
+            description:
+              "Fold direction, counted like a flange's: on the base flange `Up` folds to -Z. Default Up.",
           },
           panel_id: {
             type: "number" as const,

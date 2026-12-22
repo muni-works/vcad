@@ -1572,7 +1572,8 @@ angle: number,
  */
 radius?: number, 
 /**
- * Bend direction (`Up` rises out of the outside face).
+ * Bend direction. `Up` on the base flange folds to -Z; see
+ * [`SheetMetalDirection`].
  */
 direction: SheetMetalDirection, 
 /**
@@ -1592,7 +1593,8 @@ panel_id: number,
  */
 edge_index: number, 
 /**
- * Vertical offset (mm) between parent and tail planes.
+ * Length of the riser (mm). Meant as the distance between the
+ * parent and tail planes, which comes out larger.
  */
 offset: number, 
 /**
@@ -1634,7 +1636,8 @@ length: number,
  */
 gap?: number, 
 /**
- * Fold direction (`Up` folds toward the outside face).
+ * Fold direction, counted like a flange's: `Up` on the base flange
+ * folds to -Z.
  */
 direction: SheetMetalDirection, } | { "type": "SheetMetalBendRelief", 
 /**
@@ -6373,7 +6376,20 @@ ref_offset?: number,
 position?: Vec2, };
 
 /**
- * Direction tag for sheet-metal flanges. Wire-compatible with
+ * Which way a bend folds, counted from the parent panel's own outside face:
+ * `Up` folds away from that face, `Down` towards it.
+ *
+ * - On the base flange the outside face is +Z, so **`Up` folds to -Z and
+ *   `Down` to +Z**. The names mislead; earlier versions documented the
+ *   opposite. The geometry has not changed.
+ * - On a flange it counts from that flange's own outside face, which changes
+ *   sides at every level: `Up` then `Up` (or `Down` then `Down`) gives a Z,
+ *   `Up` then `Down` (or `Down` then `Up`) a U.
+ *
+ * The label in a flat pattern (`BEND_UP` = towards you as drawn) is separate
+ * from this direction.
+ *
+ * Wire-compatible with
  * `vcad_kernel_sheet::BendDirection` — kept local to `vcad-ir` so the IR
  * crate stays light on kernel deps.
  */

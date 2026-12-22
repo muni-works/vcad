@@ -194,8 +194,8 @@ bend in the part as a chip — click to highlight, drag to reorder if topology a
 
 Not a thumbnail. A full editor with the same input model as the 3D view.
 
-- Bend lines render as colored creases: red = up, blue = down, with angle and radius labels you can
-  scrub.
+- Bend lines render as colored creases: red = up (toward you as drawn), blue = down, with angle and
+  radius labels you can scrub.
 - **Tooling-only features** (registration holes, nest tabs, fiducial marks, etch text, vendor logos)
   live here and travel with the flat. They render as ghosts in 3D so designers know they exist but
   are not part of the bent geometry. **This is the killer feature**: edit the manufacturing artifact

@@ -628,6 +628,10 @@
 ; "al-hard", "steel-mild", "ss-304", "brass", "copper" (aliases like
 ; "5052" and "6061" resolve too).
 
+; Directions ("up"/"down") count from the parent panel's own outside face:
+;   on the base flange "up" folds to -Z and "down" to +Z (the names mislead);
+;   on a flange, the same direction twice gives a Z, one of each a U.
+
 ; Base flanges — the root of a chain.
 [let sheet-base-flange-rect [fn [width depth thickness material]
   [SheetBaseFlangeRect width depth thickness material "" #[]]]]
@@ -651,7 +655,8 @@
 [let sheet-base-flange-engraved [fn [outline holes thickness material engravings]
   [SheetBaseFlangePolygon outline holes thickness material "" engravings]]]
 
-; Edge flange — fold a new panel off an edge of an existing one.
+; Edge flange — fold a new panel off an edge of an existing one, to -Z on the
+; base flange (sheet-edge-flange-down: to +Z).
 ;   [sheet-edge-flange "east" 40.0 90.0 chain]
 [let sheet-edge-flange [fn [edge length angle s]
   [SheetEdgeFlange s 0 edge length angle 0.0 "up" 0.0]]]
@@ -662,13 +667,18 @@
 [let sheet-edge-flange-at [fn [panel edge length angle radius dir k s]
   [SheetEdgeFlange s panel edge length angle radius dir k]]]
 
-; Jog — a Z-shaped offset from two equal-and-opposite 90 degree bends.
+; Jog — meant as a Z-shaped offset from two 90 degree bends. KNOWN FAULT, don't
+; build parts from it: it comes out as a U, and the planes are further apart
+; than `offset` (10 gives 13 at 1 mm thickness and radius). For a Z, fold two
+; flanges the same way:
+;   [sheet-edge-flange "east" 10.0 90.0] [sheet-edge-flange-at 1 2 30.0 90.0 0.0 "up" 0.0]
 [let sheet-jog [fn [edge offset length s]
   [SheetJog s 0 edge offset length 0.0 "up"]]]
 [let sheet-jog-at [fn [panel edge offset length radius dir s]
   [SheetJog s panel edge offset length radius dir]]]
 
 ; Hem — a 180 degree fold that stiffens an edge and kills the sharp corner.
+; The flat is right; the 3D preview draws it inside the parent's sheet.
 [let sheet-hem [fn [edge length s]
   [SheetHem s 0 edge "closed" length 0.0 "up"]]]
 [let sheet-hem-open [fn [edge length gap s]

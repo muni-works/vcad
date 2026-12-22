@@ -310,6 +310,7 @@ struct SheetMetalWorkbench: View {
                     HStack {
                         Stepper("Edge \(f.edge)", value: $f.edge, in: 0...3).font(.caption)
                         Toggle("Up", isOn: $f.up).toggleStyle(.checkbox).font(.caption)
+                            .help("On the base flange, Up folds to -Z and Down to +Z. On a flange, the same direction twice gives a Z, one of each a U.")
                         Button { store.flanges.removeAll { $0.id == f.id } } label: { Image(systemName: "minus.circle") }
                             .buttonStyle(.borderless)
                     }

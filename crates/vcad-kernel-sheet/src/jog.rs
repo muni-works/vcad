@@ -1,12 +1,17 @@
-//! Jog operations — Z-shaped offset created by two equal-and-opposite
-//! 90° bends.
+//! Jog operations — meant as a Z-shaped offset created by two 90° bends.
 //!
-//! A jog steps one part of a flat panel up by `offset` mm via:
+//! **Known fault, don't build parts from it.** A jog is:
 //!
 //! 1. A 90° fold at the chosen edge, producing a vertical "riser" of
 //!    `offset` length.
-//! 2. A 90° fold *the other way* at the riser's far edge, producing a
-//!    tail panel parallel to the parent but `offset` mm above.
+//! 2. A 90° fold with the opposite [`BendDirection`] at the riser's far edge.
+//!
+//! A direction counts from the panel's own outside face, which changes sides
+//! on the riser, so opposite directions turn the same way round: the tail
+//! comes back under (or over) the parent as a U, not away from it as a Z.
+//! The planes also end up `offset + 2·(R + t/2)` apart instead of `offset`
+//! (10 gives 13 at t = R = 1 mm). For a Z use two edge flanges with the same
+//! direction.
 //!
 //! The kernel implements this as two [`crate::add_edge_flange`] calls; the
 //! resulting bends are tagged `;jog:a` / `;jog:b` so the UI and DFM tools
@@ -18,15 +23,16 @@ use crate::model::{BendDirection, BendId, PanelId, SheetMetalModel};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::FRAC_PI_2;
 
-/// Parameters for [`add_jog`]. `offset` is the vertical step between the
-/// two parallel planes; `length` is the tail panel's length.
+/// Parameters for [`add_jog`]. `offset` is the riser's length; `length` is
+/// the tail panel's length.
 #[derive(Debug, Clone)]
 pub struct JogParams {
     /// Panel containing the edge to jog from.
     pub panel: PanelId,
     /// Edge index in that panel's outline.
     pub edge_index: usize,
-    /// Vertical offset (mm) between the parent plane and the tail plane.
+    /// Length of the riser (mm). Meant as the distance between the parent
+    /// plane and the tail plane, which comes out larger (see the module docs).
     pub offset: f64,
     /// Length of the tail panel (mm), measured perpendicular to the
     /// second bend.
@@ -52,9 +58,8 @@ pub struct JogResult {
 
 /// Add a jog to a sheet-metal model.
 ///
-/// Both bends are 90°; the second uses the opposite [`BendDirection`] so
-/// the tail panel lies parallel to the parent and `offset` mm above (or
-/// below, when `direction` is [`BendDirection::Down`]).
+/// Both bends are 90°; the second uses the opposite [`BendDirection`], which
+/// gives a U instead of the intended Z (see the module docs).
 pub fn add_jog(
     model: &mut SheetMetalModel,
     table: &BendTable,

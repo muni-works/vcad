@@ -9,6 +9,10 @@
 //!   Modeled as a half-turn around a radius of `(gap + t)/2` so the
 //!   back-flange ends up exactly `gap` mm above the parent.
 //!
+//! The model is an ideal fold of zero radius, so the drawn back-flange lies
+//! inside the parent's sheet in either direction, and the folded STEP export
+//! refuses it. The flat pattern is right.
+//!
 //! Teardrop and rolled hems require curved back-flanges and land with the
 //! lofted-flange tier. Here a hem is a thin wrapper around
 //! [`crate::add_edge_flange`] with the angle pinned at π — same lossless
@@ -51,7 +55,8 @@ pub struct HemParams {
     /// must be `>= 0` for open hems and is clamped to at least the
     /// material thickness to keep the geometry physical.
     pub gap: f64,
-    /// Fold direction.
+    /// Fold direction, counted like a flange's: `Up` on the base flange
+    /// folds to -Z.
     pub direction: BendDirection,
 }
 

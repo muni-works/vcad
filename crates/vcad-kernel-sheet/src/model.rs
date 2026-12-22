@@ -76,16 +76,23 @@ pub struct Panel {
     pub incident_bends: Vec<BendId>,
 }
 
-/// Direction of a bend relative to the parent panel.
+/// Which way a bend folds, counted from the parent panel's own outside face:
+/// `Up` folds away from that face, `Down` towards it.
 ///
-/// `Up` means the child panel rises out of the parent's outside face;
-/// `Down` means it descends out of the inside face. This corresponds to the
-/// red / blue convention used in flat-pattern DXF layers.
+/// - On the base flange the outside face is +Z, so **`Up` folds to -Z and
+///   `Down` to +Z**. The names mislead; earlier versions documented the
+///   opposite. The geometry has not changed.
+/// - On a flange it counts from that flange's own outside face, which changes
+///   sides at every level: `Up` then `Up` (or `Down` then `Down`) gives a Z,
+///   `Up` then `Down` (or `Down` then `Up`) a U.
+///
+/// The label in a flat pattern (`BEND_UP` = towards you as drawn) is separate
+/// from this direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum BendDirection {
-    /// Child rises out of the parent's outside face.
+    /// Away from the parent's outside face (-Z on the base flange).
     Up,
-    /// Child descends out of the parent's inside face.
+    /// Towards the parent's outside face (+Z on the base flange).
     Down,
 }
 
