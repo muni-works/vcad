@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-22-placed-parts-once",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Assembly parts no longer come twice from the MCP server",
+  "summary": "A part placed in an assembly and also listed as loose was exported, priced and weighed twice. It counts once now. Earlier quotes for such assemblies may have been up to double: ask for them again.",
+  "features": ["export", "stl", "glb", "assembly", "mass"],
+  "mcpTools": ["export_cad", "quote_manufacturing", "inspect_cad"]
+}

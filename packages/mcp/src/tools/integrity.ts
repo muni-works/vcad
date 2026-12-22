@@ -14,6 +14,7 @@
 import type { Document } from "@vcad/ir";
 import type { Engine, TriangleMesh } from "@vcad/engine";
 import { transformMesh } from "@vcad/engine";
+import { withPartsOnce } from "../export/scene-units.js";
 import { evaluateIncrementally } from "./document-solids.js";
 
 /** Compact aggregate geometry report attached to mutation results. */
@@ -242,9 +243,10 @@ function circularPatternAxes(
  * fail because its integrity accounting did).
  */
 export function computeIntegrity(
-  doc: Document,
+  document: Document,
   engine: Engine,
 ): IntegrityReport | null {
+  const doc = withPartsOnce(document);
   // Infer the scene type from the engine rather than hand-annotating it, so
   // the instance transform shape (kernel-native {x,y,z}) stays in sync with
   // @vcad/engine — the same untyped pattern check_clearance uses.

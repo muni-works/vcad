@@ -7,7 +7,7 @@ import type { Document, Transform3D } from "@vcad/ir";
 import { writeFileSync } from "node:fs";
 import { toStlBytes } from "../export/stl.js";
 import { toGlbBytes } from "../export/glb.js";
-import { sceneExportUnits } from "../export/scene-units.js";
+import { sceneExportUnits, withPartsOnce } from "../export/scene-units.js";
 import { resolveWithinRoot } from "./safe-path.js";
 import { isRemoteDeployment, maxInlineExportBytes } from "./remote.js";
 import { storeArtifact } from "./artifact-store.js";
@@ -184,8 +184,9 @@ export function exportCad(
   // roots (`doc.roots`) AND assembly instances (`partDefs` + `instances`,
   // placed by the joint tree) — an assembly-authored document has no roots at
   // all, which is normal, not an error.
-  const scene = engine.evaluate(ir);
-  refuseMissingParts(scene, ir);
+  const once = withPartsOnce(ir);
+  const scene = engine.evaluate(once);
+  refuseMissingParts(scene, once);
   const units = sceneExportUnits(scene);
 
   if (units.length === 0) {

@@ -16,7 +16,7 @@
 import type { Document } from "@vcad/ir";
 import type { Engine, EvaluatedScene, TriangleMesh } from "@vcad/engine";
 import { computeMeshProperties } from "../tools/inspect.js";
-import { sceneExportUnits, worldMesh } from "../export/scene-units.js";
+import { sceneExportUnits, withPartsOnce, worldMesh } from "../export/scene-units.js";
 import type { GeometryMetrics } from "./types.js";
 
 const EMPTY: GeometryMetrics = {
@@ -37,7 +37,7 @@ const EMPTY: GeometryMetrics = {
 export function measureDocument(ir: Document, engine: Engine): GeometryMetrics {
   let scene: EvaluatedScene;
   try {
-    scene = engine.evaluate(ir);
+    scene = engine.evaluate(withPartsOnce(ir));
   } catch {
     return { ...EMPTY };
   }
