@@ -1596,7 +1596,9 @@ fn plan_bga_escapes(
             let (lo, hi) = f.bbox();
             (hi.x - lo.x) * (hi.y - lo.y)
         };
-        area(a).partial_cmp(&area(b)).unwrap_or(std::cmp::Ordering::Equal)
+        area(a)
+            .partial_cmp(&area(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
     let mut net_layer: std::collections::HashMap<String, usize> = Default::default();
     for field in fields {
@@ -1698,7 +1700,9 @@ fn plan_bga_escapes(
                     }
                     // ...and its stub copper, as discs along each segment
                     for (a, b) in &plan.segments {
-                        let n = ((b.x - a.x).hypot(b.y - a.y) / (width / 2.0)).ceil().max(1.0) as usize;
+                        let n = ((b.x - a.x).hypot(b.y - a.y) / (width / 2.0))
+                            .ceil()
+                            .max(1.0) as usize;
                         for i in 0..=n {
                             let t = i as f64 / n as f64;
                             placed_fixed.push((
@@ -1712,7 +1716,9 @@ fn plan_bga_escapes(
                 }
             }
         }
-        let rest: Vec<usize> = (0..endpoints.len()).filter(|&k| plans[k].is_none()).collect();
+        let rest: Vec<usize> = (0..endpoints.len())
+            .filter(|&k| plans[k].is_none())
+            .collect();
         if !rest.is_empty() {
             let sub: Vec<_> = rest.iter().map(|&k| endpoints[k].clone()).collect();
             let got = escape::plan_multilayer_escapes(
