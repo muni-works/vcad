@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { Engine } from "@vcad/engine";
 import type { Document } from "@vcad/ir";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -155,6 +155,104 @@ describe("flat_pattern_from_solid", () => {
       arguments: { document_id: docId, part_id: "4" },
     })) as ToolCallResult;
     expect(sphere.isError).toBe(true);
+
+    await client.close();
+    await server.close();
+  });
+
+  /**
+   * A U-channel (inside radius = thickness, 3.175 mm stock), profile in XZ,
+   * extruded 48 along Y. Synthetic: `base` outside width, legs `left` and
+   * `right` tall.
+   */
+  function uChannel(name: string, base: number, left: number, right: number): string {
+    const t = 3.175;
+    const ro = 2 * t;
+    const xo = base / 2;
+    const xi = xo - t;
+    const c = xo - ro;
+    return `[let ${name} [extrude 48.0 0.0 0.0 [sketch -24.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 #[[line ${-xo} ${left} ${-xo} ${ro}] [arc ${-xo} ${ro} ${-c} 0.0 ${-c} ${ro} true] [line ${-c} 0.0 ${c} 0.0] [arc ${c} 0.0 ${xo} ${ro} ${c} ${ro} true] [line ${xo} ${ro} ${xo} ${right}] [line ${xo} ${right} ${xi} ${right}] [line ${xi} ${right} ${xi} ${ro}] [arc ${xi} ${ro} ${c} ${t} ${c} ${ro} false] [line ${c} ${t} ${-c} ${t}] [arc ${-c} ${t} ${-xi} ${ro} ${-c} ${ro} false] [line ${-xi} ${ro} ${-xi} ${left}] [line ${-xi} ${left} ${-xo} ${left}]]]]]`;
+  }
+
+  async function loonSession(client: Client, source: string): Promise<string> {
+    const r = (await client.callTool({
+      name: "create_cad_loon",
+      arguments: { source },
+    })) as ToolCallResult;
+    expect(r.isError).toBeFalsy();
+    const id = /"document_id":\s*"([^"]+)"/.exec(r.content.map((b) => b.text).join("\n"))?.[1];
+    expect(id).toBeTruthy();
+    return id!;
+  }
+
+  // Legs longer than the base put one bend two steps from the largest panel.
+  // This used to come back as a wrong, overlapping L-shaped DXF.
+  it("unfolds a U whose legs are longer than its base to the hand-worked size", async () => {
+    const { client, server } = await connect(engine);
+    const tall = await loonSession(
+      client,
+      `${uChannel("tall", 90, 110, 110)}\n[root tall "al5052"]`,
+    );
+    const r = (await client.callTool({
+      name: "flat_pattern_from_solid",
+      arguments: { document_id: tall, material: "al-soft", manual_k: 0.44 },
+    })) as ToolCallResult;
+    expect(r.isError).toBeFalsy();
+    const p = (bodyOf(r).patterns as Array<Record<string, unknown>>)[0]!;
+    // Straights 103.65 + 77.3 + 103.65, two allowances π/2·(3.175 + 0.44·3.175).
+    const flat = p.flat as Record<string, number>;
+    expect(Math.max(flat.width_mm, flat.height_mm)).toBeCloseTo(298.963, 1);
+    expect(Math.min(flat.width_mm, flat.height_mm)).toBeCloseTo(48, 1);
+    // Both legs fold to the same side, and the result names the face.
+    const bends = p.bend_table as Array<Record<string, unknown>>;
+    expect(bends).toHaveLength(2);
+    expect(bends[0]!.direction).toBe(bends[1]!.direction);
+    expect((p.drawn_from as { normal: number[] }).normal).toHaveLength(3);
+    await client.close();
+    await server.close();
+  });
+
+  // The kernel's fold-back refusal, injected: no real part is known to
+  // trigger it, and the tool must still not count or write such a part.
+  it("reports a refused flat — no DXF, not counted", async () => {
+    const { client, server } = await connect(engine);
+    const real = engine.flattenSolidToSheetMetal.bind(engine);
+    let calls = 0;
+    const spy = vi.spyOn(engine, "flattenSolidToSheetMetal").mockImplementation((m, o) => {
+      calls += 1;
+      if (calls === 1) return real(m, o);
+      throw new Error(
+        "flat pattern does not fold back into the solid: bend 1; no flat pattern was written for this part",
+      );
+    });
+    const both = await loonSession(
+      client,
+      `${uChannel("wide", 150, 40, 40)}\n${uChannel("tall", 90, 110, 30)}\n[root wide "al5052"]\n[root [translate 0 200 0 tall] "al5052"]`,
+    );
+    const batch = (await client.callTool({
+      name: "flat_pattern_from_solid",
+      arguments: { document_id: both, material: "al-soft", manual_k: 0.44 },
+    })) as ToolCallResult;
+    spy.mockRestore();
+    expect(batch.isError).toBeFalsy();
+    const body = bodyOf(batch);
+    const patterns = body.patterns as Array<Record<string, unknown>>;
+    expect(patterns).toHaveLength(1);
+    expect(patterns[0]!.quantity).toBe(1);
+    expect(typeof patterns[0]!.dxf).toBe("string");
+    const refused = body.refused as Array<Record<string, unknown>>;
+    expect(refused).toHaveLength(1);
+    expect(String(refused[0]!.reason)).toContain("no flat pattern was written");
+    expect(refused[0]).not.toHaveProperty("dxf");
+    expect(body.not_sheet_metal).toBeUndefined();
+    expect(body.nest_input as unknown[]).toHaveLength(1);
+    expect(String(body.summary)).toContain("covering 1 part(s)");
+    expect(String(body.summary)).toContain("REFUSED");
+    expect(String(body.summary).startsWith("INCOMPLETE SET")).toBe(true);
+    expect(Object.keys(body)[0]).toBe("INCOMPLETE");
+    expect(body.complete).toBe(false);
+    const bt = patterns[0]!.bend_table as Array<Record<string, unknown>>;
+    expect(bt.every((b) => b.k_factor === 0.44 && b.k_factor_source === "given (manual_k)")).toBe(true);
 
     await client.close();
     await server.close();

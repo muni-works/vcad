@@ -727,7 +727,7 @@ export const toolDefs: ToolDef[] = [
     name: "sheet_metal_create",
     pack: "sheet_metal",
     description:
-      "Create a sheet-metal part: a rectangular or polygon base flange plus an ordered chain of edge flanges, hems, and jogs. Supports `shop_profile` (e.g. \"sendcutsend\") to resolve bend radii/K-factors from the fab's published catalog, `bend_relief` to cut relief notches at bend ends, and `engravings` (text labels via a built-in single-stroke font, or raw polylines) surface-marked on the base flange — no material removal, exempt from min-feature DFM, emitted on the DXF ENGRAVE layer. Returns a `document_id` (usable with sheet_metal_unfold/check, inspect_cad, export_cad, open_in_app), the panel/bend model summary, flat bbox + area, and DFM violations.",
+      "Create a sheet-metal part: a rectangular or polygon base flange plus an ordered chain of edge flanges, hems, and jogs. Supports `shop_profile` (e.g. \"sendcutsend\") to resolve bend radii/K-factors from the fab's published catalog, `bend_relief` to cut relief notches at bend ends, and `engravings` (text labels via a built-in single-stroke font, or raw polylines) surface-marked on the base flange — no material removal, exempt from min-feature DFM, emitted on the DXF ENGRAVE layer. Returns a `document_id` (usable with sheet_metal_unfold/check, inspect_cad, export_cad, open_in_app), the panel/bend model summary, flat bbox + area, and DFM violations. In `model.bends`, `direction` is what the author set and `drawn_direction` is the label in the flat pattern and DXF (Up = toward you as drawn); the shop bends by `drawn_direction`.",
     inputSchema: sheetMetalCreateSchema,
     handler: (a, c) => sheetMetalCreate(a, c.engine),
     behavior: behavior({ writesDoc: true, geometry: true, mount: true }),
@@ -736,7 +736,7 @@ export const toolDefs: ToolDef[] = [
     name: "sheet_metal_unfold",
     pack: "sheet_metal",
     description:
-      "Return the flat pattern (panel outlines, holes, creases, engravings, area, bbox) for a sheet-metal session document, plus a fab-ready merged single-silhouette DXF (millimetres): one closed exterior polyline + holes on CUT, DASHED bend centerlines on BEND_UP/BEND_DOWN, surface markings as open polylines on ENGRAVE. DXF carries no bend angles (entered in the fab's UI); for zero data entry export the folded body as STEP via export_cad instead.",
+      "Return the flat pattern (panel outlines, holes, creases, engravings, area, bbox) for a sheet-metal session document, plus a fab-ready merged single-silhouette DXF (millimetres): one closed exterior polyline + holes on CUT, DASHED bend centerlines on BEND_UP/BEND_DOWN, surface markings as open polylines on ENGRAVE. BEND_UP folds toward you as drawn, BEND_DOWN away; `flat_pattern.drawn_from` names the face you are looking at. DXF carries no bend angles (entered in the fab's UI); for zero data entry export the folded body as STEP via export_cad instead.",
     inputSchema: sheetMetalUnfoldSchema,
     handler: (a, c) => sheetMetalUnfold(a, c.engine),
     behavior: behavior({ geometry: true, mount: true }),

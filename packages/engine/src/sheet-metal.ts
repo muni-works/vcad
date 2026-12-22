@@ -41,7 +41,10 @@ export interface SheetMetalBendSummary {
   angle_rad: number;
   /** Inside bend radius (mm). */
   radius: number;
+  /** The bend's own setting. To bend by the drawing, use `drawn_direction`. */
   direction: SheetMetalDirection;
+  /** Label in the flat pattern and DXF, relative to its `drawn_from`. */
+  drawn_direction: SheetMetalDirection;
   k_factor: number;
   /** Provenance label (e.g. `"builtin:Al-soft/R1.00t1.00"`, `"manual"`). */
   k_factor_source: string | null;
@@ -60,6 +63,8 @@ export interface SheetMetalModelSummary {
   panel_count: number;
   bend_count: number;
   bends: SheetMetalBendSummary[];
+  /** Set when a bend's `direction` and `drawn_direction` differ: why. */
+  direction_note: string | null;
 }
 
 /** Sheet-metal material from the kernel's built-in registry. */
@@ -114,6 +119,17 @@ export interface SheetMetalFlatPattern {
   area_mm2: number;
   /** `[min_x, min_y, max_x, max_y]`. */
   bbox: [number, number, number, number];
+  /** Face the flat and its bend labels are seen from; null without bends. */
+  drawn_from: SheetMetalDrawnFrom | null;
+}
+
+/** The base-panel face the viewer of a flat pattern looks at. */
+export interface SheetMetalDrawnFrom {
+  panel: number;
+  /** Face normal in the part's own coordinates. */
+  normal: [number, number, number];
+  /** How to read Up/Down, in words. */
+  note: string;
 }
 
 /** A manufacturability finding. Mirrors `ViolationDto`. */
@@ -256,6 +272,8 @@ export interface SheetMetalBendReport {
   length: number;
   direction: "up" | "down";
   k_factor: number;
+  /** Where `k_factor` came from: `manual`, `builtin:<row>`, `shop:<id>/<row>`, or `measured:fallback …` (no table row; a default). */
+  k_factor_source?: string;
 }
 
 /** What the kernel recovered from a solid that wasn't authored as sheet metal. */

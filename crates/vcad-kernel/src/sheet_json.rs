@@ -230,7 +230,23 @@ struct FlatPatternDto {
     area_mm2: f64,
     /// `[min_x, min_y, max_x, max_y]`.
     bbox: [f64; 4],
+    /// Which face the flat is drawn from; null for a flat without bends.
+    drawn_from: Option<DrawnFromDto>,
 }
+
+/// The face the flat pattern (and its bend labels) is seen from.
+#[derive(Debug, Clone, Serialize)]
+struct DrawnFromDto {
+    /// Base panel id.
+    panel: usize,
+    /// Normal of the visible base-panel face, in the part's coordinates.
+    normal: [f64; 3],
+    /// How to read the labels, in words.
+    note: &'static str,
+}
+
+const DRAWN_FROM_NOTE: &str =
+    "Up / BEND_UP: the flange folds toward you as drawn. Down / BEND_DOWN: away from you.";
 
 #[derive(Debug, Clone, Serialize)]
 struct FlatCreaseDto {
@@ -256,7 +272,14 @@ struct ModelSummaryDto {
     panel_count: usize,
     bend_count: usize,
     bends: Vec<BendSummaryDto>,
+    /// Set when a bend's `direction` and `drawn_direction` differ: why, and
+    /// which one to bend by.
+    direction_note: Option<&'static str>,
 }
+
+const DIRECTION_NOTE: &str = "direction is what the author set; drawn_direction is the label in \
+    the flat pattern and DXF. They differ where the author's setting counts from the other face \
+    of the panel than the one the drawing shows. Bend by drawn_direction.";
 
 #[derive(Debug, Clone, Serialize)]
 struct BendSummaryDto {
@@ -264,7 +287,12 @@ struct BendSummaryDto {
     child: usize,
     angle_rad: f64,
     radius: f64,
+    /// The bend's own setting: for an authored part, what the author asked
+    /// for. Not the label to bend by — that is `drawn_direction`.
     direction: BendDirection,
+    /// The label in the flat pattern and DXF, relative to
+    /// `flat_pattern.drawn_from`.
+    drawn_direction: BendDirection,
     k_factor: f64,
     k_factor_source: Option<String>,
     /// `θ · (R + K · t)`.
@@ -328,8 +356,8 @@ fn build_result(chain_json: &str) -> Result<SheetMetalEvalResult, String> {
             detail: v,
         })
         .collect();
+    let summary = summarise_model(&model, &flat);
     let flat_dto = flat_pattern_to_dto(flat);
-    let summary = summarise_model(&model);
     Ok(SheetMetalEvalResult {
         mesh,
         flat_pattern: flat_dto,
@@ -1063,6 +1091,7 @@ fn flat_pattern_to_dto(flat: FlatPattern) -> FlatPatternDto {
         .iter()
         .map(|pl| pl.iter().map(|p| [p.x, p.y]).collect())
         .collect();
+    let has_bends = !flat.creases.is_empty();
     let creases = flat
         .creases
         .iter()
@@ -1085,17 +1114,27 @@ fn flat_pattern_to_dto(flat: FlatPattern) -> FlatPatternDto {
         creases,
         area_mm2: flat.area_mm2,
         bbox: [bbox.0 .0, bbox.0 .1, bbox.1 .0, bbox.1 .1],
+        drawn_from: has_bends.then(|| DrawnFromDto {
+            panel: flat.drawn_from.panel,
+            normal: [
+                flat.drawn_from.normal.x,
+                flat.drawn_from.normal.y,
+                flat.drawn_from.normal.z,
+            ],
+            note: DRAWN_FROM_NOTE,
+        }),
     }
 }
 
-fn summarise_model(model: &SheetMetalModel) -> ModelSummaryDto {
+fn summarise_model(model: &SheetMetalModel, flat: &FlatPattern) -> ModelSummaryDto {
     // Material-driven; zero for an unspecified material so the
     // compensated angle equals the design angle.
     let springback_factor = model.springback_per_radian();
     let bends = model
         .bends
         .iter()
-        .map(|b| {
+        .zip(&flat.creases)
+        .map(|(b, c)| {
             let springback_rad = springback_factor * b.angle;
             BendSummaryDto {
                 parent: b.parent,
@@ -1103,6 +1142,7 @@ fn summarise_model(model: &SheetMetalModel) -> ModelSummaryDto {
                 angle_rad: b.angle,
                 radius: b.radius,
                 direction: b.direction,
+                drawn_direction: c.direction,
                 k_factor: b.k_factor,
                 k_factor_source: b.k_factor_source.clone(),
                 allowance_mm: bend_table::bend_allowance(
@@ -1116,7 +1156,13 @@ fn summarise_model(model: &SheetMetalModel) -> ModelSummaryDto {
             }
         })
         .collect();
+    let differs = model
+        .bends
+        .iter()
+        .zip(&flat.creases)
+        .any(|(b, c)| b.direction != c.direction);
     ModelSummaryDto {
+        direction_note: differs.then_some(DIRECTION_NOTE),
         thickness: model.thickness,
         material: model.material.clone(),
         panel_count: model.panels.len(),
@@ -1128,6 +1174,42 @@ fn summarise_model(model: &SheetMetalModel) -> ModelSummaryDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Up flange on the base, lip one panel further out: the author's setting
+    /// and the drawing's label differ on the first and agree on the second,
+    /// and the result says why.
+    #[test]
+    fn drawn_direction_differs_from_the_setting_and_says_why() {
+        let f = |panel: usize, edge: usize, len: f64| {
+            format!(
+                r#"{{"type":"EdgeFlange","panelId":{panel},"edgeIndex":{edge},"length":{len},"angle":1.5707963267948966,"radius":2.0,"direction":"Up","manualK":0.44}}"#
+            )
+        };
+        let chain = format!(
+            r#"[{{"type":"BaseFlangeRect","width":60,"depth":40,"thickness":2,"material":"Al-soft"}},{},{}]"#,
+            f(0, 0, 30.0),
+            f(1, 2, 12.0)
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&evaluate_sheet_metal_chain(&chain)).unwrap();
+        assert!(v["error"].is_null(), "{}", v["error"]);
+        let bends = &v["model"]["bends"];
+        assert_eq!(bends[0]["direction"], "Up");
+        assert_eq!(bends[0]["drawn_direction"], "Down");
+        assert_eq!(bends[1]["direction"], "Up");
+        assert_eq!(bends[1]["drawn_direction"], "Up");
+        assert_eq!(v["model"]["direction_note"], DIRECTION_NOTE);
+        for i in 0..2 {
+            assert_eq!(
+                v["flat_pattern"]["creases"][i]["direction"],
+                bends[i]["drawn_direction"]
+            );
+        }
+        assert_eq!(v["flat_pattern"]["drawn_from"]["normal"][2], 1.0);
+        let dxf = v["dxf"].as_str().unwrap();
+        assert_eq!(dxf.matches("LINE\n8\nBEND_DOWN\n").count(), 1);
+        assert_eq!(dxf.matches("LINE\n8\nBEND_UP\n").count(), 1);
+    }
 
     #[test]
     fn round_trip_u_channel() {
@@ -1148,7 +1230,7 @@ mod tests {
         );
         let dxf = parsed["dxf"].as_str().unwrap();
         assert!(dxf.contains("0\nLAYER\n2\nCUT\n"));
-        assert!(dxf.contains("0\nLINE\n8\nBEND_UP"));
+        assert!(dxf.contains("0\nLINE\n8\nBEND_DOWN"));
         assert!(dxf.trim_end().ends_with("0\nEOF"));
         // 100x50 base with two 25 mm flanges is shop-ready.
         assert_eq!(
@@ -1459,6 +1541,12 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
     .map_err(|e| e.to_string())?;
 
     let flat = FlatPattern::from_model(&recovered.model);
+    // No author here: the bend's setting is the drawn label.
+    let mut summary = summarise_model(&recovered.model, &flat);
+    for b in &mut summary.bends {
+        b.direction = b.drawn_direction;
+    }
+    summary.direction_note = None;
     let flat_for_cost = flat.clone();
     let dxf = flat_pattern_to_dxf(&flat).map_err(|e| format!("dxf: {e}"))?;
     let shop = match req.shop_profile.as_deref() {
@@ -1478,7 +1566,7 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
         .collect();
     Ok(FlattenResult {
         flat_pattern: flat_pattern_to_dto(flat),
-        model: summarise_model(&recovered.model),
+        model: summary,
         dxf,
         violations,
         thickness: recovered.thickness,

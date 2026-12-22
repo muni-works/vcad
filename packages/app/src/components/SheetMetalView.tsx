@@ -165,7 +165,7 @@ function BendList({ model }: { model: SheetMetalModelSummary }) {
                     style={{ backgroundColor: color }}
                   />
                   <span className="text-text">
-                    #{i} {bend.direction} {label}
+                    #{i} {bend.drawn_direction} {label}
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-2 text-text-muted">

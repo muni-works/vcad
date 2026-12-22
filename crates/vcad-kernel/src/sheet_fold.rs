@@ -538,6 +538,300 @@ mod tests {
         assert!((max[1] - 40.0 - rho - T / 2.0).abs() < 0.1);
     }
 
+    /// Author → fold into a solid → tessellate → recover the flat from the
+    /// mesh alone. The recovered flat must pass the fold-back check and match
+    /// the authored flat's size and area.
+    fn round_trip_flat(authored: &SheetMetalModel) -> (FlatPattern, FlatPattern) {
+        let solid = folded_sheet_solid(authored, 32).unwrap();
+        let mesh = solid.to_mesh(32);
+        let positions: Vec<f64> = mesh.vertices.iter().map(|&v| v as f64).collect();
+        let opts = vcad_kernel_sheet::FlattenOptions {
+            manual_k: Some(K),
+            ..Default::default()
+        };
+        let rec = vcad_kernel_sheet::flatten_solid(
+            vcad_kernel_sheet::MeshView {
+                positions: &positions,
+                indices: &mesh.indices,
+            },
+            &BendTable::builtin(),
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("recovered flat refused: {e}"));
+        let mut a = authored.clone();
+        vcad_kernel_sheet::unfold(&mut a).unwrap();
+        (
+            FlatPattern::from_model(&a),
+            FlatPattern::from_model(&rec.model),
+        )
+    }
+
+    fn flat_size(f: &FlatPattern) -> (f64, f64, f64) {
+        let sil = vcad_kernel_sheet::silhouette(f).unwrap();
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in &sil.exterior {
+            lo = [lo[0].min(p.x), lo[1].min(p.y)];
+            hi = [hi[0].max(p.x), hi[1].max(p.y)];
+        }
+        let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
+        let area = vcad_kernel_sheet::poly2d::signed_area_f(&sil.exterior).abs()
+            - sil
+                .holes
+                .iter()
+                .map(|r| vcad_kernel_sheet::poly2d::signed_area_f(r).abs())
+                .sum::<f64>();
+        (w.max(h), w.min(h), area)
+    }
+
+    /// L-bracket with an off-centre hole in the base and one in the flange:
+    /// the fold-back check compares every hole vertex in 3D on real (f32)
+    /// kernel tessellation, and a mirrored flat would put either hole
+    /// elsewhere. (An open-corner tray does not flatten at all yet — the
+    /// recogniser reports a panel cycle before any flat exists — so it is not
+    /// covered here.)
+    #[test]
+    fn l_bracket_with_holes_round_trips_through_flatten() {
+        let outline = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(60.0, 0.0),
+            Point2::new(60.0, 40.0),
+            Point2::new(0.0, 40.0),
+        ];
+        // CW, off-centre.
+        let hole = vec![
+            Point2::new(12.0, 15.0),
+            Point2::new(12.0, 27.0),
+            Point2::new(22.0, 27.0),
+            Point2::new(22.0, 15.0),
+        ];
+        let mut m = base_flange_polygon_with_holes(outline, vec![hole], T).unwrap();
+        let table = BendTable::builtin();
+        add_edge_flange(&mut m, &table, flange(0, 0, 30.0, BendDirection::Up)).unwrap();
+        // A hole in the flange too, off-centre in its own frame.
+        let wall = &mut m.panels[1];
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in &wall.outline {
+            lo = [lo[0].min(p.x), lo[1].min(p.y)];
+            hi = [hi[0].max(p.x), hi[1].max(p.y)];
+        }
+        let at = |fx: f64, fy: f64| {
+            Point2::new(lo[0] + fx * (hi[0] - lo[0]), lo[1] + fy * (hi[1] - lo[1]))
+        };
+        wall.holes.push(vec![
+            at(0.2, 0.3),
+            at(0.2, 0.6),
+            at(0.35, 0.6),
+            at(0.35, 0.3),
+        ]);
+        let (authored, recovered) = round_trip_flat(&m);
+        let (al, as_, aa) = flat_size(&authored);
+        let (rl, rs, ra) = flat_size(&recovered);
+        assert!(
+            (al - rl).abs() < 0.1 && (as_ - rs).abs() < 0.1,
+            "{al}x{as_} vs {rl}x{rs}"
+        );
+        assert!((aa - ra).abs() < 0.005 * aa, "area {aa} vs {ra}");
+        assert_eq!(recovered.panel_holes_2d.iter().flatten().count(), 2);
+    }
+
+    /// A part that cannot be its own mirror image: uneven base outline with
+    /// an off-centre hole; flange A on the y=0 edge, a lip on A's far edge
+    /// (one panel further out), flange B on the y=60 edge.
+    fn uneven_part(a: BendDirection, lip: BendDirection, b: BendDirection) -> SheetMetalModel {
+        let outline = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(80.0, 0.0),
+            Point2::new(80.0, 35.0),
+            Point2::new(55.0, 60.0),
+            Point2::new(0.0, 60.0),
+        ];
+        let hole = vec![
+            Point2::new(12.0, 10.0),
+            Point2::new(12.0, 22.0),
+            Point2::new(20.0, 22.0),
+            Point2::new(20.0, 10.0),
+        ];
+        let mut m = base_flange_polygon_with_holes(outline, vec![hole], T).unwrap();
+        let table = BendTable::builtin();
+        add_edge_flange(&mut m, &table, flange(0, 0, 30.0, a)).unwrap();
+        add_edge_flange(&mut m, &table, flange(1, 2, 15.0, lip)).unwrap();
+        add_edge_flange(&mut m, &table, flange(0, 3, 20.0, b)).unwrap();
+        m
+    }
+
+    /// Every direction combination of [`uneven_part`] with the labels worked
+    /// out by hand from the 3D part. The base is seen from +Z. An authored Up
+    /// flange goes to -Z, away from the viewer: Down. The visible face of a
+    /// flange folded away points outward (-y for A), of one folded toward the
+    /// viewer inward (+y); the lip is Up when it goes the way that face
+    /// points. Columns: A, lip, B authored; A, lip, B as drawn.
+    const UNEVEN: [[BendDirection; 6]; 4] = {
+        use BendDirection::{Down as D, Up as U};
+        [
+            [U, U, D, D, U, U],
+            [U, D, D, D, D, U],
+            [D, U, U, U, U, D],
+            [D, D, U, U, D, D],
+        ]
+    };
+
+    /// The lip's y direction in 3D for each row of [`UNEVEN`], so the table
+    /// is tied to the solid and not to vcad's own up/down convention.
+    fn uneven_directions(m: &SheetMetalModel) -> (f64, f64, f64) {
+        let y = |p: usize| m.panels[p].frame_bent.y_dir;
+        (y(1).z, y(2).y, y(3).z)
+    }
+
+    #[test]
+    fn authored_labels_match_the_3d_part_at_every_depth() {
+        for [a, lip, b, da, dl, db] in UNEVEN {
+            let mut m = uneven_part(a, lip, b);
+            vcad_kernel_sheet::unfold(&mut m).unwrap();
+            let (az, ly, bz) = uneven_directions(&m);
+            let up = |toward: bool| {
+                if toward {
+                    BendDirection::Up
+                } else {
+                    BendDirection::Down
+                }
+            };
+            assert_eq!(da, up(az > 0.5), "hand table, A");
+            assert_eq!(db, up(bz > 0.5), "hand table, B");
+            let face_y = if az > 0.5 { 1.0 } else { -1.0 };
+            assert_eq!(dl, up(ly * face_y > 0.5), "hand table, lip");
+
+            let flat = FlatPattern::from_model(&m);
+            assert_eq!(flat.label_error, None);
+            assert_eq!(flat.drawn_from.panel, 0);
+            assert!((flat.drawn_from.normal.z - 1.0).abs() < 1e-12);
+            let got: Vec<_> = flat.creases.iter().map(|c| c.direction).collect();
+            assert_eq!(got, [da, dl, db], "authored {a:?} {lip:?} {b:?}");
+        }
+    }
+
+    /// The same parts through the solid route, turned, moved and mirrored.
+    /// Labels are judged in 3D: a flange is Up when it leaves its parent
+    /// toward the parent's visible face.
+    #[test]
+    fn solid_labels_match_the_3d_part_in_every_pose() {
+        type V = [f64; 3];
+        let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let rot = |axis: usize, deg: f64, p: V| -> V {
+            let (s, c) = deg.to_radians().sin_cos();
+            let (i, j) = ((axis + 1) % 3, (axis + 2) % 3);
+            let mut q = p;
+            q[i] = c * p[i] - s * p[j];
+            q[j] = s * p[i] + c * p[j];
+            q
+        };
+        // (turns about x, y, z; move; mirrored in x)
+        let poses: [(V, V, bool); 9] = [
+            ([0.0; 3], [0.0; 3], false),
+            ([90.0, 0.0, 0.0], [0.0; 3], false),
+            ([0.0, 90.0, 0.0], [-59.0, 0.0, -20.0], false),
+            ([0.0, 0.0, 90.0], [0.0, 12.5, 0.0], false),
+            ([180.0, 0.0, 0.0], [0.0; 3], false),
+            ([17.0, 31.0, 43.0], [0.0; 3], false),
+            ([17.0, 31.0, 43.0], [40.0, -7.0, 11.0], true),
+            ([0.0; 3], [0.0; 3], true),
+            ([90.0, 0.0, 90.0], [5.0, 5.0, 5.0], true),
+        ];
+        let opts = vcad_kernel_sheet::FlattenOptions {
+            manual_k: Some(K),
+            ..Default::default()
+        };
+        for [a, lip, b, ..] in UNEVEN {
+            let m = uneven_part(a, lip, b);
+            let mesh = folded_sheet_solid(&m, 32).unwrap().to_mesh(32);
+            for (turn, shift, mirror) in poses {
+                let what = format!("{a:?} {lip:?} {b:?} {turn:?} {shift:?} mirror={mirror}");
+                let turn_dir = |p: V| -> V {
+                    let p = if mirror { [-p[0], p[1], p[2]] } else { p };
+                    rot(2, turn[2], rot(1, turn[1], rot(0, turn[0], p)))
+                };
+                let positions: Vec<f64> = mesh
+                    .vertices
+                    .chunks(3)
+                    .flat_map(|v| {
+                        let p = turn_dir([v[0] as f64, v[1] as f64, v[2] as f64]);
+                        [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]]
+                    })
+                    .collect();
+                let mut indices = mesh.indices.clone();
+                if mirror {
+                    indices.chunks_mut(3).for_each(|t| t.swap(1, 2));
+                }
+                let rec = vcad_kernel_sheet::flatten_solid(
+                    vcad_kernel_sheet::MeshView {
+                        positions: &positions,
+                        indices: &indices,
+                    },
+                    &BendTable::builtin(),
+                    &opts,
+                )
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let flat = FlatPattern::from_model(&rec.model);
+                let n = flat.drawn_from.normal;
+                let n = [n.x, n.y, n.z];
+                let up = |d: f64| {
+                    assert!(d.abs() > 0.99, "{what}: {d}");
+                    if d > 0.0 {
+                        BendDirection::Up
+                    } else {
+                        BendDirection::Down
+                    }
+                };
+                let (az, ly, bz) = uneven_directions(&m);
+                let dir_a = turn_dir([0.0, 0.0, az]);
+                let dir_b = turn_dir([0.0, 0.0, bz]);
+                let want_a = up(dot(dir_a, n));
+                let want_b = up(dot(dir_b, n));
+                // Folded toward the viewer, A's visible face looks back over
+                // the base (+y here); folded away, outward (-y).
+                let face = if want_a == BendDirection::Up {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let want_lip = up(dot(turn_dir([0.0, ly, 0.0]), turn_dir([0.0, face, 0.0])));
+                assert_eq!(rec.bends.len(), 3, "{what}");
+                for (c, r) in flat.creases.iter().zip(&rec.bends) {
+                    let want = if r.parent != rec.model.root {
+                        want_lip
+                    } else if (r.length - 80.0).abs() < 0.1 {
+                        want_a
+                    } else {
+                        want_b
+                    };
+                    assert_eq!(c.direction, want, "{what}: bend {}", r.bend);
+                    let table = if want == BendDirection::Up {
+                        "up"
+                    } else {
+                        "down"
+                    };
+                    assert_eq!(r.direction, table, "{what}: bend table {}", r.bend);
+                }
+            }
+        }
+    }
+
+    /// U-channel authored off its base: both walls hang off the largest panel.
+    #[test]
+    fn u_channel_round_trips_through_flatten() {
+        let mut m = base_flange_rect(80.0, 40.0, T).unwrap();
+        let table = BendTable::builtin();
+        add_edge_flange(&mut m, &table, flange(0, 0, 25.0, BendDirection::Up)).unwrap();
+        add_edge_flange(&mut m, &table, flange(0, 2, 25.0, BendDirection::Up)).unwrap();
+        let (authored, recovered) = round_trip_flat(&m);
+        let (al, as_, aa) = flat_size(&authored);
+        let (rl, rs, ra) = flat_size(&recovered);
+        assert!(
+            (al - rl).abs() < 0.1 && (as_ - rs).abs() < 0.1,
+            "{al}x{as_} vs {rl}x{rs}"
+        );
+        assert!((aa - ra).abs() < 0.005 * aa, "area {aa} vs {ra}");
+    }
+
     #[test]
     fn panel_hole_is_subtracted() {
         let outline = vec![

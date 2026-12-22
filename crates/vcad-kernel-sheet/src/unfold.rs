@@ -210,6 +210,193 @@ pub struct FlatPattern {
     /// Total flat-pattern area (mm²) — sum of panel areas + bend-allowance
     /// rectangles. Used by costing.
     pub area_mm2: f64,
+    /// Which face of the part the flat pattern shows. Every crease label is
+    /// relative to it: `Up` = the flange folds toward a viewer looking at
+    /// the drawing.
+    pub drawn_from: DrawnFrom,
+    /// Set when the crease labels could not be decided by folding the flat
+    /// back onto the part (see [`FlatPattern::from_model`]). Nothing that
+    /// carries a bend label — DXF, bend table — may be written then.
+    pub label_error: Option<String>,
+}
+
+/// The face a flat pattern is drawn from: the side of the base panel the
+/// viewer of the drawing looks at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawnFrom {
+    /// Base (root) panel of the flat.
+    pub panel: usize,
+    /// Unit normal, in the part's own 3D coordinates, of the base-panel face
+    /// that faces the viewer. A flange labelled `Up` folds toward this side
+    /// of its parent panel as drawn.
+    pub normal: Vec3,
+}
+
+impl Default for DrawnFrom {
+    /// Panel 0, seen from its +Z side.
+    fn default() -> Self {
+        Self {
+            panel: 0,
+            normal: Vec3::new(0.0, 0.0, 1.0),
+        }
+    }
+}
+
+/// Affine map from global flat 2D into world 3D for one panel: where the
+/// flat pattern puts that panel once its bends are folded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Fold {
+    pub(crate) a: Point3,
+    pub(crate) lx: Vec3,
+    pub(crate) ly: Vec3,
+}
+
+impl Fold {
+    pub(crate) fn at(&self, p: Point2) -> Point3 {
+        self.a + self.lx * p.x + self.ly * p.y
+    }
+
+    /// The side of this panel a viewer of the drawing looks at. A fold is
+    /// a rotation plus a move (never a mirror), so the drawing's +Z goes
+    /// to `lx × ly`.
+    pub(crate) fn viewer_side(&self) -> Vec3 {
+        let n = self.lx.cross(self.ly);
+        n / n.norm()
+    }
+}
+
+/// Fold one crease of the flat: the child's pose given its parent's.
+///
+/// Physical bend geometry: the child's mid-plane tangent line sits on the
+/// mid-surface arc of radius `R + t/2`, swept `θ` from the parent's
+/// tangent line, and the child's flat starts one bend allowance beyond the
+/// crease. `sign = +1` folds the child toward the drawing's viewer
+/// (`BEND_UP`), `-1` away from it. Only rotations and moves: the result is
+/// never a mirror image (`fold_is_never_a_mirror`).
+pub(crate) fn fold_child(parent: &Fold, c: &FlatCrease, thickness: f64, sign: f64) -> Fold {
+    let (q0, q1) = c.line;
+    let d = q1 - q0;
+    let u2 = d / d.norm();
+    let n2 = c.outward / c.outward.norm();
+    let ba = bend_allowance(c.angle, c.radius, c.k_factor, thickness);
+    let rm = c.radius + 0.5 * thickness;
+    let e = parent.lx * u2.x + parent.ly * u2.y;
+    let o = parent.lx * n2.x + parent.ly * n2.y;
+    let m = parent.viewer_side() * sign;
+    let (s, k) = (c.angle.sin(), c.angle.cos());
+    let y = o * k + m * s;
+    let t = parent.at(q0) + (o * s + m * (1.0 - k)) * rm;
+    let q0v = q0 - Point2::origin();
+    Fold {
+        a: t - e * u2.dot(q0v) - y * (n2.dot(q0v) + ba),
+        lx: e * u2.x + y * n2.x,
+        ly: e * u2.y + y * n2.y,
+    }
+}
+
+/// Label every crease by folding the flat back onto the model's own 3D
+/// panels: for each bend, walking out from the base panel, fold the child
+/// both ways and keep the side whose panel orientation matches the child's
+/// 3D pose. Exactly one side must match; none or both is an error, and the
+/// labels are then not to be used.
+fn label_creases(
+    model: &SheetMetalModel,
+    creases: &mut [FlatCrease],
+) -> (DrawnFrom, Option<String>) {
+    const TOL: f64 = 1e-6;
+    let root = model.root;
+    let rb = model.panels[root].frame_bent;
+    let root_fold = Fold {
+        a: rb.origin,
+        lx: rb.x_dir,
+        ly: rb.y_dir,
+    };
+    let drawn_from = DrawnFrom {
+        panel: root,
+        normal: root_fold.viewer_side(),
+    };
+    let rf = model.panels[root].frame_flat;
+    let mut folds: Vec<Option<Fold>> = vec![None; model.panels.len()];
+    folds[root] = Some(root_fold);
+    let mut labelled = vec![false; creases.len()];
+    for (panel, via) in model.bfs().skip(1) {
+        let Some(b) = via else { continue };
+        let bend = &model.bends[b];
+        if bend.child != panel {
+            return (
+                drawn_from,
+                Some(format!("bend {b} runs toward the base panel")),
+            );
+        }
+        let Some(pf) = folds[bend.parent] else {
+            return (drawn_from, Some(format!("bend {b}: parent not folded")));
+        };
+        // Where the 3D model puts the child: global flat direction → world.
+        let (cf, cb) = (
+            model.panels[panel].frame_flat,
+            model.panels[panel].frame_bent,
+        );
+        let target = |vx: f64, vy: f64| -> Vec3 {
+            let w = rf.x_dir * vx + rf.y_dir * vy;
+            cb.x_dir * w.dot(cf.x_dir) + cb.y_dir * w.dot(cf.y_dir)
+        };
+        let (tx, ty) = (target(1.0, 0.0), target(0.0, 1.0));
+        // Which side of the parent the 3D bend goes to: the middle of its
+        // arc, which is off the parent's plane for every bend from just
+        // above 0° to a closed 180° hem (where the end orientation alone is
+        // the same both ways).
+        let mid_side = {
+            let pb = model.panels[bend.parent].frame_bent;
+            let (p0, p1) = bend.edge_parent;
+            let edge = (p1 - p0) / (p1 - p0).norm();
+            let e = direction_to_world(&pb, edge.x, edge.y);
+            let o = direction_to_world(&pb, edge.y, -edge.x);
+            let rot = Transform::rotation_about_axis(
+                &Dir3::new_normalize(e),
+                0.5 * bend.direction.sign() * bend.angle,
+            );
+            rot.apply_vec(&o).dot(pf.viewer_side())
+        };
+        let hits: Vec<(BendDirection, Fold)> = [BendDirection::Up, BendDirection::Down]
+            .into_iter()
+            .map(|d| (d, fold_child(&pf, &creases[b], model.thickness, d.sign())))
+            .filter(|(d, f)| {
+                (f.lx - tx).norm() < TOL && (f.ly - ty).norm() < TOL && d.sign() * mid_side > TOL
+            })
+            .collect();
+        match hits.as_slice() {
+            [(d, f)] => {
+                creases[b].direction = *d;
+                folds[panel] = Some(*f);
+                labelled[b] = true;
+            }
+            [] => {
+                return (
+                    drawn_from,
+                    Some(format!(
+                        "bend {b}: neither fold direction puts panel {panel} where the part has it"
+                    )),
+                )
+            }
+            _ => {
+                return (
+                    drawn_from,
+                    Some(format!(
+                        "bend {b}: both fold directions put panel {panel} where the part has it"
+                    )),
+                )
+            }
+        }
+    }
+    if let Some(b) = labelled.iter().position(|l| !l) {
+        return (
+            drawn_from,
+            Some(format!(
+                "bend {b} is not reached from the base panel (closed loop of panels)"
+            )),
+        );
+    }
+    (drawn_from, None)
 }
 
 /// A crease in the flat pattern (one bend = one crease).
@@ -225,7 +412,11 @@ pub struct FlatCrease {
     pub k_factor: f64,
     /// Provenance label of the K-factor (`"builtin:Al-soft/R1.00t1.00"` etc.).
     pub k_factor_source: Option<String>,
-    /// Up or Down — drives DXF layer selection.
+    /// Up = folds toward the viewer of the drawing (see
+    /// [`FlatPattern::drawn_from`]), Down = away from it. Decided by folding
+    /// the flat back onto the part, not copied from the model's
+    /// [`crate::model::Bend::direction`] — the two conventions differ.
+    /// Drives DXF layer selection.
     pub direction: BendDirection,
     /// Backreference: which `Bend` produced this crease.
     pub bend_id: usize,
@@ -278,7 +469,7 @@ impl FlatPattern {
             })
             .collect();
 
-        let creases: Vec<FlatCrease> = model
+        let mut creases: Vec<FlatCrease> = model
             .bends
             .iter()
             .enumerate()
@@ -312,6 +503,8 @@ impl FlatPattern {
             })
             .collect();
 
+        let (drawn_from, label_error) = label_creases(model, &mut creases);
+
         let area_mm2 =
             polygon_area_sum(&panel_outlines_2d, &panel_holes_2d) + bend_strip_area(model);
 
@@ -330,6 +523,8 @@ impl FlatPattern {
             creases,
             engravings_2d,
             area_mm2,
+            drawn_from,
+            label_error,
         }
     }
 
@@ -571,6 +766,55 @@ mod tests {
             -ba,
             p0.y
         );
+    }
+
+    /// Folding only turns and moves a panel: lengths, angles and handedness
+    /// survive for both directions, any angle, either crease winding.
+    #[test]
+    fn fold_is_never_a_mirror() {
+        let m = make_l_bracket();
+        let base = FlatPattern::from_model(&m).creases[0].clone();
+        let root = Fold {
+            a: Point3::new(3.0, -4.0, 5.0),
+            lx: Vec3::new(0.6, 0.8, 0.0),
+            ly: Vec3::new(0.0, 0.0, 1.0),
+        };
+        for swap in [false, true] {
+            for deg in [5.0, 45.0, 90.0, 135.0, 180.0f64] {
+                for sign in [1.0, -1.0] {
+                    let mut c = base.clone();
+                    c.angle = deg.to_radians();
+                    if swap {
+                        std::mem::swap(&mut c.line.0, &mut c.line.1);
+                    }
+                    let f = fold_child(&root, &c, m.thickness, sign);
+                    let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
+                    assert!(near(f.lx.norm(), 1.0) && near(f.ly.norm(), 1.0));
+                    assert!(near(f.lx.dot(f.ly), 0.0));
+                    // The viewer's side turns with the panel about the
+                    // hinge: N·cosθ − (±sinθ)·outward. A mirror negates it.
+                    let o = root.lx * c.outward.x + root.ly * c.outward.y;
+                    let n = root.viewer_side();
+                    let want = n * c.angle.cos() - o * (sign * c.angle.sin());
+                    assert!(
+                        (f.viewer_side() - want).norm() < 1e-12,
+                        "{deg} {sign} {swap}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A part whose panel is the mirror image of what the flat folds to has
+    /// no valid label, so nothing is written.
+    #[test]
+    fn mirrored_panel_gets_no_label() {
+        let mut m = make_l_bracket();
+        let f = &mut m.panels[1].frame_bent;
+        f.x_dir = f.x_dir * -1.0;
+        let fp = FlatPattern::from_model(&m);
+        assert!(fp.label_error.is_some());
+        assert!(crate::dxf::flat_pattern_to_dxf(&fp).is_err());
     }
 
     #[test]

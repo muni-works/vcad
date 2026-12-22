@@ -126,11 +126,13 @@ describe("sheet_metal_unfold returns its deliverable through full dispatch", () 
       expect(bbox[2] - bbox[0]).toBeCloseTo(DEVELOPED_WIDTH, 6);
       expect(bbox[3] - bbox[1]).toBeCloseTo(200, 6);
 
-      // Two 90-degree Up creases, one per flange, on the allowance midline.
+      // Two 90-degree creases, one per flange, on the allowance midline. The
+      // authored "Up" flanges go to -Z and the flat is drawn from +Z, so on
+      // the drawing they fold away from the viewer: Down.
       const creases = flat!.creases as Array<Record<string, unknown>>;
       expect(creases).toHaveLength(2);
       for (const crease of creases) {
-        expect(crease.direction).toBe("Up");
+        expect(crease.direction).toBe("Down");
         expect(crease.k_factor).toBeCloseTo(0.48, 6);
       }
       expect(flat!.area_mm2 as number).toBeGreaterThan(0);
@@ -180,7 +182,7 @@ describe("sheet_metal_unfold returns its deliverable through full dispatch", () 
     const creases = flat.creases as Array<Record<string, unknown>>;
     expect(creases).toHaveLength(2);
     for (const crease of creases) {
-      expect(crease.direction).toBe("Up");
+      expect(crease.direction).toBe("Down");
       expect(crease.k_factor).toBeCloseTo(0.48, 6);
     }
 

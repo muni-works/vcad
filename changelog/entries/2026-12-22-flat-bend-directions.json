@@ -1,0 +1,18 @@
+{
+  "id": "2026-12-22-flat-bend-directions",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Flat patterns: bend directions were swapped",
+  "summary": "BEND_UP now means toward you as drawn, checked by folding the flat onto the 3D part. Flats and bend tables made earlier can have up and down swapped: don't bend from them; export again.",
+  "features": [
+    "sheet-metal",
+    "flat-pattern",
+    "dxf"
+  ],
+  "mcpTools": [
+    "flat_pattern_from_solid",
+    "sheet_metal_unfold",
+    "sheet_metal_create"
+  ]
+}

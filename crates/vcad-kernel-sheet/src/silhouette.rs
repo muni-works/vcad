@@ -58,6 +58,10 @@ pub enum SilhouetteError {
     /// bounding box `((min_x, min_y), (max_x, max_y))` and area of every
     /// island so the caller can name them in a diagnostic.
     DisconnectedIslands(Vec<Island>),
+    /// The bend labels could not be decided by folding the flat back onto
+    /// the part ([`crate::unfold::FlatPattern::label_error`]); nothing with
+    /// a bend label is written.
+    BendLabels(String),
 }
 
 /// One disconnected region of a failed union.
@@ -73,6 +77,11 @@ impl std::fmt::Display for SilhouetteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SilhouetteError::Empty => write!(f, "flat pattern has no panel outlines"),
+            SilhouetteError::BendLabels(why) => write!(
+                f,
+                "bend directions could not be checked against the part ({why}); no flat \
+                 pattern was written"
+            ),
             SilhouetteError::DisconnectedIslands(islands) => {
                 write!(
                     f,
@@ -304,6 +313,8 @@ mod tests {
             creases: vec![],
             engravings_2d: vec![],
             area_mm2: 200.0,
+            drawn_from: Default::default(),
+            label_error: None,
         };
         match silhouette(&flat) {
             Err(SilhouetteError::DisconnectedIslands(islands)) => {

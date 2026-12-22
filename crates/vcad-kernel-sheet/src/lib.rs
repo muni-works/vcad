@@ -76,4 +76,4 @@ pub use shop_profiles::{
     builtin_shop_ids, shop_catalog, ShopCatalog, ShopLookupError, ShopMaterial, ShopRow,
 };
 pub use silhouette::{silhouette, BendLine, Silhouette, SilhouetteError};
-pub use unfold::{refold, unfold, FlatPattern, UnfoldError};
+pub use unfold::{refold, unfold, DrawnFrom, FlatPattern, UnfoldError};

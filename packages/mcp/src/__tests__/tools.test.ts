@@ -975,7 +975,13 @@ describe("sheet-metal tools", () => {
         .text,
     );
     expect(unfolded.flat_pattern.creases).toHaveLength(1);
-    expect(unfolded.dxf).toContain("0\nLINE\n8\nBEND_UP");
+    // The hem folds to -Z, away from a viewer of the flat (drawn from +Z).
+    expect(unfolded.dxf).toContain("0\nLINE\n8\nBEND_DOWN");
+    expect(unfolded.flat_pattern.drawn_from.normal).toEqual([0, 0, 1]);
+    // The author's setting stays, next to the drawing's label and the reason.
+    expect(out.model.bends[0].direction).toBe("Up");
+    expect(out.model.bends[0].drawn_direction).toBe("Down");
+    expect(out.model.direction_note).toContain("Bend by drawn_direction");
   });
 
   it("material-aware check: al-hard flags R/t=1 that al-soft passes", () => {

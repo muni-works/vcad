@@ -1,0 +1,16 @@
+{
+  "id": "2026-12-22-flat-bends-further-out",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Flat patterns for Z, hat and tall U parts",
+  "summary": "Solids with a bend two or more panels from the largest one now unfold with every bend line in the right place, at any angle in space. A flat that doesn't fold back into its solid is refused.",
+  "features": [
+    "sheet-metal",
+    "flat-pattern",
+    "dxf"
+  ],
+  "mcpTools": [
+    "flat_pattern_from_solid"
+  ]
+}

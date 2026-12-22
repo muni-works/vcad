@@ -26,7 +26,10 @@
 //!    actual bend centerline — not the parent edge of the strip.
 //!
 //! No text, dimensions, or annotations are ever emitted — services reject
-//! or ignore them and they pollute bend-line detection.
+//! or ignore them and they pollute bend-line detection. The face the flat
+//! is drawn from goes in a `999` comment in the header instead (ignored by
+//! every reader): `BEND_UP` = the flange folds toward a viewer looking at
+//! the drawing, `BEND_DOWN` = away (see [`FlatPattern::drawn_from`]).
 //!
 //! The old per-panel output remains available behind
 //! [`DxfOptions::legacy_panel_outlines`] for debugging; default off.
@@ -89,7 +92,11 @@ pub fn flat_pattern_to_dxf_with(
     flat: &FlatPattern,
     options: &DxfOptions,
 ) -> Result<String, SilhouetteError> {
+    if let Some(why) = &flat.label_error {
+        return Err(SilhouetteError::BendLabels(why.clone()));
+    }
     let mut s = String::new();
+    write_face_comment(&mut s, flat);
     write_header(&mut s);
     write_tables(&mut s);
     let _ = writeln!(s, "0\nSECTION\n2\nENTITIES");
@@ -167,6 +174,22 @@ fn write_bend_line(s: &mut String, a: Point2, b: Point2, direction: BendDirectio
         BendDirection::Down => LAYER_BEND_DOWN,
     };
     write_line(s, a, b, layer, LTYPE_DASHED);
+}
+
+/// The face statement: a DXF `999` comment, ahead of the first section.
+fn write_face_comment(s: &mut String, flat: &FlatPattern) {
+    if flat.creases.is_empty() {
+        return;
+    }
+    let n = flat.drawn_from.normal;
+    let _ = writeln!(
+        s,
+        "999\nvcad flat pattern drawn from the side of panel {} facing ({:.4}, {:.4}, {:.4}) in the part. BEND_UP: flange folds toward you as drawn. BEND_DOWN: away from you.",
+        flat.drawn_from.panel,
+        n.x + 0.0,
+        n.y + 0.0,
+        n.z + 0.0
+    );
 }
 
 fn write_header(s: &mut String) {
@@ -281,7 +304,17 @@ fn build_sheet_dxf(
     sheet: usize,
     placements: &[NestedPlacement<'_>],
 ) -> Result<String, SilhouetteError> {
+    let on_sheet = || placements.iter().filter(|p| p.sheet == sheet);
+    if let Some(why) = on_sheet().find_map(|p| p.flat.label_error.as_ref()) {
+        return Err(SilhouetteError::BendLabels(why.clone()));
+    }
     let mut s = String::new();
+    if on_sheet().any(|p| !p.flat.creases.is_empty()) {
+        let _ = writeln!(
+            s,
+            "999\nvcad nested flat patterns. BEND_UP: flange folds toward you as drawn. BEND_DOWN: away from you."
+        );
+    }
     write_header(&mut s);
     write_tables(&mut s);
     let _ = writeln!(s, "0\nSECTION\n2\nENTITIES");
@@ -351,7 +384,14 @@ mod tests {
         let dxf = flat_pattern_to_dxf(&l_bracket_flat()).unwrap();
 
         // Structure.
-        assert!(dxf.starts_with("0\nSECTION\n2\nHEADER"));
+        // The face statement, then the first section.
+        let (comment, rest) = dxf
+            .split_once("as drawn. BEND_DOWN: away from you.\n")
+            .unwrap();
+        assert!(comment.starts_with(
+            "999\nvcad flat pattern drawn from the side of panel 0 facing (0.0000, 0.0000, 1.0000)"
+        ));
+        assert!(rest.starts_with("0\nSECTION\n2\nHEADER"));
         assert!(dxf.contains("$ACADVER\n1\nAC1009"));
         assert!(dxf.contains("$INSUNITS\n70\n4"), "units must be mm");
         assert!(dxf.contains("\nTABLES\n"));
@@ -368,10 +408,10 @@ mod tests {
         assert!(dxf.contains("40\n19.05\n49\n12.7\n49\n-6.35"));
 
         // Geometry: ONE merged exterior on CUT (not two per-panel
-        // outlines), one dashed bend-up line.
+        // outlines), one dashed bend-down line.
         assert_eq!(dxf.matches("0\nLWPOLYLINE\n8\nCUT").count(), 1);
-        assert!(dxf.contains("0\nLINE\n8\nBEND_UP\n6\nDASHED"));
-        assert!(!dxf.contains("8\nBEND_DOWN\n6")); // no down creases here
+        assert!(dxf.contains("0\nLINE\n8\nBEND_DOWN\n6\nDASHED"));
+        assert!(!dxf.contains("8\nBEND_UP\n6")); // no up creases here
     }
 
     #[test]
@@ -408,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn down_bend_lands_on_bend_down_layer() {
+    fn authored_down_flange_folds_toward_the_viewer() {
         let mut m = base_flange_rect(40.0, 30.0, 1.0).unwrap();
         let table = BendTable::builtin();
         add_edge_flange(
@@ -429,8 +469,10 @@ mod tests {
         .unwrap();
         unfold(&mut m).unwrap();
         let dxf = flat_pattern_to_dxf(&FlatPattern::from_model(&m)).unwrap();
-        assert!(dxf.contains("0\nLINE\n8\nBEND_DOWN\n6\nDASHED"));
-        assert!(!dxf.contains("0\nLINE\n8\nBEND_UP"));
+        // It goes to +Z and the flat is drawn from +Z: up on the drawing.
+        assert!(m.panels[1].frame_bent.y_dir.z > 0.99);
+        assert!(dxf.contains("0\nLINE\n8\nBEND_UP\n6\nDASHED"));
+        assert!(!dxf.contains("0\nLINE\n8\nBEND_DOWN"));
     }
 
     #[test]
@@ -548,6 +590,8 @@ mod tests {
             creases: vec![],
             engravings_2d: vec![],
             area_mm2: 0.0,
+            drawn_from: Default::default(),
+            label_error: None,
         };
         let dxf = flat_pattern_to_dxf(&flat).unwrap();
         assert!(dxf.contains("\nENTITIES"));
