@@ -1437,30 +1437,24 @@ fn parse_zone_on(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Zone> {
     let layer = PcbLayer::FCu; // placeholder; parse_zone stamps each real layer
     let clearance_val = child_f64(node, "min_thickness").unwrap_or(0.2);
 
-    // Parse polygon outline
-    let mut outline = Vec::new();
-    if let Some(poly) = node.find("polygon") {
-        if let Some(pts) = poly.find("pts") {
-            for xy in pts.find_all("xy") {
-                if let Some(c) = xy.children() {
-                    if c.len() >= 3 {
-                        outline.push(Vec2::new(
-                            c[1].as_f64().unwrap_or(0.0),
-                            c[2].as_f64().unwrap_or(0.0),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    if outline.is_empty() {
-        return None;
-    }
+    // The first polygon is the outline; KiCad stores cutouts as further ones.
+    let ring = |poly: &SExpr| -> Vec<Vec2> {
+        let Some(pts) = poly.find("pts") else {
+            return Vec::new();
+        };
+        pts.find_all("xy")
+            .into_iter()
+            .filter_map(|xy| xy.children().filter(|c| c.len() >= 3))
+            .map(|c| Vec2::new(c[1].as_f64().unwrap_or(0.0), c[2].as_f64().unwrap_or(0.0)))
+            .collect()
+    };
+    let mut rings = node.find_all("polygon").into_iter().map(ring);
+    let outline = rings.next().filter(|r| !r.is_empty())?;
+    let holes: Vec<_> = rings.filter(|r| !r.is_empty()).collect();
 
     Some(Zone {
         outline,
-        holes: vec![],
+        holes,
         net,
         layer,
         clearance: clearance_val,
