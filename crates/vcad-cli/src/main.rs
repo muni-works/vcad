@@ -56,6 +56,14 @@ struct Cli {
     /// line at the end (same as `VCAD_BOOLEAN_VERBOSE=1`).
     #[arg(long, short = 'v', global = true)]
     verbose: bool,
+
+    /// Override a top-level `[let NAME …]` or `[defparam NAME …]` in a
+    /// `.loon` input before it is evaluated, e.g. `--set j2=90.0 --set
+    /// lim=WIDE_LIM`. VALUE is loon source (one expression). Repeatable;
+    /// a later `--set` of the same name wins. An unknown or twice-bound
+    /// name is an error, as is `--set` on a non-`.loon` input.
+    #[arg(long = "set", global = true, value_name = "NAME=VALUE")]
+    set: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -848,7 +856,19 @@ fn main() -> Result<()> {
     if cli.timings {
         vcad_eval::timings::set_enabled(true);
     }
-    let result = run_command(cli);
+    let set = cli
+        .set
+        .iter()
+        .map(|s| vcad_loon::overrides::parse_override(s).map_err(|e| anyhow::anyhow!(e)))
+        .collect::<Result<Vec<_>>>()?;
+    let set_given = !set.is_empty();
+    let _ = LOON_SET.set(set);
+    let mut result = run_command(cli);
+    if result.is_ok() && set_given && !LOON_SET_USED.load(std::sync::atomic::Ordering::Relaxed) {
+        result = Err(anyhow::anyhow!(
+            "--set was given but this command evaluated no .loon input to apply it to"
+        ));
+    }
     if let Some(line) = vcad_kernel::vcad_kernel_booleans::recut_log::take_summary() {
         eprintln!("{line}");
     }
@@ -1335,10 +1355,32 @@ fn is_loon(path: &std::path::Path) -> bool {
     path.extension().and_then(|e| e.to_str()) == Some("loon")
 }
 
+/// `--set NAME=VALUE` overrides, parsed once in `main`.
+static LOON_SET: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+/// Whether any `.loon` input consumed [`LOON_SET`] — `--set` with nothing to
+/// apply to is an error, never a silent no-op.
+static LOON_SET_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn loon_set() -> &'static [(String, String)] {
+    LOON_SET.get().map_or(&[], Vec::as_slice)
+}
+
+/// Refuse `--set` for an input that is not `.loon` source.
+fn reject_set_for(path: &std::path::Path) -> Result<()> {
+    if loon_set().is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "--set applies to .loon inputs only; {} is not loon source",
+        path.display()
+    )
+}
+
 /// Evaluate a `.loon` file to a document, resolving `[use ...]` module
-/// imports against the file's own directory.
+/// imports against the file's own directory and applying `--set`.
 fn eval_loon(path: &std::path::Path) -> Result<vcad_ir::Document> {
-    vcad_loon::eval_vcad_file(path).map_err(|e| anyhow::anyhow!("{e}"))
+    LOON_SET_USED.store(true, std::sync::atomic::Ordering::Relaxed);
+    vcad_loon::eval_vcad_file_with(path, loon_set()).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// `vcad eval-json`: the same report as `vcad-render --eval-json`, with
@@ -1363,6 +1405,7 @@ fn load_doc(path: &std::path::Path) -> Result<vcad_ir::Document> {
     if is_loon(path) {
         return eval_loon(path);
     }
+    reject_set_for(path)?;
     let json = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
     let mut doc = vcad_ir::Document::from_json(&json)
@@ -3181,6 +3224,7 @@ fn load_vcad_document_raw(file: &PathBuf) -> Result<vcad_ir::Document> {
     if is_loon(file) {
         return vcad_eval::timings::stage("loon parse + eval", || eval_loon(file));
     }
+    reject_set_for(file)?;
     use vcad_app::materializer::materialize;
     use vcad_app::migrate::{detect_format, FileFormat};
     use vcad_crdt::CrdtDocument;

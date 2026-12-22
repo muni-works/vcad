@@ -82,6 +82,27 @@ pub struct CollidingPair {
     pub stationary: String,
     /// Overlap growth over the zero pose, mm³.
     pub new_overlap_mm3: f64,
+    /// Where this pair's new overlap sits, when it has any.
+    pub contact: Option<ContactRegion>,
+}
+
+/// Where an interference sits in world space: the overlap present at the
+/// colliding pose that was not present at the zero pose, measured on the
+/// same column lattice as the volumes (exact in z, `resolution_mm` in x/y).
+///
+/// `volume_mm3` is the volume of that region. It can exceed the net overlap
+/// growth, since overlap the zero pose had and the colliding pose lost is
+/// not subtracted from it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ContactRegion {
+    /// Lower corner of the region's world-space bounding box, mm.
+    pub bbox_min: [f64; 3],
+    /// Upper corner of the region's world-space bounding box, mm.
+    pub bbox_max: [f64; 3],
+    /// Volume-weighted centroid of the region, world space, mm.
+    pub centroid: [f64; 3],
+    /// Volume of the region, mm³.
+    pub volume_mm3: f64,
 }
 
 /// One direction of travel of a swept joint.
@@ -98,6 +119,9 @@ pub struct RangeSide {
     pub new_overlap_mm3: Option<f64>,
     /// Pairs whose overlap grew there, worst first.
     pub hits: Vec<CollidingPair>,
+    /// Where the new overlap sits at that angle: the merged contact regions
+    /// of the hits that carry the collision (see [`CollidingPair::contact`]).
+    pub contact: Option<ContactRegion>,
 }
 
 impl RangeSide {
@@ -293,10 +317,10 @@ pub fn check_joint_range(
                 .iter()
                 .map(|&k| (k, lattice.cast(&local[k], &world_at(&w, &ids[k]))))
                 .collect();
-            static_cols.overlap(&cols)
+            (static_cols.overlap(&cols), cols)
         };
 
-        let base = measure(fk_doc, 0.0);
+        let (base, base_cols) = measure(fk_doc, 0.0);
         let mut sweep_side = |end: f64| -> RangeSide {
             let mut side = RangeSide {
                 limit_deg: end,
@@ -304,16 +328,19 @@ pub fn check_joint_range(
                 first_collision_deg: None,
                 new_overlap_mm3: None,
                 hits: Vec::new(),
+                contact: None,
             };
             let mut prev = 0.0;
             for deg in side_angles(end, options.step_deg) {
-                let o = measure(fk_doc, deg);
+                let (o, cols) = measure(fk_doc, deg);
                 let grew = o.total - base.total;
                 if grew > options.threshold_mm3 {
                     side.free_to_deg = prev;
                     side.first_collision_deg = Some(deg);
                     side.new_overlap_mm3 = Some(grew);
-                    side.hits = growth(&o, &base, &ids);
+                    let contact = static_cols.new_contact(&lattice, &cols, &base_cols);
+                    side.hits = growth(&o, &base, &ids, &contact);
+                    side.contact = side_contact(&side.hits, grew);
                     break;
                 }
                 prev = deg;
@@ -437,7 +464,12 @@ fn side_angles(end: f64, step: f64) -> Vec<f64> {
 }
 
 /// Pairs whose overlap grew over the baseline, worst first.
-fn growth(now: &Overlap, base: &Overlap, ids: &[String]) -> Vec<CollidingPair> {
+fn growth(
+    now: &Overlap,
+    base: &Overlap,
+    ids: &[String],
+    contacts: &HashMap<(usize, usize), RegionAcc>,
+) -> Vec<CollidingPair> {
     let mut hits: Vec<CollidingPair> = now
         .pairs
         .iter()
@@ -447,6 +479,7 @@ fn growth(now: &Overlap, base: &Overlap, ids: &[String]) -> Vec<CollidingPair> {
                 moving: ids[m].clone(),
                 stationary: ids[s].clone(),
                 new_overlap_mm3: grew,
+                contact: contacts.get(&(m, s)).and_then(RegionAcc::finish),
             })
         })
         .collect();
@@ -622,6 +655,162 @@ impl<'a> StationaryColumns<'a> {
         }
         Overlap { total, pairs }
     }
+
+    /// Where each (moving, stationary) pair's overlap at `now` is new
+    /// relative to `base` (the same moving parts at the zero pose): per
+    /// column, the pair's intersection spans minus those the zero pose
+    /// already had.
+    fn new_contact(
+        &self,
+        lattice: &Lattice,
+        now: &[(usize, Columns)],
+        base: &[(usize, Columns)],
+    ) -> HashMap<(usize, usize), RegionAcc> {
+        let base_of: HashMap<usize, &Columns> = base.iter().map(|(k, c)| (*k, c)).collect();
+        let mut out: HashMap<(usize, usize), RegionAcc> = HashMap::new();
+        for (m, cols) in now {
+            for (key, spans) in cols {
+                let Some(stat) = self.by_column.get(key) else {
+                    continue;
+                };
+                let was = base_of.get(m).and_then(|c| c.get(key));
+                for (s, sspans) in stat {
+                    let fresh = subtract(
+                        &intersect_spans(spans, sspans),
+                        &was.map_or_else(Vec::new, |w| intersect_spans(w, sspans)),
+                    );
+                    if !fresh.is_empty() {
+                        let acc = out.entry((*m, *s)).or_default();
+                        acc.add_column(lattice, *key, &fresh, self.area);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The region covering the hits that carry the collision: pairs whose own
+/// growth is at least [`CONTACT_SHARE`] of the side's. A pair that merely
+/// slides an existing overlap around (a shaft turning in its coaxial bore)
+/// has fresh pieces but no growth, and is left out so it does not drag the
+/// box across the mechanism. Volumes add, so pairs that share a region
+/// count it once each.
+fn side_contact(hits: &[CollidingPair], grew: f64) -> Option<ContactRegion> {
+    let mut acc: Option<ContactRegion> = None;
+    for c in hits
+        .iter()
+        .filter(|h| h.new_overlap_mm3 >= CONTACT_SHARE * grew)
+        .filter_map(|h| h.contact.as_ref())
+    {
+        acc = Some(match acc {
+            None => c.clone(),
+            Some(a) => {
+                let v = a.volume_mm3 + c.volume_mm3;
+                ContactRegion {
+                    bbox_min: std::array::from_fn(|i| a.bbox_min[i].min(c.bbox_min[i])),
+                    bbox_max: std::array::from_fn(|i| a.bbox_max[i].max(c.bbox_max[i])),
+                    centroid: std::array::from_fn(|i| {
+                        (a.centroid[i] * a.volume_mm3 + c.centroid[i] * c.volume_mm3) / v
+                    }),
+                    volume_mm3: v,
+                }
+            }
+        });
+    }
+    acc
+}
+
+/// Share of a side's overlap growth a pair must carry to count toward the
+/// side's contact region.
+const CONTACT_SHARE: f64 = 0.05;
+
+/// Running bounding box and volume moments of a set of column pieces.
+#[derive(Default)]
+struct RegionAcc {
+    volume: f64,
+    moment: [f64; 3],
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+impl RegionAcc {
+    /// Add the pieces `spans` (z-intervals) of column `key`, each piece a
+    /// prism of cross-section `area`.
+    fn add_column(&mut self, lattice: &Lattice, key: (i32, i32), spans: &[(f64, f64)], area: f64) {
+        let (x, y) = (lattice.center(key.0), lattice.center(key.1));
+        let half = lattice.h / 2.0;
+        for &(lo, hi) in spans {
+            let v = (hi - lo) * area;
+            if v <= 0.0 {
+                continue;
+            }
+            let (lo3, hi3) = ([x - half, y - half, lo], [x + half, y + half, hi]);
+            if self.volume == 0.0 {
+                self.min = lo3;
+                self.max = hi3;
+            } else {
+                for a in 0..3 {
+                    self.min[a] = self.min[a].min(lo3[a]);
+                    self.max[a] = self.max[a].max(hi3[a]);
+                }
+            }
+            self.volume += v;
+            self.moment[0] += x * v;
+            self.moment[1] += y * v;
+            self.moment[2] += (lo + hi) / 2.0 * v;
+        }
+    }
+
+    fn finish(&self) -> Option<ContactRegion> {
+        (self.volume > 0.0).then(|| ContactRegion {
+            bbox_min: self.min,
+            bbox_max: self.max,
+            centroid: self.moment.map(|m| m / self.volume),
+            volume_mm3: self.volume,
+        })
+    }
+}
+
+/// The intersection of two sorted disjoint span sets, as spans.
+fn intersect_spans(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < a.len() && j < b.len() {
+        let lo = a[i].0.max(b[j].0);
+        let hi = a[i].1.min(b[j].1);
+        if hi > lo {
+            out.push((lo, hi));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// `a \ b` for sorted disjoint span sets.
+fn subtract(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for &(mut lo, hi) in a {
+        for &(blo, bhi) in b {
+            if bhi <= lo || blo >= hi {
+                continue;
+            }
+            if blo > lo {
+                out.push((lo, blo));
+            }
+            lo = lo.max(bhi);
+            if lo >= hi {
+                break;
+            }
+        }
+        if lo < hi {
+            out.push((lo, hi));
+        }
+    }
+    out
 }
 
 /// Merge spans into a sorted disjoint set.

@@ -137,3 +137,42 @@ fn rotating_about_a_coaxial_motor_is_not_a_collision() {
         r.positive
     );
 }
+
+#[test]
+fn collision_reports_where_the_new_overlap_is() {
+    // lymb rose#37 L6a: a colliding pose names the parts but not *where*
+    // they meet. The wall spans x -20..60, y 30..40, z 20..50 in world
+    // space; the arm sweeps at z 30..40. The new overlap must sit inside
+    // both: on the wall's near slab, at the arm's height, +x of the pivot.
+    let doc = vcad_loon::eval_vcad(arm_source(), None).expect("loon evaluates");
+    let ranges = check_joint_range(&doc, &JointRangeOptions::default()).expect("sweep runs");
+    let side = &ranges[0].positive;
+    let c = side
+        .contact
+        .as_ref()
+        .expect("colliding side reports a contact region");
+    let (lo, hi) = (c.bbox_min, c.bbox_max);
+    assert!(lo[1] >= 29.0 && hi[1] <= 41.0, "y {lo:?}..{hi:?}");
+    assert!(lo[2] >= 29.9 && hi[2] <= 40.1, "z {lo:?}..{hi:?}");
+    assert!(lo[0] >= -1.0 && hi[0] <= 61.0, "x {lo:?}..{hi:?}");
+    for a in 0..3 {
+        assert!(
+            (lo[a]..=hi[a]).contains(&c.centroid[a]),
+            "centroid {:?} outside bbox",
+            c.centroid
+        );
+    }
+    // The zero pose had no wall overlap, so the region is the whole growth.
+    let grew = side.new_overlap_mm3.unwrap();
+    assert!(c.volume_mm3 >= grew - 1e-6, "{} < {grew}", c.volume_mm3);
+    // The hub overlap is constant (coaxial), so the region is all wall.
+    let worst = &side.hits[0];
+    let pc = worst.contact.as_ref().expect("pair carries its contact");
+    assert!(pc.bbox_min[1] >= 29.0, "pair contact {pc:?}");
+    // Free sides carry no contact.
+    assert!(ranges[0].negative.contact.is_none());
+
+    let json = serde_json::to_value(&ranges).unwrap();
+    assert!(json[0]["positive"]["contact"]["centroid"].is_array());
+    assert!(json[0]["positive"]["hits"][0]["contact"]["bbox_min"].is_array());
+}

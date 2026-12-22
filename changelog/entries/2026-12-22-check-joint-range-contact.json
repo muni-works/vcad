@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-22-check-joint-range-contact",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "feat",
+  "title": "check-joint-range reports where parts collide",
+  "summary": "Each colliding side, and each colliding part pair, now carries a contact region in --json: world bbox, centroid and volume of the overlap that was not there at the zero pose.",
+  "features": ["assembly", "joints", "cli"]
+}

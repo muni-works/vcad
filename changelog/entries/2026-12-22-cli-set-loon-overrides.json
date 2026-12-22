@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-22-cli-set-loon-overrides",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "feat",
+  "title": "vcad --set overrides .loon bindings",
+  "summary": "--set NAME=VALUE (repeatable) replaces a top-level [let] or [defparam] in a .loon input before evaluation, on every command. Unknown names are an error.",
+  "features": ["cli", "loon"]
+}
