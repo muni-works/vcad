@@ -33,6 +33,7 @@ pub(crate) fn read_keepout(
         no_vias: false,
         no_pour: false,
         no_components: false,
+        part: part.filter(|p| !p.is_empty()).map(str::to_string),
     };
     for rule in rules.children()?.iter().skip(1) {
         let forbids = str_at(rule, 1) == Some("not_allowed");
@@ -205,10 +206,14 @@ fn cut_hole(outer: &[Vec2], hole: &[Vec2]) -> Option<Vec<Vec2>> {
     Some(out)
 }
 
-/// The keepouts the board file must carry itself. A part placed from the KiCad
-/// library is written with its library source, keepouts included; those are
-/// left out here so that none is written twice.
-pub(crate) fn board_level_keepouts<'a>(pcb: &'a Pcb, copper: &[PcbLayer]) -> Vec<&'a Keepout> {
+/// The keepouts the writer has to write itself, each with the footprint it goes
+/// into (`None`: the board). A part placed from the KiCad library is written
+/// with its library source, keepouts included; those are left out here so that
+/// none is written twice.
+pub(crate) fn keepouts_to_write<'a>(
+    pcb: &'a Pcb,
+    copper: &[PcbLayer],
+) -> Vec<(Option<usize>, &'a Keepout)> {
     let of_part = |fp: &Footprint| {
         let src = fp.properties.get("kicad_mod")?;
         let (_, root) = crate::sexpr::parse_sexpr(src).ok()?;
@@ -236,6 +241,7 @@ pub(crate) fn board_level_keepouts<'a>(pcb: &'a Pcb, copper: &[PcbLayer]) -> Vec
             });
             twin.map(|i| in_parts.swap_remove(i)).is_none()
         })
+        .map(|k| (pcb.keepout_owner(k), k))
         .collect()
 }
 

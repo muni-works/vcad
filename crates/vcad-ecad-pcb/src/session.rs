@@ -1172,6 +1172,7 @@ mod tests {
             no_vias: true,
             no_pour: false,
             no_components: false,
+            part: None,
         });
         let session = RouteSession::from_pcb(&pcb);
         assert!(!session.probe_via_drill(Vec2::new(50.0, 50.0), "SIG").legal);
@@ -1196,6 +1197,7 @@ mod tests {
             no_vias: false,
             no_pour: false,
             no_components: false,
+            part: None,
         });
         let session = RouteSession::from_pcb(&pcb);
         // Crosses the keepout boundary: illegal.
@@ -1225,6 +1227,7 @@ mod tests {
             no_vias: false,
             no_pour: false,
             no_components: true,
+            part: None,
         });
         let session = RouteSession::from_pcb(&pcb);
         let r = session.probe(&seg(50.0, 0.125), PcbLayer::FCu, "SIG", 0.2);

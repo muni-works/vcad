@@ -23,7 +23,7 @@ use vcad_ir::ecad::{
 };
 use vcad_ir::Vec2;
 
-use crate::kicad_keepout::board_level_keepouts;
+use crate::kicad_keepout::keepouts_to_write;
 
 // ---------------------------------------------------------------------------
 // Low-level S-expression emitter
@@ -282,8 +282,13 @@ fn write_kicad_pcb_impl(pcb: &Pcb, links: Option<&SchematicLinks>, with_project:
     write_net_classes(&mut e, pcb);
 
     // Footprints
-    for fp in &pcb.footprints {
+    let keepouts = keepouts_to_write(pcb, &copper_layers(&pcb.stackup));
+    for (i, fp) in pcb.footprints.iter().enumerate() {
         write_footprint(&mut e, fp, &nets, links);
+        for (_, k) in keepouts.iter().filter(|(owner, _)| *owner == Some(i)) {
+            write_keepout(&mut e, 2, k);
+        }
+        e.line(1, ")");
     }
 
     // Board outline (Edge.Cuts)
@@ -302,8 +307,8 @@ fn write_kicad_pcb_impl(pcb: &Pcb, links: Option<&SchematicLinks>, with_project:
     for z in &pcb.zones {
         write_zone(&mut e, z, &nets);
     }
-    for k in board_level_keepouts(pcb, &copper_layers(&pcb.stackup)) {
-        write_keepout(&mut e, k);
+    for (_, k) in keepouts.iter().filter(|(owner, _)| owner.is_none()) {
+        write_keepout(&mut e, 1, k);
     }
 
     e.line(1, "(embedded_fonts no)");
@@ -598,7 +603,6 @@ fn write_footprint(
     // absolute and pads get their nets.
     if let Some(src) = fp.properties.get("kicad_mod") {
         if write_library_body(e, fp, src, nets) {
-            e.line(1, ")");
             return;
         }
     }
@@ -616,8 +620,6 @@ fn write_footprint(
         e.line(3, "(rotate (xyz 0 0 0))");
         e.line(2, ")");
     }
-
-    e.line(1, ")");
 }
 
 /// A vcad rotation (degrees; math sense in the y-down board frame, so
@@ -1299,34 +1301,38 @@ fn write_zone(e: &mut Emitter, z: &Zone, nets: &NetTable) {
     e.line(1, ")");
 }
 
-/// A keepout as a KiCad rule area.
-fn write_keepout(e: &mut Emitter, k: &Keepout) {
+/// A keepout as a KiCad rule area, on the board (`d` 1) or inside a footprint
+/// (`d` 2). A `.kicad_pcb` has board coordinates in both places.
+fn write_keepout(e: &mut Emitter, d: usize, k: &Keepout) {
     if k.layers.is_empty() || k.outline.len() < 3 {
         return; // it applies nowhere, in vcad as in KiCad
     }
     let uuid = e.uuid();
     let layers: Vec<String> = k.layers.iter().map(|l| q(layer_name(*l))).collect();
     let rule = |forbidden: bool| if forbidden { "not_allowed" } else { "allowed" };
-    e.line(1, "(zone");
-    e.line(2, "(net 0)");
-    e.line(2, "(net_name \"\")");
-    e.line(2, &format!("(layers {})", layers.join(" ")));
-    e.line(2, &format!("(uuid {})", q(&uuid)));
-    e.line(2, "(hatch edge 0.508)");
-    e.line(2, "(connect_pads (clearance 0))");
-    e.line(2, "(min_thickness 0.25)");
-    e.line(2, "(keepout");
-    e.line(3, &format!("(tracks {})", rule(k.no_tracks)));
-    e.line(3, &format!("(vias {})", rule(k.no_vias)));
-    e.line(3, "(pads allowed)");
-    e.line(3, &format!("(copperpour {})", rule(k.no_pour)));
-    e.line(3, &format!("(footprints {})", rule(k.no_components)));
-    e.line(2, ")");
-    e.line(2, "(fill (thermal_gap 0.508) (thermal_bridge_width 0.508))");
-    e.line(2, "(polygon");
-    write_pts(e, 3, &k.outline);
-    e.line(2, ")");
-    e.line(1, ")");
+    e.line(d, "(zone");
+    e.line(d + 1, "(net 0)");
+    e.line(d + 1, "(net_name \"\")");
+    e.line(d + 1, &format!("(layers {})", layers.join(" ")));
+    e.line(d + 1, &format!("(uuid {})", q(&uuid)));
+    e.line(d + 1, "(hatch edge 0.508)");
+    e.line(d + 1, "(connect_pads (clearance 0))");
+    e.line(d + 1, "(min_thickness 0.25)");
+    e.line(d + 1, "(keepout");
+    e.line(d + 2, &format!("(tracks {})", rule(k.no_tracks)));
+    e.line(d + 2, &format!("(vias {})", rule(k.no_vias)));
+    e.line(d + 2, "(pads allowed)");
+    e.line(d + 2, &format!("(copperpour {})", rule(k.no_pour)));
+    e.line(d + 2, &format!("(footprints {})", rule(k.no_components)));
+    e.line(d + 1, ")");
+    e.line(
+        d + 1,
+        "(fill (thermal_gap 0.508) (thermal_bridge_width 0.508))",
+    );
+    e.line(d + 1, "(polygon");
+    write_pts(e, d + 2, &k.outline);
+    e.line(d + 1, ")");
+    e.line(d, ")");
 }
 
 // ---- arc helper ----

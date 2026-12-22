@@ -1531,6 +1531,11 @@ pub struct Keepout {
     /// Disallow component placement in this area.
     #[serde(rename = "noComponents", default)]
     pub no_components: bool,
+    /// Reference of the part this keepout belongs to (a footprint can carry
+    /// its own). It bars every other part, never this one. Unset: the board's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-rs", ts(optional))]
+    pub part: Option<String>,
 }
 
 /// An intentional connection between two or more otherwise-distinct nets
@@ -1640,6 +1645,15 @@ impl DesignRules {
 }
 
 impl Pcb {
+    /// The index of the footprint `keepout` belongs to. `None` if it is the
+    /// board's own, or if no footprint or more than one has that reference.
+    pub fn keepout_owner(&self, keepout: &Keepout) -> Option<usize> {
+        let part = keepout.part.as_deref()?;
+        let mut owners = (self.footprints.iter().enumerate()).filter(|(_, f)| f.reference == part);
+        let (i, _) = owners.next()?;
+        owners.next().is_none().then_some(i)
+    }
+
     /// Can fabrication files be made from this board? Every writer of them asks
     /// here first, so that all ways out refuse the same boards.
     pub fn check_fab(&self) -> Result<(), NotForFab> {

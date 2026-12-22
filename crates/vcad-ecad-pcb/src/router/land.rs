@@ -445,6 +445,7 @@ mod tests {
                 no_vias: false,
                 no_pour: false,
                 no_components: false,
+                part: None,
             }];
             let obstacles = pcb.clone();
             let r = land_trace_ends(&mut pcb, &obstacles);

@@ -2069,6 +2069,7 @@ fn route_file(
                 no_vias: true,
                 no_pour: false,
                 no_components: false,
+                part: None,
             });
         }
     }
@@ -5788,6 +5789,7 @@ mod tests {
             no_vias: true,
             no_pour: false,
             no_components: false,
+            part: None,
         });
         let mut doc = Document::new();
         doc.pcb = Some(src.clone());

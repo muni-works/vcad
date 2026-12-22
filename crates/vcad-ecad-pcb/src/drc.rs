@@ -1603,7 +1603,11 @@ fn check_keepout(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Vec<Drc
         // Like KiCad's, it bars parts only from the side it is on: F.Cu for
         // front parts, B.Cu for back parts, neither for an inner layer.
         if keepout.no_components {
-            for fp in &pcb.footprints {
+            let owner = pcb.keepout_owner(keepout);
+            for (i, fp) in pcb.footprints.iter().enumerate() {
+                if owner == Some(i) {
+                    continue;
+                }
                 let side = if fp.front {
                     PcbLayer::FCu
                 } else {
@@ -1618,10 +1622,11 @@ fn check_keepout(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Vec<Drc
                 }) {
                     continue;
                 }
-                // A keepout lying wholly inside this part's own courtyard is the
-                // part's own (a Tag-Connect's leg area): it bars other parts.
+                // No known owner: a keepout lying wholly inside this part's own
+                // courtyard is the part's own (a Tag-Connect's leg area).
                 let (own_min, own_max) = courtyard_bounds(fp);
-                if !keepout.outline.is_empty()
+                if owner.is_none()
+                    && !keepout.outline.is_empty()
                     && keepout.outline.iter().all(|v| {
                         v.x >= own_min.x - 0.01
                             && v.x <= own_max.x + 0.01
@@ -5285,6 +5290,7 @@ mod tests {
             no_vias: false,
             no_pour: false,
             no_components: false,
+            part: None,
         });
         // Trace passing straight through the keepout.
         pcb.traces.push(trace((40.0, 50.0), (60.0, 50.0), "1"));
@@ -5317,6 +5323,7 @@ mod tests {
                 no_vias: false,
                 no_pour: false,
                 no_components: true,
+                part: None,
             });
             check_drc(&pcb)
                 .iter()
@@ -5346,6 +5353,7 @@ mod tests {
             no_vias: true,
             no_components: true,
             no_pour: false,
+            part: None,
         });
         // Trace well away from the keepout.
         pcb.traces.push(trace((10.0, 20.0), (30.0, 20.0), "1"));
@@ -5378,6 +5386,7 @@ mod tests {
             no_vias: true,
             no_pour: false,
             no_components: false,
+            part: None,
         });
         pcb.vias.push(Via {
             via_type: None,
@@ -6784,6 +6793,7 @@ mod tests {
                 no_vias: false,
                 no_pour,
                 no_components: false,
+                part: None,
             });
             check_drc(&pcb)
                 .into_iter()

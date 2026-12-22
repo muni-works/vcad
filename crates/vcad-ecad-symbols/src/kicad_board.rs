@@ -759,6 +759,7 @@ pub(crate) fn footprint_keepouts(src: &str, fp: &Footprint, copper: &[PcbLayer])
             no_vias: rule("vias"),
             no_pour: rule("copperpour"),
             no_components: rule("footprints"),
+            part: (!fp.reference.is_empty()).then(|| fp.reference.clone()),
         });
     }
     out

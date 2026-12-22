@@ -231,6 +231,7 @@ pub fn footprint_art_keepouts(
                 no_vias: vias,
                 no_pour: false,
                 no_components: false,
+                part: None,
             });
             // a via is drilled through every layer: block it on all of them
             if vias {
@@ -241,6 +242,7 @@ pub fn footprint_art_keepouts(
                     no_vias: true,
                     no_pour: false,
                     no_components: false,
+                    part: None,
                 });
             }
         }

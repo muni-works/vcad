@@ -4547,7 +4547,12 @@ noPour: boolean,
 /**
  * Disallow component placement in this area.
  */
-noComponents: boolean, };
+noComponents: boolean, 
+/**
+ * Reference of the part this keepout belongs to (a footprint can carry
+ * its own). It bars every other part, never this one. Unset: the board's.
+ */
+part?: string, };
 
 /**
  * Label scope for schematic net labels.
