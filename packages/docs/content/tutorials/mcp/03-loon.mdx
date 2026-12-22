@@ -23,14 +23,14 @@ Loon uses square brackets instead of parentheses. The first element is the opera
 Nesting works as expected:
 
 ```lisp
-[difference [cube 50 30 5] [translate 25 15 0 [cylinder 3 10]]]
+[difference [translate 25 15 0 [cylinder 3 10]] [cube 50 30 5]]
 ```
 
 Comments start with `;` and extend to the end of the line:
 
 ```lisp
 ; A simple plate with a hole
-[difference [cube 50 30 5] [translate 25 15 0 [cylinder 3 10]]]
+[difference [translate 25 15 0 [cylinder 3 10]] [cube 50 30 5]]
 ```
 
 ## let Bindings
@@ -40,7 +40,7 @@ The `let` form names an expression so you can reference it later. This avoids de
 ```lisp
 [let plate [cube 50 30 5]]
 [let hole [translate 25 15 0 [cylinder 3 10]]]
-[let result [difference plate hole]]
+[let result [difference hole plate]]
 [root result "aluminum"]
 ```
 
@@ -82,7 +82,7 @@ Four operations create the basic solids. All dimensions are in millimeters, usin
 
 ```lisp
 [union a b]              ; merge two solids
-[difference a b]         ; subtract b from a
+[difference a b]         ; subtract a from b (subject last: b − a)
 [intersection a b]       ; keep only overlap
 
 [translate 10 0 0 child] ; move by (dx, dy, dz)
@@ -131,7 +131,7 @@ And here is the same thing in Loon:
 [let plate [cube 50 30 5]]
 [let hole1 [translate 10 15 0 [cylinder 2.75 10]]]
 [let hole2 [translate 40 15 0 [cylinder 2.75 10]]]
-[let result [difference [difference plate hole1] hole2]]
+[let result [difference hole1 hole2 plate]]
 [root result "aluminum"]
 ```
 
@@ -151,11 +151,11 @@ A flanged hub with bolt holes using `let` bindings:
 [let body [union flange hub]]
 
 [let bore [translate 0 0 -1 [cylinder 5.0 27.0]]]
-[let bored [difference body bore]]
+[let bored [difference bore body]]
 
 [let bolt-hole [translate 22 0 -1 [cylinder 3.0 12.0]]]
 [let bolt-pattern [circular-pattern 0 0 0 0 0 1 6 360 bolt-hole]]
-[let drilled [difference bored bolt-pattern]]
+[let drilled [difference bolt-pattern bored]]
 
 [let result [fillet 1.0 drilled]]
 [root result "steel"]

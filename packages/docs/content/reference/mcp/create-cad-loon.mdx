@@ -51,7 +51,7 @@ If the Loon source has a syntax error or references an undefined variable, the t
 
 ```json
 {
-  "source": "[let plate [cube 50 30 5]]\n[let hole [translate 25 15 0 [cylinder 3 10]]]\n[let result [difference plate hole]]\n[root result \"aluminum\"]"
+  "source": "[let plate [cube 50 30 5]]\n[let hole [translate 25 15 0 [cylinder 3 10]]]\n[let result [difference hole plate]]\n[root result \"aluminum\"]"
 }
 ```
 
@@ -69,7 +69,7 @@ The `pipe` form passes the result of each expression as the last argument to the
 
 ```json
 {
-  "source": "[let disc [cylinder 25 5]]\n[let holes [circular-pattern 0 0 0 0 0 1 6 360 [cylinder 3 10]]]\n[let flange [difference disc [translate 0 0 -1 holes]]]\n[root flange \"steel\"]"
+  "source": "[let disc [cylinder 25 5]]\n[let holes [circular-pattern 0 0 0 0 0 1 6 360 [cylinder 3 10]]]\n[let flange [difference [translate 0 0 -1 holes] disc]]\n[root flange \"steel\"]"
 }
 ```
 
