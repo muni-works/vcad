@@ -7292,6 +7292,8 @@ mod tests {
                 .args(["--ignored", "--exact", "--nocapture"])
                 .arg("router::auto::tests::clock_child")
                 .env("VCAD_ROUTE_NO_DEADLINES", "1")
+                // tight enough for this board to run into its budgets
+                .env("VCAD_ROUTE_WORK_PER_MS", "0.0005")
                 .env("VCAD_TEST_CLOCK_SPEED", speed)
                 .env("VCAD_TEST_BOARD_OUT", &file)
                 .env("VCAD_TEST_SLOW_FIRST_ROUND_MS", slow_ms)
