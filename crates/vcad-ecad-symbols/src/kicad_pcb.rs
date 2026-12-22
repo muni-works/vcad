@@ -1432,6 +1432,22 @@ fn parse_zone(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Vec<Zone> {
     zones
 }
 
+/// A zone's pad connection: `(connect_pads yes …)` is solid, `(connect_pads no …)`
+/// leaves pads isolated, and a bare `(connect_pads …)` (or `thru_hole_only`, whose
+/// SMD pads still get spokes) is thermal relief, KiCad's default.
+fn read_connect_pads(node: &SExpr<'_>) -> ThermalReliefStyle {
+    let mode = node
+        .find("connect_pads")
+        .and_then(|n| n.children())
+        .and_then(|c| c.get(1))
+        .and_then(|v| v.as_str());
+    match mode {
+        Some("yes") => ThermalReliefStyle::Direct,
+        Some("no") => ThermalReliefStyle::None,
+        _ => ThermalReliefStyle::Relief,
+    }
+}
+
 fn parse_zone_on(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Zone> {
     let net = read_net_str(node, ctx.net_map);
     let layer = PcbLayer::FCu; // placeholder; parse_zone stamps each real layer
@@ -1466,10 +1482,12 @@ fn parse_zone_on(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Zone> {
         clearance: clearance_val,
         min_area: 0.0,
         fill_type: ZoneFillType::Solid,
-        thermal_relief: ThermalReliefStyle::Relief,
-        thermal_gap: None,
-        thermal_spoke_width: None,
-        priority: 0,
+        thermal_relief: read_connect_pads(node),
+        thermal_gap: node.find("fill").and_then(|f| child_f64(f, "thermal_gap")),
+        thermal_spoke_width: node
+            .find("fill")
+            .and_then(|f| child_f64(f, "thermal_bridge_width")),
+        priority: child_f64(node, "priority").map_or(0, |p| p.max(0.0) as u32),
     })
 }
 
@@ -1607,6 +1625,52 @@ mod tests {
         assert_eq!(layers, vec![PcbLayer::FCu, PcbLayer::BCu, PcbLayer::In1Cu]);
         assert!(pcb.zones.iter().all(|z| z.net == "GND"));
         assert!(warnings.iter().any(|w| w.contains("keepout")));
+    }
+
+    /// `(connect_pads yes …)` must survive import: a solid-connected pour has no
+    /// thermal gap round its pads, so two overlapping same-net pours that only meet
+    /// through that copper stay one group (hart-bms-hv busbar fingers).
+    #[test]
+    fn zone_pad_connection_and_fill_params_import() {
+        let zone = |connect: &str| {
+            format!(
+                r#"  (zone (net 2) (net_name "GND") (layer "F.Cu") (priority 3)
+    {connect}
+    (min_thickness 0.2)
+    (fill yes (thermal_gap 0.25) (thermal_bridge_width 0.35))
+    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 20) (xy 0 20))))
+"#
+            )
+        };
+        let mut zones = String::new();
+        for c in [
+            "(connect_pads yes (clearance 0.2))",
+            "(connect_pads no (clearance 0.2))",
+            "(connect_pads (clearance 0.2))",
+            "(connect_pads thru_hole_only (clearance 0.2))",
+        ] {
+            zones.push_str(&zone(c));
+        }
+        let input = FOUR_LAYER_THT.replace(
+            "  (segment (start 10 10)",
+            &format!("{zones}  (segment (start 10 10)"),
+        );
+        let pcb = parse_kicad_pcb(&input).unwrap();
+        let styles: Vec<_> = pcb.zones.iter().map(|z| z.thermal_relief).collect();
+        assert_eq!(
+            styles,
+            vec![
+                ThermalReliefStyle::Direct,
+                ThermalReliefStyle::None,
+                ThermalReliefStyle::Relief,
+                ThermalReliefStyle::Relief,
+            ]
+        );
+        for z in &pcb.zones {
+            assert_eq!(z.thermal_gap, Some(0.25));
+            assert_eq!(z.thermal_spoke_width, Some(0.35));
+            assert_eq!(z.priority, 3);
+        }
     }
 
     #[test]
