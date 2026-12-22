@@ -3131,6 +3131,21 @@ fn closest_point_on_segment(p: Vec2, a: Vec2, b: Vec2) -> Vec2 {
 
 /// Closest pair of points between segments `p1p2` and `p3p4` (centerlines).
 fn segment_closest_points(p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2) -> (Vec2, Vec2) {
+    // Crossing centerlines meet at the crossing. No endpoint projection finds
+    // that point: the best of them can be millimetres along either segment,
+    // far from the contact being reported.
+    let (rx, ry) = (p2.x - p1.x, p2.y - p1.y);
+    let (sx, sy) = (p4.x - p3.x, p4.y - p3.y);
+    let den = rx * sy - ry * sx;
+    if den.abs() > 1e-12 {
+        let (qx, qy) = (p3.x - p1.x, p3.y - p1.y);
+        let t = (qx * sy - qy * sx) / den;
+        let u = (qx * ry - qy * rx) / den;
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+            let x = Vec2::new(p1.x + t * rx, p1.y + t * ry);
+            return (x, x);
+        }
+    }
     // Candidate pairs from each endpoint projected onto the other segment;
     // for touching/overlapping copper this lands inside the overlap, which is
     // all the tie-region check needs.
@@ -6975,5 +6990,17 @@ mod tests {
         assert_eq!(dv, 1, "only the router's dead via goes");
         assert_eq!(pcb.vias.len(), 1);
         assert_eq!(pcb.vias[0].position, Vec2::new(20.0, 30.0));
+    }
+
+    /// Two traces that cross are reported where they cross, not at whichever
+    /// endpoint projects nearest (the bypass pruner looks for them there).
+    #[test]
+    fn crossing_segments_are_closest_at_the_crossing() {
+        let v = Vec2::new;
+        let (p, q) = segment_closest_points(v(5.0, 5.0), v(20.0, 5.0), v(12.0, 12.0), v(12.0, 2.0));
+        assert_eq!((p, q), (v(12.0, 5.0), v(12.0, 5.0)));
+        // apart: still the nearest endpoint projection
+        let (p, q) = segment_closest_points(v(0.0, 0.0), v(10.0, 0.0), v(4.0, 1.0), v(4.0, 5.0));
+        assert_eq!((p, q), (v(4.0, 0.0), v(4.0, 1.0)));
     }
 }

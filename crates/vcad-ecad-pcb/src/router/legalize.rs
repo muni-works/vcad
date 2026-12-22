@@ -848,7 +848,7 @@ fn demote_net(
 fn prune_bypass(
     pcb: &Pcb,
     traces: &mut Vec<RoutedTrace>,
-    vias: &[RoutedVia],
+    vias: &mut Vec<RoutedVia>,
     v: &DrcViolation,
 ) -> bool {
     // The net is named in the message; recover it geometrically instead of
@@ -872,7 +872,110 @@ fn prune_bypass(
         }
         traces.insert(i, removed);
     }
+    prune_crossing_loop(pcb, traces, vias, &candidates)
+}
+
+/// Clear a bypass where two segments cross mid-span and neither can go whole.
+///
+/// The maze treats its own net's copper as free space, so a branch can run
+/// across an earlier one and double back onto it. Each crossing segment is
+/// then half needed and half loop, and [`prune_bypass`], which removes whole
+/// segments, must keep both (hart-bms-hv VC16). Split both at the crossing,
+/// drop the half the net does not need, and unwind the dead tail behind it.
+/// Every removal has to pass the same continuity oracle; of the halves that
+/// can go, the one leaving the least copper wins.
+fn prune_crossing_loop(
+    pcb: &Pcb,
+    traces: &mut Vec<RoutedTrace>,
+    vias: &mut Vec<RoutedVia>,
+    candidates: &[usize],
+) -> bool {
+    let continuity = |t: &[RoutedTrace], v: &[RoutedVia], net: &str| {
+        analyze_net_continuity(&candidate_pcb(pcb, t, v), net)
+    };
+    for (n, &i) in candidates.iter().enumerate() {
+        for &j in &candidates[n + 1..] {
+            let (a, b) = (traces[i].clone(), traces[j].clone());
+            if a.net != b.net || a.layer != b.layer {
+                continue;
+            }
+            let Some(p) = crossing(&a, &b) else { continue };
+            let before = continuity(traces, vias, &a.net);
+            let holds = |t: &[RoutedTrace], v: &[RoutedVia]| {
+                let after = continuity(t, v, &a.net);
+                after.islands <= before.islands && after.coverage >= before.coverage - 1e-9
+            };
+            let mut rest: Vec<RoutedTrace> = traces.clone();
+            rest.remove(i.max(j));
+            rest.remove(i.min(j));
+            let halves: Vec<RoutedTrace> = [(&a, a.start), (&a, a.end), (&b, b.start), (&b, b.end)]
+                .into_iter()
+                .map(|(t, far)| RoutedTrace {
+                    start: p,
+                    end: far,
+                    ..t.clone()
+                })
+                .collect();
+            let mut best: Option<(f64, Vec<RoutedTrace>, Vec<RoutedVia>)> = None;
+            for k in 0..halves.len() {
+                let mut t = rest.clone();
+                t.extend(
+                    halves
+                        .iter()
+                        .enumerate()
+                        .filter(|(h, _)| *h != k)
+                        .map(|(_, h)| h.clone()),
+                );
+                if !holds(&t, vias) {
+                    continue;
+                }
+                // The dropped half led somewhere: while a single segment hangs
+                // off the end it left free, that segment is dead too.
+                let mut v = vias.clone();
+                let mut free = halves[k].end;
+                loop {
+                    let at = |q: Vec2| d2(q, free).sqrt() <= POS_EPS;
+                    let hanging: Vec<usize> = (0..t.len())
+                        .filter(|&m| t[m].net == a.net && (at(t[m].start) || at(t[m].end)))
+                        .collect();
+                    let [only] = hanging[..] else { break };
+                    let (mut t2, mut v2) = (t.clone(), v.clone());
+                    let gone = t2.remove(only);
+                    v2.retain(|w| w.net != a.net || !at(w.position));
+                    if !holds(&t2, &v2) {
+                        break;
+                    }
+                    free = if at(gone.start) { gone.end } else { gone.start };
+                    (t, v) = (t2, v2);
+                }
+                let len = t.iter().map(|s| d2(s.start, s.end).sqrt()).sum::<f64>();
+                if best.as_ref().is_none_or(|(l, ..)| len < *l) {
+                    best = Some((len, t, v));
+                }
+            }
+            if let Some((_, t, v)) = best {
+                (*traces, *vias) = (t, v);
+                return true;
+            }
+        }
+    }
     false
+}
+
+/// Where the centerlines of `a` and `b` cross, if both are cut mid-span.
+fn crossing(a: &RoutedTrace, b: &RoutedTrace) -> Option<Vec2> {
+    let (rx, ry) = (a.end.x - a.start.x, a.end.y - a.start.y);
+    let (sx, sy) = (b.end.x - b.start.x, b.end.y - b.start.y);
+    let den = rx * sy - ry * sx;
+    if den.abs() < 1e-12 {
+        return None; // parallel
+    }
+    let (qx, qy) = (b.start.x - a.start.x, b.start.y - a.start.y);
+    let t = (qx * sy - qy * sx) / den;
+    let u = (qx * ry - qy * rx) / den;
+    let inside = |f: f64, len: f64| f * len > POS_EPS && (1.0 - f) * len > POS_EPS;
+    (inside(t, rx.hypot(ry)) && inside(u, sx.hypot(sy)))
+        .then(|| Vec2::new(a.start.x + t * rx, a.start.y + t * ry))
 }
 
 #[cfg(test)]
@@ -1655,5 +1758,46 @@ mod tests {
             assert_eq!(report.merged_vias, 0);
             assert_eq!(vias.len(), 2);
         }
+    }
+
+    /// hart-bms-hv VC16: a branch from U3 runs across the U1-U2 trace mid-span,
+    /// then doubles back to U1. Neither crossing segment can go whole, so the
+    /// loop used to survive as a `SameNetBypass`. The half past the crossing,
+    /// and the vias and segments behind it, go; every pad stays joined.
+    #[test]
+    fn a_branch_crossing_its_own_net_loses_the_loop_not_the_link() {
+        let mut pcb = board_with_pads();
+        let mut u3 = pcb.footprints[0].clone();
+        u3.reference = "U3".into();
+        u3.position = Vec2::new(12.0, 12.0);
+        pcb.footprints.push(u3);
+        let mut traces = vec![
+            rtrace((5.0, 5.0), (20.0, 5.0), "A", PcbLayer::FCu),
+            rtrace((12.0, 12.0), (12.0, 2.0), "A", PcbLayer::FCu),
+            rtrace((12.0, 2.0), (9.0, 2.0), "A", PcbLayer::FCu),
+            rtrace((9.0, 2.0), (7.0, 2.0), "A", PcbLayer::BCu),
+            rtrace((7.0, 2.0), (5.0, 3.0), "A", PcbLayer::FCu),
+            rtrace((5.0, 3.0), (5.0, 5.0), "A", PcbLayer::FCu),
+        ];
+        let mut vias = vec![rvia(9.0, 2.0, "A"), rvia(7.0, 2.0, "A")];
+        let bypasses = |t: &[RoutedTrace], v: &[RoutedVia]| {
+            crate::drc::check_drc(&candidate_pcb(&pcb, t, v))
+                .iter()
+                .filter(|v| v.rule == DrcRuleType::SameNetBypass)
+                .count()
+        };
+        assert_eq!(bypasses(&traces, &vias), 1, "the input has the defect");
+
+        legalize(&pcb, &mut traces, &mut vias, &[], false, false);
+
+        assert_eq!(bypasses(&traces, &vias), 0, "{traces:?}");
+        let c = analyze_net_continuity(&candidate_pcb(&pcb, &traces, &vias), "A");
+        assert_eq!(c.islands, 1, "U1, U2 and U3 stay joined");
+        assert!(vias.is_empty(), "the tail's vias go with it: {vias:?}");
+        let x = Vec2::new(12.0, 5.0);
+        assert!(
+            traces.len() == 3 && traces.iter().all(|t| d2(t.start, x) < 1e-9),
+            "three legs meeting at the crossing, no loop: {traces:?}"
+        );
     }
 }
