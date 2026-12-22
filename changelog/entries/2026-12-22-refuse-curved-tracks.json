@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-22-refuse-curved-tracks",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Boards with curved tracks no longer export without them",
+  "summary": "Curved tracks from an imported board were missing in the Gerber files, without a message. Fabrication export now refuses such a board and names the nets, until curves are supported.",
+  "features": ["pcb", "gerber", "import"],
+  "mcpTools": ["export_gerber", "fab_prep"]
+}

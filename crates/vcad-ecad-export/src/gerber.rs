@@ -22,6 +22,9 @@ pub enum GerberError {
     /// Copper pours of two nets overlap.
     #[error(transparent)]
     PourOverlap(#[from] vcad_ecad_pcb::copper_pour::PourOverlap),
+    /// The board isn't ready for fabrication.
+    #[error(transparent)]
+    NotForFab(#[from] vcad_ir::ecad::NotForFab),
 }
 
 // ---------------------------------------------------------------------------
@@ -570,6 +573,7 @@ pub fn write_gerber_layer<W: Write>(
     pcb: &Pcb,
     layer: PcbLayer,
 ) -> Result<(), GerberError> {
+    pcb.check_fab()?;
     let mut apertures = ApertureTable::new();
 
     // -- Pre-scan: collect apertures & commands into a buffer so we can write
@@ -1010,6 +1014,7 @@ pub fn write_gerber_layer<W: Write>(
 /// Returns a map of `filename` to `content` where the filename follows the
 /// convention `<board>-<Layer>.gbr`.
 pub fn generate_gerbers(pcb: &Pcb) -> Result<HashMap<String, String>, GerberError> {
+    pcb.check_fab()?;
     let layers = layers_with_data(pcb);
     let mut result = HashMap::new();
 

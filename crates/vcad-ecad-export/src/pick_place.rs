@@ -12,6 +12,7 @@ use vcad_ir::ecad::*;
 /// Writes a CSV with columns: `Ref`, `Value`, `Package`, `PosX`, `PosY`,
 /// `Rotation`, `Side`. All coordinates are in millimetres, rotation in degrees.
 pub fn write_pick_place<W: Write>(writer: &mut W, pcb: &Pcb) -> Result<(), std::io::Error> {
+    pcb.check_fab().map_err(std::io::Error::other)?;
     writeln!(writer, "Ref,Value,Package,PosX,PosY,Rotation,Side")?;
 
     let mut footprints: Vec<&Footprint> = pcb.footprints.iter().collect();

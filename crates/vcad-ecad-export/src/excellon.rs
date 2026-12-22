@@ -18,6 +18,9 @@ pub enum ExcellonError {
     /// The PCB contains no drill holes.
     #[error("no drill holes found in PCB")]
     NoDrills,
+    /// The board isn't ready for fabrication.
+    #[error(transparent)]
+    NotForFab(#[from] vcad_ir::ecad::NotForFab),
 }
 
 /// A via layer span, normalized so the shallower (more front-ward) copper
@@ -163,6 +166,7 @@ pub fn write_excellon<W: Write>(writer: &mut W, pcb: &Pcb) -> Result<(), Excello
 /// `(filename, content)` pairs — one per distinct via span, plus the
 /// through-hole file. Spans are emitted through-hole first.
 pub fn generate_drill_files(pcb: &Pcb) -> Result<Vec<(String, String)>, ExcellonError> {
+    pcb.check_fab()?;
     let mut out = Vec::new();
     for span in spans(pcb) {
         let mut buf = Vec::new();
@@ -181,6 +185,7 @@ pub fn write_excellon_span<W: Write>(
     pcb: &Pcb,
     span: DrillSpan,
 ) -> Result<(), ExcellonError> {
+    pcb.check_fab()?;
     let holes = collect_holes(pcb, span);
 
     // Header.

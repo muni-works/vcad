@@ -22,6 +22,7 @@ struct BomEntry {
 /// writes a CSV with columns: `Qty`, `Refs`, `Value`, `Package`.
 /// Reference designators are sorted naturally (R1, R2, R10, not R1, R10, R2).
 pub fn write_bom<W: Write>(writer: &mut W, pcb: &Pcb) -> Result<(), std::io::Error> {
+    pcb.check_fab().map_err(std::io::Error::other)?;
     writeln!(writer, "Qty,Refs,Value,Package")?;
 
     // Group footprints by (value, package).
