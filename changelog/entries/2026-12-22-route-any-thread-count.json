@@ -4,6 +4,6 @@
   "date": "2026-12-22",
   "category": "fix",
   "title": "Routing no longer depends on the thread count",
-  "summary": "vcad route gives the same board on any number of threads, and VCAD_ROUTE_NO_DEADLINES=1 now lifts the 10-minute repair limit too, so a route can be repeated.",
+  "summary": "The number of threads no longer decides how vcad route searches. With VCAD_ROUTE_NO_DEADLINES=1 no time limit is left, so the same input gives the same board under any load.",
   "features": ["pcb", "autoroute"]
 }
