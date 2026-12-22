@@ -144,7 +144,7 @@ pub fn dc_sensitivities(circuit: &Circuit, out_node: usize) -> Result<DcSensitiv
                     + (lam(b) - lam(c)) * ev.ibc)
                     / model.is
             }
-            Device::Motor { .. } => unreachable!("rejected by the DC solve"),
+            Device::Motor { .. } | Device::Power(_) => unreachable!("rejected by the DC solve"),
         };
     }
 
@@ -206,7 +206,7 @@ fn stamp_jacobian_dc(
             stamp_vccs(a, m, c, e, b, e, ev.gmf);
             stamp_vccs(a, m, c, e, b, c, -ev.gmr);
         }
-        Device::Motor { .. } => unreachable!(),
+        Device::Motor { .. } | Device::Power(_) => unreachable!(),
     }
 }
 
@@ -344,7 +344,7 @@ pub fn ac_sensitivities(
                 deferred.push(id);
                 Cplx::ZERO
             }
-            Device::Motor { .. } => unreachable!("rejected by build_and_solve"),
+            Device::Motor { .. } | Device::Power(_) => unreachable!("rejected by build_and_solve"),
         };
     }
 

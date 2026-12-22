@@ -73,12 +73,8 @@ fn dc_branches(circuit: &Circuit) -> usize {
 
 /// Solve the DC operating point of `circuit`.
 pub fn operating_point(circuit: &Circuit) -> Result<DcSolution, DcError> {
-    if circuit
-        .devices
-        .iter()
-        .any(|d| matches!(d, Device::Motor { .. }))
-    {
-        return Err(DcError::Unsupported("Motor"));
+    if let Some(kind) = circuit.devices.iter().find_map(Device::transient_only) {
+        return Err(DcError::Unsupported(kind));
     }
 
     let nn = circuit.num_nodes;
@@ -159,7 +155,7 @@ pub fn operating_point(circuit: &Circuit) -> Result<DcSolution, DcError> {
             Device::Mosfet { .. } | Device::Bjt { .. } => {
                 device_currents[id] = dev.current(&node_v);
             }
-            Device::Motor { .. } => unreachable!("rejected above"),
+            Device::Motor { .. } | Device::Power(_) => unreachable!("rejected above"),
         }
     }
 
@@ -232,7 +228,7 @@ fn stamp_dc(
         Device::Bjt { c, b, e, model } => {
             super::devices::stamp_bjt(a, rhs, m, c, b, e, &model, nl_state, guess);
         }
-        Device::Motor { .. } => unreachable!("rejected before stamping"),
+        Device::Motor { .. } | Device::Power(_) => unreachable!("rejected before stamping"),
     }
 }
 

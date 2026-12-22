@@ -1,0 +1,17 @@
+* 4 A in 20 uH released into 200 nF with a TVS across it (native diode BV model)
+I1 0 dummy 0
+R9 dummy 0 1
+L1 b s 20u ic=-4
+V1 s 0 48
+C1 b 0 200n ic=48
+D1 0 b tvs
+.model tvs D(IS=1e-14 N=1 RS=6.79 BV=64.4 IBV=1m NBV=0.2)
+.options reltol=1e-6 abstol=1e-9
+.control
+tran 1n 5u 0 1n uic
+meas tran vpk max v(b)
+let id = @d1[id]
+meas tran ipk min id
+quit
+.endc
+.end

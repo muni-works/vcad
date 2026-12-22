@@ -273,12 +273,8 @@ pub(crate) fn build_and_solve(
     source: usize,
     omega: f64,
 ) -> Result<AcSystem, AcError> {
-    if circuit
-        .devices
-        .iter()
-        .any(|d| matches!(d, Device::Motor { .. }))
-    {
-        return Err(AcError::Unsupported("Motor"));
+    if let Some(kind) = circuit.devices.iter().find_map(Device::transient_only) {
+        return Err(AcError::Unsupported(kind));
     }
     match circuit.devices.get(source) {
         Some(Device::VSource { .. }) | Some(Device::ISource { .. }) => {}
@@ -382,7 +378,7 @@ pub(crate) fn build_and_solve(
                     }
                 }
             }
-            Device::Motor { .. } => unreachable!("rejected above"),
+            Device::Motor { .. } | Device::Power(_) => unreachable!("rejected above"),
         }
     }
 

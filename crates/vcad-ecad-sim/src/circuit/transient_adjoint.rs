@@ -363,6 +363,7 @@ pub fn transient_sensitivities(
                 }
                 Device::Diode { .. }
                 | Device::Motor { .. }
+                | Device::Power(_)
                 | Device::Mosfet { .. }
                 | Device::Bjt { .. } => unreachable!("rejected above"),
             }
@@ -443,6 +444,7 @@ fn stamp_system(
             Device::ISource { p, n, i } => inject(rhs, p, n, i),
             Device::Diode { .. }
             | Device::Motor { .. }
+            | Device::Power(_)
             | Device::Mosfet { .. }
             | Device::Bjt { .. } => {
                 unreachable!("rejected before the forward pass")

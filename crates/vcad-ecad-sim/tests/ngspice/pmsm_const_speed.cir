@@ -1,0 +1,26 @@
+* 3-phase R-L-EMF at constant speed, wye with floating neutral, driven by a
+* balanced set 20 deg ahead of the EMF. w = 1000 rad/s electrical.
+.param w=1000 lam=0.02 r=0.15 l=200u vd=25
+Va a 0 SIN(0 {vd} {w/6.283185307179586} 0 0 110)
+Vb b 0 SIN(0 {vd} {w/6.283185307179586} 0 0 -10)
+Vc c 0 SIN(0 {vd} {w/6.283185307179586} 0 0 -130)
+Ra a a1 {r}
+Rb b b1 {r}
+Rc c c1 {r}
+La a1 a2 {l}
+Lb b1 b2 {l}
+Lc c1 c2 {l}
+Ea a2 n vol='-w*lam*sin(w*time)'
+Eb b2 n vol='-w*lam*sin(w*time-2.0943951023931953)'
+Ec c2 n vol='-w*lam*sin(w*time+2.0943951023931953)'
+Rn n 0 1e6
+.options reltol=1e-6 abstol=1e-9
+.control
+tran 1u 20m 0 1u uic
+meas tran ia1 find i(La) at=1m
+meas tran ia3 find i(La) at=3m
+meas tran ia20 find i(La) at=20m
+meas tran ib20 find i(Lb) at=20m
+quit
+.endc
+.end

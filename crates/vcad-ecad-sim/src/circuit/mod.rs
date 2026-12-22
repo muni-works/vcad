@@ -36,7 +36,9 @@ pub mod ac;
 pub mod adjoint;
 pub mod chips;
 pub mod dc;
+pub mod margin;
 pub mod netlist;
+pub mod power;
 pub mod receipt;
 pub mod tolerance;
 pub mod transient_adjoint;
@@ -98,6 +100,7 @@ struct StateSnapshot {
     nl_state: Vec<[f64; 2]>,
     mech_omega: Vec<f64>,
     mech_theta: Vec<f64>,
+    power: Vec<power::PowerState>,
     node_v: Vec<f64>,
     dev_i: Vec<f64>,
 }
@@ -156,7 +159,32 @@ pub struct Observation {
     pub rotor_angles: Vec<f64>,
     /// Rotor angular velocity (rad/s) per device id; 0 for non-motors.
     pub rotor_speeds: Vec<f64>,
+    /// Whether Newton converged on the latest step. `false` means these values
+    /// are the last iterate, **not** a solution of the circuit.
+    pub converged: bool,
+    /// Steps since construction or [`CircuitEnv::reset`] that were committed
+    /// without a converged solve. A run with a nonzero count is not a result.
+    pub failed_steps: usize,
 }
+
+/// A transient step was committed without a converged solve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepError {
+    /// Simulated time (s) at the end of the failed step.
+    pub time: f64,
+}
+
+impl std::fmt::Display for StepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "circuit solve did not converge at t = {:.6e} s",
+            self.time
+        )
+    }
+}
+
+impl std::error::Error for StepError {}
 
 /// A steppable circuit simulation. Mirrors the physics engine's env: `reset`,
 /// `step`, `observe`.
@@ -190,12 +218,18 @@ pub struct CircuitEnv {
     mech_omega: Vec<f64>,
     /// Per-device rotor angle (device id → rad) for motors.
     mech_theta: Vec<f64>,
+    /// Per-device history of [`Device::Power`] devices.
+    power: Vec<power::PowerState>,
     /// Latest node voltages (length `num_nodes`, index 0 = ground = 0).
     node_v: Vec<f64>,
     /// Latest device currents (length `devices.len()`).
     dev_i: Vec<f64>,
     /// Newton iteration cap for nonlinear devices.
     max_newton: usize,
+    /// Whether the latest committed step converged (true before any step).
+    last_converged: bool,
+    /// Committed steps whose Newton solve did not converge.
+    failed_steps: usize,
     /// Adaptive-timestep control; `None` (the default) keeps the historical
     /// fixed-step behavior bit-for-bit. The adjoint machinery and existing
     /// WASM consumers depend on the frozen fixed-dt discretization (the
@@ -224,9 +258,12 @@ impl CircuitEnv {
             nl_state: vec![[0.0; 2]; nd],
             mech_omega: vec![0.0; nd],
             mech_theta: vec![0.0; nd],
+            power: vec![Default::default(); nd],
             node_v: vec![0.0; nn],
             dev_i: vec![0.0; nd],
             max_newton: 50,
+            last_converged: true,
+            failed_steps: 0,
             adaptive: None,
             adaptive_dt: dt,
         }
@@ -236,6 +273,8 @@ impl CircuitEnv {
     /// no current, all nodes at 0 V.
     pub fn reset(&mut self) {
         self.time = 0.0;
+        self.last_converged = true;
+        self.failed_steps = 0;
         self.first_step = true;
         self.cap_v.fill(0.0);
         self.cap_i.fill(0.0);
@@ -244,6 +283,7 @@ impl CircuitEnv {
         self.nl_state.fill([0.0; 2]);
         self.mech_omega.fill(0.0);
         self.mech_theta.fill(0.0);
+        self.power.fill(Default::default());
         self.node_v.fill(0.0);
         self.dev_i.fill(0.0);
         if let Some(cfg) = self.adaptive {
@@ -333,7 +373,10 @@ impl CircuitEnv {
             .devices
             .iter()
             .enumerate()
-            .map(|(id, d)| d.power(&self.node_v, self.dev_i[id]))
+            .map(|(id, d)| match d {
+                Device::Power(p) => p.power(&self.node_v, self.power[id].i),
+                _ => d.power(&self.node_v, self.dev_i[id]),
+            })
             .sum()
     }
 
@@ -343,6 +386,59 @@ impl CircuitEnv {
         if let Some(d) = self.circuit.devices.get_mut(device_id) {
             d.set_primary(value);
         }
+    }
+
+    /// Mutable access to a device, for changes [`CircuitEnv::set_value`] cannot
+    /// express (a junction temperature, a corner). Replacing the device with a
+    /// different kind leaves its history meaningless.
+    pub fn device_mut(&mut self, device_id: usize) -> Option<&mut Device> {
+        self.circuit.devices.get_mut(device_id)
+    }
+
+    /// The circuit being simulated.
+    pub fn circuit(&self) -> &Circuit {
+        &self.circuit
+    }
+
+    /// All three terminal currents of a [`power::PowerDevice::Pmsm`] (for
+    /// other power devices, the current is in slot 0).
+    pub fn power_currents(&self, device_id: usize) -> [f64; 3] {
+        self.power[device_id].i
+    }
+
+    /// Start a reactive device charged: volts for a capacitor, amperes for an
+    /// inductor. Call after [`CircuitEnv::reset`] and before the first step.
+    pub fn precharge(&mut self, device_id: usize, x: f64) {
+        match self.circuit.devices[device_id] {
+            Device::Capacitor { .. } => self.cap_v[device_id] = x,
+            Device::Inductor { .. } => self.ind_i[device_id] = x,
+            Device::Power(power::PowerDevice::Mlcc { .. }) => self.power[device_id].v = x,
+            Device::Power(power::PowerDevice::SatInductor { model, .. }) => {
+                self.power[device_id].i[0] = x;
+                self.power[device_id].lam[0] = model.flux(x);
+            }
+            _ => {}
+        }
+    }
+
+    /// Start a machine at speed `omega` (rad/s) and mechanical angle `theta`
+    /// (rad), with no current.
+    pub fn spin(&mut self, device_id: usize, omega: f64, theta: f64) {
+        self.mech_omega[device_id] = omega;
+        self.mech_theta[device_id] = theta;
+    }
+
+    /// Force the next step to integrate with backward Euler. Call when a
+    /// switch or source just jumped: the trapezoidal rule rings on a
+    /// discontinuity, exactly as it would at t = 0.
+    pub fn mark_discontinuity(&mut self) {
+        self.first_step = true;
+    }
+
+    /// Seed the Newton guess of one node, so a precharged circuit starts near
+    /// its solution.
+    pub fn seed_node(&mut self, node: usize, v: f64) {
+        self.node_v[node] = v;
     }
 
     /// Read a device's primary scalar.
@@ -366,8 +462,37 @@ impl CircuitEnv {
         } else {
             self.integrator
         };
-        self.attempt_step(self.dt, integ);
+        let ok = self.attempt_step(self.dt, integ);
+        self.note_step(ok);
         self.observe()
+    }
+
+    fn note_step(&mut self, converged: bool) {
+        self.last_converged = converged;
+        if !converged {
+            self.failed_steps += 1;
+        }
+    }
+
+    /// Like [`CircuitEnv::step`], but a step whose Newton solve did not
+    /// converge (or whose matrix was singular) is an error.
+    ///
+    /// [`CircuitEnv::step`] keeps its historical contract of always returning
+    /// an observation, because live UIs need one; it now marks the observation
+    /// instead of staying silent. Anything that draws a conclusion from a run
+    /// should use this method, or check [`CircuitEnv::failed_steps`].
+    pub fn try_step(&mut self) -> Result<Observation, StepError> {
+        let obs = self.step();
+        if obs.converged {
+            Ok(obs)
+        } else {
+            Err(StepError { time: obs.time })
+        }
+    }
+
+    /// Steps committed without a converged solve since the last reset.
+    pub fn failed_steps(&self) -> usize {
+        self.failed_steps
     }
 
     /// Step repeatedly until simulated time reaches `t_end`, returning every
@@ -418,6 +543,7 @@ impl CircuitEnv {
                 .filter_map(|(id, d)| match *d {
                     Device::Capacitor { c, .. } => Some((id, self.cap_v[id], self.cap_i[id] / c)),
                     Device::Inductor { l, .. } => Some((id, self.ind_i[id], self.ind_v[id] / l)),
+                    Device::Power(p) => p.predictor(&self.power[id]).map(|(x, dx)| (id, x, dx)),
                     _ => None,
                 })
                 .collect();
@@ -438,6 +564,7 @@ impl CircuitEnv {
             for &(id, x_prev, dxdt) in &preds {
                 let x_new = match self.circuit.devices[id] {
                     Device::Capacitor { .. } => self.cap_v[id],
+                    Device::Power(p) => p.reactive(&self.power[id]),
                     _ => self.ind_i[id],
                 };
                 let est = (x_new - (x_prev + dt * dxdt)).abs();
@@ -459,6 +586,7 @@ impl CircuitEnv {
                 2.0
             };
             self.adaptive_dt = (dt * grow).clamp(cfg.dt_min, cfg.dt_max);
+            self.note_step(converged);
             return self.observe();
         }
     }
@@ -474,6 +602,7 @@ impl CircuitEnv {
             nl_state: self.nl_state.clone(),
             mech_omega: self.mech_omega.clone(),
             mech_theta: self.mech_theta.clone(),
+            power: self.power.clone(),
             node_v: self.node_v.clone(),
             dev_i: self.dev_i.clone(),
         }
@@ -489,14 +618,15 @@ impl CircuitEnv {
         self.nl_state = s.nl_state;
         self.mech_omega = s.mech_omega;
         self.mech_theta = s.mech_theta;
+        self.power = s.power;
         self.node_v = s.node_v;
         self.dev_i = s.dev_i;
     }
 
     /// The full solve-and-commit body of one transient step at step size `dt`
     /// with integrator `integ`. Returns whether the Newton loop converged
-    /// (`true` for linear circuits after their exact solve). The fixed-step
-    /// path ignores the flag — its behavior is unchanged from M0.
+    /// (`true` for linear circuits after their exact solve). A failed step is
+    /// still committed; [`CircuitEnv::note_step`] records that it was.
     fn attempt_step(&mut self, dt: f64, integ: Integrator) -> bool {
         let nn = self.circuit.num_nodes;
         let nb = self.circuit.num_branches();
@@ -516,6 +646,20 @@ impl CircuitEnv {
             // and lets us update `nl_state[id]` in the same pass.
             for id in 0..self.circuit.devices.len() {
                 let dev = self.circuit.devices[id];
+                if let Device::Power(p) = dev {
+                    p.stamp(
+                        &mut a,
+                        &mut rhs,
+                        m,
+                        &guess,
+                        &self.power[id],
+                        self.mech_omega[id],
+                        self.mech_theta[id],
+                        dt,
+                        integ,
+                    );
+                    continue;
+                }
                 // Trapezoidal companions for C and L (Nagel, SPICE2, §4):
                 //   C: i_n = (2C/dt)(v_n − v_{n−1}) − i_{n−1}
                 //   L: i_n = (dt/2L)(v_n + v_{n−1}) + i_{n−1}
@@ -561,6 +705,12 @@ impl CircuitEnv {
 
             let mut next = vec![0.0; nn];
             next[1..nn].copy_from_slice(&solution[..(nn - 1)]);
+
+            // A NaN or infinity must stop here: `f64::max` discards NaN, so the
+            // convergence test below would read a NaN iterate as delta = 0.
+            if !solution.iter().all(|x| x.is_finite()) {
+                break; // keep previous guess (not converged)
+            }
 
             // Convergence: largest node-voltage change between Newton iterations.
             let mut delta = 0.0f64;
@@ -626,6 +776,20 @@ impl CircuitEnv {
                     self.mech_omega[id] = omega_new;
                     self.ind_i[id] = i_m;
                 }
+                Device::Power(p) => {
+                    let (st, omega, theta) = p.commit(
+                        &self.node_v,
+                        &self.power[id],
+                        self.mech_omega[id],
+                        self.mech_theta[id],
+                        dt,
+                        integ,
+                    );
+                    self.power[id] = st;
+                    self.dev_i[id] = st.i[0];
+                    self.mech_omega[id] = omega;
+                    self.mech_theta[id] = theta;
+                }
                 _ => {
                     if !dev.needs_branch() {
                         self.dev_i[id] = dev.current(&self.node_v);
@@ -647,6 +811,8 @@ impl CircuitEnv {
             device_currents: self.dev_i.clone(),
             rotor_angles: self.mech_theta.clone(),
             rotor_speeds: self.mech_omega.clone(),
+            converged: self.last_converged,
+            failed_steps: self.failed_steps,
         }
     }
 }

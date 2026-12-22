@@ -1,0 +1,15 @@
+* 12 V step across a saturating 10 uH inductor through 0.2 ohm
+V1 s 0 PWL(0 0 1n 12)
+R1 s a 0.2
+L1 a b L='2u + 8u/(1 + (i(Vm)/1.4)^2)'
+Vm b 0 0
+.options reltol=1e-6 abstol=1e-9
+.control
+tran 1n 6u 0 1n uic
+meas tran i1 find i(Vm) at=1u
+meas tran i2 find i(Vm) at=2u
+meas tran i4 find i(Vm) at=4u
+meas tran i6 find i(Vm) at=6u
+quit
+.endc
+.end

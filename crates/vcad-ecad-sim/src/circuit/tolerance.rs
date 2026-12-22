@@ -314,6 +314,7 @@ fn contributor_name(circuit: &Circuit, id: usize) -> String {
         Device::ISource { .. } => "I",
         Device::Diode { .. } => "D",
         Device::Motor { .. } => "M",
+        Device::Power(_) => "P",
         Device::Mosfet { .. } => "Q",
         Device::Bjt { .. } => "Q",
     };
@@ -347,6 +348,7 @@ fn validate_tolerances(
             dev,
             Device::Diode { .. }
                 | Device::Motor { .. }
+                | Device::Power(_)
                 | Device::Mosfet { .. }
                 | Device::Bjt { .. }
         ) || dev.primary() == 0.0

@@ -343,6 +343,9 @@ pub enum Device {
         e: usize,
         model: BjtModel,
     },
+    /// A power-stage device (bias-dependent, saturating, clamping, switching,
+    /// or a three-phase machine). Transient analysis only.
+    Power(super::power::PowerDevice),
 }
 
 /// Add `v` at MNA position (`row`, `col`) in node-id space (ground skipped).
@@ -498,6 +501,16 @@ impl Device {
             | Device::Motor { p, n, .. } => (p, n),
             Device::Mosfet { d, s, .. } => (d, s),
             Device::Bjt { c, e, .. } => (c, e),
+            Device::Power(d) => d.terminals(),
+        }
+    }
+
+    /// Name of the device kind if only the transient solver supports it.
+    pub(crate) fn transient_only(&self) -> Option<&'static str> {
+        match self {
+            Device::Motor { .. } => Some("Motor"),
+            Device::Power(_) => Some("Power"),
+            _ => None,
         }
     }
 
@@ -637,6 +650,9 @@ impl Device {
                 stamp_bjt(a, rhs, m, c, b, e, &model, &mut nl, guess);
                 Some(nl)
             }
+            // Needs the integrator and its own history: stamped by the
+            // transient loop, never through here.
+            Device::Power(_) => unreachable!("stamped by CircuitEnv"),
         }
     }
 
@@ -670,6 +686,11 @@ impl Device {
             Device::VSource { v, .. } => v,
             Device::ISource { i, .. } => i,
             Device::Diode { .. } | Device::Mosfet { .. } | Device::Bjt { .. } => 0.0,
+            Device::Power(super::power::PowerDevice::Pmsm { model, .. }) => model.load,
+            Device::Power(super::power::PowerDevice::Switch { model, .. }) => {
+                f64::from(u8::from(model.on))
+            }
+            Device::Power(_) => 0.0,
             Device::Motor { params, .. } => params.load,
         }
     }
@@ -683,6 +704,11 @@ impl Device {
             Device::VSource { v, .. } => *v = value,
             Device::ISource { i, .. } => *i = value,
             Device::Diode { .. } | Device::Mosfet { .. } | Device::Bjt { .. } => {}
+            Device::Power(super::power::PowerDevice::Pmsm { model, .. }) => model.load = value,
+            Device::Power(super::power::PowerDevice::Switch { model, .. }) => {
+                model.on = value > 0.5;
+            }
+            Device::Power(_) => {}
             Device::Motor { params, .. } => params.load = value,
         }
     }

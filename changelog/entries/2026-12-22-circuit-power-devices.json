@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-22-circuit-power-devices",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "feat",
+  "title": "Circuit sim: power-stage devices, no silent failures",
+  "summary": "Transient circuits gain DC-biased MLCCs, saturating inductors, TVS clamps, MOSFET switches and a 3-phase PM motor, and a step whose solve fails is now reported instead of passing silently.",
+  "features": ["ecad", "simulation", "circuit"],
+  "mcpTools": []
+}

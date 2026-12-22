@@ -1,0 +1,15 @@
+* 54 V hard-plugged through 1.5 uH + 50 mOhm into a bias-dependent 90 uF bank
+V1 s 0 PWL(0 0 1n 54)
+R1 s a 0.05
+L1 a b 1.5u
+C1 b 0 Q='20u*v(b) + 70u*25*atan(v(b)/25)'
+.options reltol=1e-6 abstol=1e-9 method=trap
+.control
+tran 5n 60u 0 5n uic
+meas tran vpk max v(b)
+meas tran tpk when v(b)=vpk
+let il = i(L1)
+meas tran ipk max il
+quit
+.endc
+.end
