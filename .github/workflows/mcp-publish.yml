@@ -12,7 +12,10 @@ name: Publish @vcad/mcp to npm
 #
 # Versioning: <package.json base>-main.<run_number>, published to the
 # `latest` dist-tag — npx -y always resolves to the newest main build.
-# Requires the NPM_TOKEN secret (npm automation token for @vcad).
+#
+# No npm token: npm trusts this workflow file in this repo (npmjs.com,
+# @vcad/mcp, Settings, Trusted Publisher). Renaming the file or the repo breaks
+# the publish until the trusted publisher is set up again.
 on:
   push:
     branches: [main]
@@ -32,14 +35,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-          registry-url: "https://registry.npmjs.org"
       - name: Install
         run: npm ci
       - name: Build server packages (checked-in kernel WASM)
@@ -57,12 +59,38 @@ jobs:
           export VCAD_NPM_VERSION="${BASE}-main.${{ github.run_number }}"
           echo "Publishing @vcad/mcp@${VCAD_NPM_VERSION}"
           node packages/mcp/scripts/build-npm.mjs
-      - name: Smoke test bundle
-        # The bundle must boot, init the kernel from its co-located WASM, and
-        # answer an MCP initialize over stdio before it may publish.
+      - name: Pack
         run: |
-          node scripts/mcp-npm-smoke.mjs packages/mcp/npm-dist/index.mjs
+          mkdir -p "$RUNNER_TEMP/pack"
+          npm pack ./packages/mcp/npm-dist --pack-destination "$RUNNER_TEMP/pack"
+          tar -xzf "$RUNNER_TEMP"/pack/*.tgz -C "$RUNNER_TEMP/pack"
+      - name: Smoke test bundle
+        # The packed bundle must boot, init the kernel from its co-located WASM,
+        # and answer an MCP initialize over stdio before it may publish.
+        run: |
+          node scripts/mcp-npm-smoke.mjs "$RUNNER_TEMP/pack/package/index.mjs"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/pack/*.tgz
+          if-no-files-found: error
+
+  # Separate from the build, so that no dependency's install script runs in the
+  # job that is allowed to publish.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # npm trusted publishing
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+      - uses: actions/setup-node@v6
+        with:
+          # Trusted publishing needs npm 11.5.1 or later, which Node 24 ships.
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
       - name: Publish
-        run: npm publish ./packages/mcp/npm-dist --access public --tag latest
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish ./*.tgz --access public --tag latest

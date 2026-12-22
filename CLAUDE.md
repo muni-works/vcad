@@ -105,7 +105,8 @@ on every main merge touching `packages/**` or `lib/**`, versioned
 `<base>-main.<run>` on the `latest` dist-tag. The kernel structurally cannot
 lag the server: they ship in the same immutable tarball, smoke-tested
 (`scripts/mcp-npm-smoke.mjs` — boot + WASM init + initialize handshake)
-before publish. Needs the `NPM_TOKEN` repo secret.
+before publish. No npm token: npm trusts that workflow file (Trusted Publisher in
+the package's settings on npmjs.com), so don't rename it.
 
 **Contributor mode — self-validating launcher, for sessions hacking on the
 server itself (runs the branch under your feet):**
