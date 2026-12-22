@@ -1435,7 +1435,32 @@ fn parse_zone(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Vec<Zone> {
 fn parse_zone_on(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Zone> {
     let net = read_net_str(node, ctx.net_map);
     let layer = PcbLayer::FCu; // placeholder; parse_zone stamps each real layer
-    let clearance_val = child_f64(node, "min_thickness").unwrap_or(0.2);
+
+    // `(connect_pads [yes|no|thru_hole_only] (clearance X))`: the pad
+    // connection style and the zone's clearance (what `kicad_write` emits).
+    // Older files without it fall back to min_thickness, as before.
+    let connect = node.find("connect_pads");
+    let clearance_val = connect
+        .and_then(|c| child_f64(c, "clearance"))
+        .or_else(|| child_f64(node, "min_thickness"))
+        .unwrap_or(0.2);
+    let style = connect
+        .and_then(|c| c.children())
+        .and_then(|c| c.get(1))
+        .and_then(|v| v.as_str());
+    // No keyword is KiCad's default, thermal relief for every pad.
+    // `thru_hole_only` relieves through-hole pads and connects SMD pads
+    // solidly; vcad's zone has one style for all pads, so it imports as
+    // Relief and SMD pads get spokes where KiCad joins them solidly.
+    let thermal_relief = match style {
+        Some("yes") => ThermalReliefStyle::Direct,
+        Some("no") => ThermalReliefStyle::None,
+        _ => ThermalReliefStyle::Relief,
+    };
+    let fill = node.find("fill");
+    let thermal_gap = fill.and_then(|f| child_f64(f, "thermal_gap"));
+    let thermal_spoke_width = fill.and_then(|f| child_f64(f, "thermal_bridge_width"));
+    let priority = child_f64(node, "priority").map_or(0, |p| p.max(0.0) as u32);
 
     // Parse polygon outline
     let mut outline = Vec::new();
@@ -1466,10 +1491,10 @@ fn parse_zone_on(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Zone> {
         clearance: clearance_val,
         min_area: 0.0,
         fill_type: ZoneFillType::Solid,
-        thermal_relief: ThermalReliefStyle::Relief,
-        thermal_gap: None,
-        thermal_spoke_width: None,
-        priority: 0,
+        thermal_relief,
+        thermal_gap,
+        thermal_spoke_width,
+        priority,
     })
 }
 
@@ -1607,6 +1632,53 @@ mod tests {
         assert_eq!(layers, vec![PcbLayer::FCu, PcbLayer::BCu, PcbLayer::In1Cu]);
         assert!(pcb.zones.iter().all(|z| z.net == "GND"));
         assert!(warnings.iter().any(|w| w.contains("keepout")));
+    }
+
+    /// A zone's priority, pad connection, clearance and thermal settings
+    /// come through (they decide how the pours fill against each other).
+    #[test]
+    fn zone_priority_connection_and_thermals_import() {
+        let input = FOUR_LAYER_THT.replace(
+            "  (segment (start 10 10)",
+            r#"  (zone (net 2) (net_name "GND") (layer "F.Cu") (priority 3)
+    (connect_pads yes (clearance 0.3)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.4) (thermal_bridge_width 0.6))
+    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 20) (xy 0 20))))
+  (zone (net 2) (net_name "GND") (layer "B.Cu")
+    (connect_pads (clearance 0.2)) (min_thickness 0.25)
+    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 20) (xy 0 20))))
+  (zone (net 2) (net_name "GND") (layer "In1.Cu")
+    (connect_pads no (clearance 0.5)) (min_thickness 0.25)
+    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 20) (xy 0 20))))
+  (zone (net 2) (net_name "GND") (layer "In2.Cu")
+    (connect_pads thru_hole_only (clearance 0.35)) (min_thickness 0.25)
+    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 20) (xy 0 20))))
+  (zone (net 1) (net_name "SIG") (layer "F.Cu")
+    (min_thickness 0.25)
+    (polygon (pts (xy 0 0) (xy 5 0) (xy 5 5) (xy 0 5))))
+  (segment (start 10 10)"#,
+        );
+        let pcb = parse_kicad_pcb(&input).unwrap();
+        assert_eq!(pcb.zones.len(), 5);
+        let (a, b) = (&pcb.zones[0], &pcb.zones[1]);
+        assert_eq!(a.priority, 3);
+        assert_eq!(a.thermal_relief, ThermalReliefStyle::Direct);
+        assert!((a.clearance - 0.3).abs() < 1e-9);
+        assert_eq!(a.thermal_gap, Some(0.4));
+        assert_eq!(a.thermal_spoke_width, Some(0.6));
+        assert_eq!(b.priority, 0);
+        assert_eq!(b.thermal_relief, ThermalReliefStyle::Relief);
+        assert!((b.clearance - 0.2).abs() < 1e-9);
+        let (c, d, e) = (&pcb.zones[2], &pcb.zones[3], &pcb.zones[4]);
+        assert_eq!(c.thermal_relief, ThermalReliefStyle::None);
+        assert!((c.clearance - 0.5).abs() < 1e-9);
+        // no per-pad-type style in vcad: through-hole-only relief imports as Relief
+        assert_eq!(d.thermal_relief, ThermalReliefStyle::Relief);
+        assert!((d.clearance - 0.35).abs() < 1e-9);
+        // no connect_pads at all: clearance falls back to min_thickness
+        assert_eq!(e.thermal_relief, ThermalReliefStyle::Relief);
+        assert!((e.clearance - 0.25).abs() < 1e-9);
+        assert_eq!(e.thermal_gap, None);
     }
 
     #[test]
