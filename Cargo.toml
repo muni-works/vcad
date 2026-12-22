@@ -444,9 +444,11 @@ objc = { path = "third_party/objc" }
 # `ResidentScene::write_geometry`, the partial slab write a posed instanced
 # scene uploads through (muni-works/kosm#43), and the studio look's shadow
 # catcher, AgX and straight alpha (muni-works/kosm#44), and its floor bounce,
-# bevel/grain finish, primary-hit buffers and outlier cap (muni-works/kosm#45). Pinned by rev so a
-# fresh clone builds; drop this when kosm-render 0.2.x/0.3 is published.
-kosm-render = { git = "https://github.com/ecto/kosm", rev = "e6f1dc3bde7cd6e2123062c9609ea24164d48d0a" }
+# bevel/grain finish, primary-hit buffers and outlier cap (muni-works/kosm#45),
+# and the blue-noise mask as a texture so NVIDIA's Vulkan driver builds the
+# tracer (muni-works/kosm#46). Pinned by rev so a fresh clone builds; drop
+# this when kosm-render 0.2.x/0.3 is published.
+kosm-render = { git = "https://github.com/ecto/kosm", rev = "734e08750a41fe892c3cf389bf04335f5d219404" }
 # loon-lang 0.7.0 on crates.io is published from this rev; the patch keeps
 # local checkouts and CI on exactly that source.
 loon-lang = { git = "https://github.com/ecto/loon", rev = "7b78f05e65900dfe21d93e9cc315dd261d099013" }
