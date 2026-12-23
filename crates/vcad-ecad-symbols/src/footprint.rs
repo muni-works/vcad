@@ -2482,6 +2482,16 @@ pub(crate) fn built_in(
     base: &str,
     pin_count: u32,
 ) -> Option<(FootprintTemplate, Option<String>, &'static str)> {
+    let (mut template, exposed_pad, family) = with_pads(base, pin_count)?;
+    keep_silk_off_pads(&mut template);
+    Some((template, exposed_pad, family))
+}
+
+/// [`built_in`], with its body outline still running across the pads.
+fn with_pads(
+    base: &str,
+    pin_count: u32,
+) -> Option<(FootprintTemplate, Option<String>, &'static str)> {
     let (mut template, family) = match_family(base, pin_count)?;
     to_board(&mut template, family);
     let Ok(part) = part(base, family, pin_count) else {
@@ -2502,6 +2512,120 @@ pub(crate) fn built_in(
         part.exposed.map(|_| part.exposed_number()),
         family,
     ))
+}
+
+/// Gap in mm between silkscreen and a pad. Ink on a pad keeps solder off it.
+const SILK_TO_PAD: f64 = 0.2;
+
+/// Leave the silkscreen lines out over the pads and [`SILK_TO_PAD`] around them.
+/// A piece shorter than that gap is dropped.
+fn keep_silk_off_pads(t: &mut FootprintTemplate) {
+    let pads = &t.pads;
+    t.graphics = std::mem::take(&mut t.graphics)
+        .into_iter()
+        .flat_map(|g| match g {
+            FootprintGraphic::Line {
+                start,
+                end,
+                width,
+                layer: layer @ PcbLayer::FSilkS,
+            } => {
+                let len = (end.x - start.x).hypot(end.y - start.y);
+                let at = |u: f64| {
+                    Vec2::new(
+                        start.x + u * (end.x - start.x),
+                        start.y + u * (end.y - start.y),
+                    )
+                };
+                let mut covered: Vec<(f64, f64)> = pads
+                    .iter()
+                    .filter_map(|p| covered_part(p, start, end, SILK_TO_PAD + width / 2.0))
+                    .collect();
+                covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+                covered.push((1.0, 1.0));
+                let mut from = 0.0_f64;
+                let mut left = Vec::new();
+                for (a, b) in covered {
+                    if (a - from) * len > SILK_TO_PAD {
+                        left.push(FootprintGraphic::Line {
+                            start: at(from),
+                            end: at(a),
+                            width,
+                            layer,
+                        });
+                    }
+                    from = from.max(b);
+                }
+                left
+            }
+            FootprintGraphic::Circle {
+                center,
+                radius,
+                width,
+                layer: layer @ PcbLayer::FSilkS,
+            } if radius < 0.5 => vec![FootprintGraphic::Circle {
+                center: beside_pads(pads, center, radius + width / 2.0 + SILK_TO_PAD),
+                radius,
+                width,
+                layer,
+            }],
+            other => vec![other],
+        })
+        .collect();
+}
+
+/// A pin 1 dot's centre, moved away from the part's middle, the shorter way, until
+/// it is `gap` from the pad it was on.
+fn beside_pads(pads: &[Pad], center: Vec2, gap: f64) -> Vec2 {
+    let mut c = center;
+    for p in pads {
+        let (x0, y0, x1, y1) = pad_extent(p);
+        let (x0, y0, x1, y1) = (x0 - gap, y0 - gap, x1 + gap, y1 + gap);
+        if c.x <= x0 || c.x >= x1 || c.y <= y0 || c.y >= y1 {
+            continue;
+        }
+        let x = if p.position.x < 0.0 { x0 } else { x1 };
+        let y = if p.position.y < 0.0 { y0 } else { y1 };
+        if (x - c.x).abs() < (y - c.y).abs() {
+            c.x = x;
+        } else {
+            c.y = y;
+        }
+    }
+    c
+}
+
+/// The part of the line from `a` to `b` that lies over a pad grown by `gap`,
+/// as fractions of its length.
+fn covered_part(pad: &Pad, a: Vec2, b: Vec2, gap: f64) -> Option<(f64, f64)> {
+    let (w, h) = match &pad.shape {
+        PadShape::Rect { width, height }
+        | PadShape::Oval { width, height }
+        | PadShape::RoundRect { width, height, .. } => (*width, *height),
+        PadShape::Circle { diameter } => (*diameter, *diameter),
+        PadShape::Custom { vertices } => vertices.iter().fold((0.0_f64, 0.0_f64), |(w, h), v| {
+            (w.max(2.0 * v.x.abs()), h.max(2.0 * v.y.abs()))
+        }),
+    };
+    let (sin, cos) = pad.rotation.to_radians().sin_cos();
+    let local = |p: Vec2| {
+        let (x, y) = (p.x - pad.position.x, p.y - pad.position.y);
+        (x * cos + y * sin, y * cos - x * sin)
+    };
+    let ((ax, ay), (bx, by)) = (local(a), local(b));
+    let (mut from, mut to) = (0.0_f64, 1.0_f64);
+    for (p, d, half) in [(ax, bx - ax, w / 2.0 + gap), (ay, by - ay, h / 2.0 + gap)] {
+        if d.abs() < 1e-12 {
+            if p.abs() >= half {
+                return None;
+            }
+        } else {
+            let (u, v) = ((-half - p) / d, (half - p) / d);
+            from = from.max(u.min(v));
+            to = to.min(u.max(v));
+        }
+    }
+    (from < to).then_some((from, to))
 }
 
 /// Widen a drawn courtyard until it holds every pad.
@@ -3900,5 +4024,81 @@ mod tests {
             .iter()
             .all(|q| close(q.position.y, 3.94) && close(size(q).0, 1.02)));
         assert!(matches!(pads_of(&t, "1")[0].shape, PadShape::Rect { .. }));
+    }
+
+    /// Every silkscreen stroke keeps its gap to every pad, and the USB-C
+    /// receptacle still has the free part of its outline.
+    #[test]
+    fn silkscreen_stays_off_the_pads() {
+        let names = [
+            (
+                "USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal",
+                16,
+            ),
+            ("Package_SO:SOIC-8_3.9x4.9mm_P1.27mm", 8),
+            ("Package_SO:TSSOP-16_4.4x5mm_P0.65mm", 16),
+            ("Package_QFP:LQFP-48_7x7mm_P0.5mm", 48),
+            ("Package_DFN_QFN:QFN-32-1EP_5x5mm_P0.5mm_EP3.1x3.1mm", 33),
+            ("Package_DIP:DIP-8_W7.62mm", 8),
+            ("Package_TO_SOT_SMD:SOT-23", 3),
+            ("Package_TO_SOT_SMD:SOT-23-6", 6),
+            ("Package_TO_SOT_SMD:SOT-363_SC-70-6", 6),
+            ("Package_TO_SOT_SMD:SOT-223-3_TabPin2", 4),
+            ("JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical", 4),
+            ("JST_XH_B4B-XH-A_1x04_P2.50mm_Vertical", 4),
+            ("JST_XH_S5B-XH-A_1x05_P2.50mm_Horizontal", 5),
+            ("PinHeader_2x05_P2.54mm_Vertical", 10),
+            ("Diode_SMD:D_SOD-123", 2),
+            ("Resistor_SMD:R_0402_1005Metric", 2),
+        ];
+        let mut over = Vec::new();
+        for (name, pins) in names {
+            let t = resolve_footprint(name, pins).template.unwrap();
+            for g in &t.graphics {
+                let (strokes, width) = match g {
+                    FootprintGraphic::Line {
+                        start,
+                        end,
+                        width,
+                        layer: PcbLayer::FSilkS,
+                    } => (vec![(*start, *end)], *width),
+                    FootprintGraphic::Circle {
+                        center,
+                        radius,
+                        width,
+                        layer: PcbLayer::FSilkS,
+                    } => {
+                        let at = |i: usize| {
+                            let (s, c) = (i as f64 * std::f64::consts::PI / 18.0).sin_cos();
+                            Vec2::new(center.x + radius * c, center.y + radius * s)
+                        };
+                        ((0..36).map(|i| (at(i), at(i + 1))).collect(), *width)
+                    }
+                    _ => continue,
+                };
+                for p in &t.pads {
+                    if strokes
+                        .iter()
+                        .any(|(a, b)| covered_part(p, *a, *b, width / 2.0 + 1e-9).is_some())
+                    {
+                        over.push(format!("{name}: pad {} under {g:?}", p.number));
+                    }
+                }
+            }
+        }
+        assert!(over.is_empty(), "{}", over.join("\n"));
+
+        let usb = resolve_footprint(names[0].0, 16).template.unwrap();
+        let outline: f64 = usb
+            .graphics
+            .iter()
+            .map(|g| match g {
+                FootprintGraphic::Line { start, end, .. } => {
+                    (end.x - start.x).hypot(end.y - start.y)
+                }
+                _ => 0.0,
+            })
+            .sum();
+        assert!(outline > 10.0, "only {outline} mm of outline left");
     }
 }
