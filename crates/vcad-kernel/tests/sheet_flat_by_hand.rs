@@ -11,6 +11,7 @@ use vcad_kernel::vcad_kernel_sheet::{
     edge_flange::EdgeFlangeParams, BendDirection, BendRow, BendTable, DrawingPose, FlangePosition,
     SheetMetalModel, FOLD_CHECK_TOL_MM,
 };
+use vcad_kernel::Solid;
 
 /// Thickness, inside radius, K-factor.
 const SHEETS: [(f64, f64, f64); 7] = [
@@ -454,4 +455,71 @@ fn a_jog_is_an_error() {
     let out: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert!(out["error"].as_str().unwrap().contains("jogs are refused"));
     assert_eq!(out["dxf"], "");
+}
+
+fn block(lo: [f64; 3], hi: [f64; 3]) -> Solid {
+    Solid::cube(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]).translate(lo[0], lo[1], lo[2])
+}
+
+/// Flattens a solid; the flat's size, or why there is none.
+fn flatten(solid: &Solid) -> Result<[f64; 2], String> {
+    let mesh = solid.to_mesh(64);
+    let positions: Vec<f64> = mesh.vertices.iter().map(|&x| f64::from(x)).collect();
+    let request = serde_json::json!({
+        "positions": positions, "indices": mesh.indices, "manualK": 0.44,
+    });
+    let out: serde_json::Value =
+        serde_json::from_str(&flatten_solid_to_sheet_metal(&request.to_string())).unwrap();
+    match out["error"].as_str() {
+        Some(why) => {
+            assert_eq!(out["dxf"], "", "no DXF beside an error");
+            Err(why.into())
+        }
+        None => {
+            let cuts = polylines(out["dxf"].as_str().unwrap());
+            Ok([size(&cuts[0], 0), size(&cuts[0], 1)])
+        }
+    }
+}
+
+#[test]
+fn solids_with_no_right_flat_are_refused() {
+    // A plain L of 4 mm sheet, inside radius 4, legs 60 and 40, 50 wide, with
+    // the flange's thickness and width beside the bend to choose.
+    let round = |r: f64| Solid::cylinder(r, 60.0, 64).translate(8.0, 8.0, -5.0);
+    let bend = |lo: f64, hi: f64| {
+        round(8.0)
+            .difference(&round(4.0))
+            .intersection(&block([0.0, 0.0, lo], [8.0, 8.0, hi]))
+    };
+    let base = block([8.0, 0.0, 0.0], [60.0, 4.0, 50.0]);
+    let flange = |thick: f64| block([0.0, 8.0, 0.0], [thick, 40.0, 50.0]);
+    let l = |thick: f64| base.union(&flange(thick)).union(&bend(0.0, 50.0));
+
+    // By hand: 52 + 32 + 90 degrees x (4 + 0.44 x 4).
+    let mut is = flatten(&l(4.0)).unwrap();
+    is.sort_by(f64::total_cmp);
+    assert!((is[0] - 50.0).abs() < 0.01, "{is:?}");
+    assert!((is[1] - 93.048).abs() < 0.01, "{is:?}");
+
+    let why = flatten(&l(5.0)).expect_err("flange thicker than the base");
+    println!("unequal thickness: {why}");
+
+    let drill = Solid::cylinder(3.0, 20.0, 48)
+        .rotate(0.0, 90.0, 0.0)
+        .translate(-5.0, 6.0, 25.0);
+    let why = flatten(&l(4.0).difference(&drill)).expect_err("hole in the bend");
+    println!("hole in the bend: {why}");
+
+    // The bend is 12 wide in the middle. Beside it and two notches the flange
+    // runs on 3 mm past the bend line, where the flat has no room for it.
+    let past = block([8.0, 0.0, 19.0], [60.0, 4.0, 31.0])
+        .union(&block([14.0, 0.0, 0.0], [60.0, 4.0, 50.0]))
+        .union(&bend(19.0, 31.0))
+        .union(&block([0.0, 7.9, 19.0], [4.0, 14.0, 31.0]))
+        .union(&block([0.0, 10.0, 0.0], [4.0, 40.0, 50.0]))
+        .union(&block([0.0, 5.0, 0.0], [4.0, 14.0, 17.5]))
+        .union(&block([0.0, 5.0, 32.5], [4.0, 14.0, 50.0]));
+    let why = flatten(&past).expect_err("flange past the bend line");
+    println!("past the bend line: {why}");
 }
