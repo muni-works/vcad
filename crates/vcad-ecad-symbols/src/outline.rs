@@ -91,6 +91,10 @@ pub(crate) enum Missing {
     InName(&'static str),
     /// vcad's built-in pads are of another kind than the part's.
     Unlike(&'static str),
+    /// vcad numbers the pads another way than the datasheet and KiCad; this is how.
+    Numbers(&'static str),
+    /// The drawing doesn't say which pad is + and which is −.
+    Polarity,
 }
 
 // ---------------------------------------------------------------------------
@@ -463,10 +467,17 @@ pub(crate) fn part(base: &str, family: &str, pins: u32) -> Result<Part, Missing>
         "DIP" => dip(&name),
         "PinHeader" => header(&name),
         "Electrolytic" => radial(&name),
-        // Molex SD-43045-006 rev G4: these solder to the surface.
+        // Molex SD-43045-006 rev G4: these solder to the surface. The sheets of
+        // 43045-xx00 (SD-43045-001) and -xx12 (SD-43045-005) weren't at hand; for
+        // those SD-43045-010 rev G3 and KiCad's library agree with `microfit_dual`.
         "Micro-Fit" if matches!(micro_fit(base), Some((_, "15" | "16" | "17"))) => {
             Err(Missing::Unlike("a surface-mounted part, and gets holes"))
         }
+        // Infineon and KiCad: 1–3 source, 4 gate, 5–8 drain.
+        "PowerSON8" => Err(Missing::Numbers("1 gate, 2 source, 3 drain")),
+        // Vishay and KiCad: 1 and 2 anode, 3 cathode.
+        "TO-277A" => Err(Missing::Numbers("1 cathode, 2 anode")),
+        "AMASS-LCB" => Err(Missing::Polarity),
         _ => Err(Missing::Drawing),
     }
 }

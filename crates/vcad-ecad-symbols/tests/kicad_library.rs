@@ -150,9 +150,9 @@ fn built_in_footprints_match_kicads() {
                 kicad_stops.push(format!("{family}: {why}"));
             }
             flip_footprint_y(&mut kicad, &mut []);
-            // These number their pads by terminal: 1 = gate, 2 = source, 3 = drain.
-            let by_terminal = ["TOLL", "PowerSON8", "TO-277A"].contains(&family.as_str());
-            if !by_terminal && !same_places(&t.pads, &kicad) {
+            // Same numbers in KiCad, but shapes with fingers that boxes can't compare.
+            let fingers = family == "TOLL";
+            if !fingers && !same_places(&t.pads, &kicad) {
                 row[3] += 1;
                 elsewhere.push(format!("{family}: {name}"));
             }

@@ -183,8 +183,8 @@ fn check(name: &str, pads: &[Pad]) -> Option<(String, FaultKind)> {
 
 fn no_part(why: Missing) -> (String, FaultKind) {
     let kind = match why {
-        Missing::Unlike(_) => FaultKind::Wrong,
-        Missing::Drawing | Missing::InName(_) => FaultKind::Unchecked,
+        Missing::Unlike(_) | Missing::Numbers(_) => FaultKind::Wrong,
+        Missing::Drawing | Missing::InName(_) | Missing::Polarity => FaultKind::Unchecked,
     };
     let text = match why {
         Missing::Drawing => format!(
@@ -198,6 +198,15 @@ fn no_part(why: Missing) -> (String, FaultKind) {
         Missing::Unlike(what) => format!(
             "this is {what} in the built-in footprint. Take the pads from the part's datasheet \
              and {OWN_PADS}."
+        ),
+        Missing::Numbers(how) => format!(
+            "its built-in pads are numbered {how}, not as in the datasheet and in KiCad. A pin can \
+             end up on another pin's pad. Take the pads with their numbers from the part's \
+             datasheet and {OWN_PADS}."
+        ),
+        Missing::Polarity => format!(
+            "the maker's drawing doesn't say which pad is + and which is −, so vcad can't either. \
+             Look at the marks on the part and {OWN_PADS}."
         ),
     };
     (text, kind)
@@ -337,9 +346,8 @@ fn from_maker(base: &str, family: &str) -> bool {
     match family {
         // Nichicon's own pads are 0.1 mm further in than the ones here.
         "CP_Elec" => base != "CP_Elec_6.3x5.4_Nichicon",
-        "SMD-Inductor" | "LGA-IMU" | "TI-DGX" | "PowerSON8" | "AMASS-LCB" => true,
+        "SMD-Inductor" | "LGA-IMU" | "TI-DGX" => true,
         "TOLL" => !["HSOF-8-2", "HSOF-8-3"].iter().any(|v| base.contains(v)),
-        "TO-277A" => !base.contains("TO-277B"),
         // 43045-xx00…02 lie flat, 43045-xx12…14 stand up; both have holes. The
         // other versions have clips, lugs or surface-mounted leads.
         "Micro-Fit" => outline::micro_fit(base).is_some_and(|(pins, version)| {
@@ -916,6 +924,18 @@ mod tests {
             ("CP_Radial_D10.0mm_P5.00mm_P7.50mm", 2, "package drawing"),
             ("CP_Elec_6.3x5.4_Nichicon", 2, "package drawing"),
             (
+                "Infineon_PG-TDSON-8",
+                3,
+                "numbered 1 gate, 2 source, 3 drain",
+            ),
+            (
+                "Infineon_PG-TSDSON-8",
+                3,
+                "numbered 1 gate, 2 source, 3 drain",
+            ),
+            ("TO-277A", 2, "numbered 1 cathode, 2 anode"),
+            ("AMASS_LCB30PB-M", 2, "which pad is +"),
+            (
                 "Molex_Micro-Fit_3.0_43045-0615_2x03_P3.00mm_Vertical",
                 6,
                 "surface-mounted",
@@ -936,6 +956,7 @@ mod tests {
             assert!(found[0].blocks, "{name}");
             let (kind, start) = match says {
                 "surface-mounted" => (FaultKind::Wrong, "wrong pads: "),
+                _ if says.starts_with("numbered") => (FaultKind::Wrong, "wrong pads: "),
                 _ => (FaultKind::Unchecked, "not checked yet: "),
             };
             assert_eq!(found[0].kind, kind, "{name}");
