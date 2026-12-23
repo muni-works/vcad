@@ -559,6 +559,10 @@ describe("a USB-C receptacle with its own name", () => {
     const shell = pads.filter((p) => p.number === "SH");
     expect(shell.map((p) => [p.net, p.drill?.oval])).toEqual(Array(4).fill(["GND", true]));
     expect(pads.find((p) => p.number === "B9")!.net).toBe("VBUS");
+    // The guide pegs' holes go through the whole board, and get no solder paste.
+    expect(pads.filter((p) => p.padType === "NPTH").map((p) => p.layers)).toEqual(
+      Array(2).fill(["FCu", "BCu", "FMask", "BMask"]),
+    );
     expect(await faults(id)).toEqual([0, 0]);
     expectSame(await written(await kicad(id)), board(id), (v) => 30 - v);
   });

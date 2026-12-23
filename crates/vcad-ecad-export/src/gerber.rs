@@ -452,6 +452,24 @@ struct AbsolutePad {
     geom: AbsolutePadGeom,
 }
 
+/// An unplated hole with no copper round it, like a connector's guide peg. The
+/// board lists it on the copper layers so tracks keep away; the hole itself takes
+/// away everything a flash of its size would leave.
+fn is_bare_hole(pad: &Pad) -> bool {
+    let (PadType::NPTH, Some(drill)) = (&pad.pad_type, &pad.drill) else {
+        return false;
+    };
+    let hole = (drill.diameter, drill.oval_height.unwrap_or(drill.diameter));
+    let (w, h) = match pad.shape {
+        PadShape::Circle { diameter } => (diameter, diameter),
+        PadShape::Rect { width, height }
+        | PadShape::Oval { width, height }
+        | PadShape::RoundRect { width, height, .. } => (width, height),
+        PadShape::Custom { .. } => return false,
+    };
+    w <= hole.0 + 1e-9 && h <= hole.1 + 1e-9
+}
+
 fn resolve_pads_on_layer(footprint: &Footprint, layer: PcbLayer) -> Vec<AbsolutePad> {
     let cos_r = footprint.rotation.to_radians().cos();
     let sin_r = footprint.rotation.to_radians().sin();
@@ -459,7 +477,7 @@ fn resolve_pads_on_layer(footprint: &Footprint, layer: PcbLayer) -> Vec<Absolute
     footprint
         .pads
         .iter()
-        .filter(|pad| pad.layers.contains(&layer))
+        .filter(|pad| pad.layers.contains(&layer) && !(layer.is_copper() && is_bare_hole(pad)))
         .map(|pad| {
             // Rotate pad position by footprint rotation.
             let lx = pad.position.x * cos_r - pad.position.y * sin_r;
@@ -1250,6 +1268,33 @@ mod tests {
         fp.pads[0].shape = shape;
         fp.pads[0].rotation = pad_rot;
         pcb
+    }
+
+    /// A guide peg's hole gets no copper flash, but keeps its mask opening. An
+    /// unplated hole with copper round it keeps its copper.
+    #[test]
+    fn bare_unplated_holes_get_no_copper() {
+        for (diameter, copper) in [(0.65, 0), (1.2, 1)] {
+            let mut pcb = rotated_pad_pcb(0.0, 0.0, PadShape::Circle { diameter });
+            pcb.traces.clear();
+            pcb.vias.clear();
+            pcb.zones.clear();
+            let pad = &mut pcb.footprints[0].pads[0];
+            pad.pad_type = PadType::NPTH;
+            pad.drill = Some(DrillSpec {
+                diameter: 0.65,
+                oval: false,
+                oval_height: None,
+            });
+            pad.layers = vec![PcbLayer::FCu, PcbLayer::FMask];
+            let flashes = |layer| {
+                let mut buf = Vec::new();
+                write_gerber_layer(&mut buf, &pcb, layer).unwrap();
+                String::from_utf8(buf).unwrap().matches("D03*").count()
+            };
+            assert_eq!(flashes(PcbLayer::FCu), copper);
+            assert_eq!(flashes(PcbLayer::FMask), 1);
+        }
     }
 
     /// The long axis of a rectangular pad must follow the footprint round.

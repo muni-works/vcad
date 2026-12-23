@@ -3539,7 +3539,7 @@ export async function placeComponents(args: Record<string, unknown>) {
     // deliberate no-paste choice on SMD pads (bare-copper spring-pin / test
     // pads like Tag-Connect) so they don't get a solder-stencil aperture.
     const layers: PcbLayer[] =
-      pad.padType === "THT"
+      pad.padType !== undefined && pad.padType !== "SMD" // a hole goes through both sides
         ? ["FCu", "BCu", "FMask", "BMask"]
         : (pad.layers?.includes("FPaste") ?? true)
           ? ["FCu", "FPaste", "FMask"]
