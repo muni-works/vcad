@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-23-silkscreen-off-pads",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "No silkscreen on pads, no copper under guide holes",
+  "summary": "Built-in parts keep their outline 0.2 mm off every pad, unplated guide holes get no copper dot, and motor winding feeds keep their distance from square pads.",
+  "features": ["pcb", "footprints", "gerber"],
+  "mcpTools": ["place_components", "export_gerber", "add_motor_winding"]
+}
