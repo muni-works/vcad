@@ -711,6 +711,91 @@ fn face_boundary(solid: &BRepSolid, face_id: FaceId) -> Vec<(Point3, Point3)> {
         .collect()
 }
 
+/// Give the closed loop where two cylinders of different size meet a corner
+/// on every straight side of their walls.
+///
+/// A wall is split along the loop, and where the loop crosses the wall's side
+/// (its seam, or the line it shares with the next wall of the same cylinder)
+/// the pieces get a corner. The other cylinder's wall is split along the same
+/// loop and needs that corner too: without it one side of the cut has a
+/// corner the other lacks.
+fn corner_loop_at_wall_sides(
+    points: &mut Vec<Point3>,
+    a: (&BRepSolid, FaceId),
+    b: (&BRepSolid, FaceId),
+) {
+    const TOL: f64 = 1e-6;
+    let cylinder = |solid: &BRepSolid, face: FaceId| {
+        solid.geometry.surfaces[solid.topology.faces[face].surface_index]
+            .as_any()
+            .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
+            .cloned()
+    };
+    let (Some(ca), Some(cb)) = (cylinder(a.0, a.1), cylinder(b.0, b.1)) else {
+        return;
+    };
+    if (ca.radius - cb.radius).abs() < TOL {
+        return;
+    }
+    let radial = |cyl: &vcad_kernel_geom::CylinderSurface, d: vcad_kernel_math::Vec3| {
+        let axis = *cyl.axis.as_ref();
+        d - axis * d.dot(axis)
+    };
+    for (solid, wall, other) in [(a.0, &ca, &cb), (b.0, &cb, &ca)] {
+        let axis = *wall.axis.as_ref();
+        // Every wall of this cylinder counts, not only the one at hand: each
+        // of them has to see the same loop.
+        let mut sides: Vec<Point3> = Vec::new();
+        for (id, face) in &solid.topology.faces {
+            let same = cylinder(solid, id).is_some_and(|c| {
+                (c.radius - wall.radius).abs() < TOL
+                    && c.axis.as_ref().cross(axis).norm() < 1e-9
+                    && radial(wall, c.center - wall.center).norm() < TOL
+            });
+            if !same {
+                continue;
+            }
+            for he in solid.topology.loop_half_edges(face.outer_loop) {
+                let half_edge = &solid.topology.half_edges[he];
+                let Some(next) = half_edge.next else { continue };
+                let from = solid.topology.vertices[half_edge.origin].point;
+                let to = solid.topology.vertices[solid.topology.half_edges[next].origin].point;
+                let along = to - from;
+                if along.norm() > TOL
+                    && radial(wall, along).norm() < TOL
+                    && !sides.iter().any(|s| radial(wall, *s - from).norm() < TOL)
+                {
+                    sides.push(from);
+                }
+            }
+        }
+        for side in sides {
+            // The side's line against the other cylinder.
+            let (dir, start) = (radial(other, axis), radial(other, side - other.center));
+            let (qa, qb) = (dir.norm_squared(), start.dot(dir));
+            let disc = qb * qb - qa * (start.norm_squared() - other.radius * other.radius);
+            if qa < 1e-12 || disc <= 0.0 {
+                continue;
+            }
+            for t in [-1.0, 1.0].map(|sign| (sign * disc.sqrt() - qb) / qa) {
+                let corner = side + t * axis;
+                let near = (0..points.len().saturating_sub(1))
+                    .map(|i| (point_to_segment(&corner, &points[i], &points[i + 1]), i))
+                    .min_by(|x, y| x.0.total_cmp(&y.0));
+                let Some((dist, i)) = near else { continue };
+                let (from, to) = (points[i], points[i + 1]);
+                if dist > 0.1 * (to - from).norm()
+                    || (corner - from).norm() < TOL
+                    || (corner - to).norm() < TOL
+                {
+                    continue;
+                }
+                points.insert(i + 1, corner);
+            }
+        }
+    }
+}
+
 /// Distance from a point to a segment.
 fn point_to_segment(p: &Point3, r: &Point3, s: &Point3) -> f64 {
     let v = *s - *r;
@@ -2298,7 +2383,9 @@ pub(crate) fn brep_boolean(
                     })
                 };
                 for c in [c1, c2].into_iter().filter(|c| on_both(c)) {
-                    let s = ssi::IntersectionCurve::Sampled(c.clone());
+                    let mut c = c.clone();
+                    corner_loop_at_wall_sides(&mut c, (&a, face_a), (&b, face_b));
+                    let s = ssi::IntersectionCurve::Sampled(c);
                     results_a.push((s.clone(), Point3::origin(), Point3::origin()));
                     results_b.push((s, Point3::origin(), Point3::origin()));
                 }
