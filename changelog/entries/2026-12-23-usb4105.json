@@ -1,0 +1,13 @@
+{
+  "id": "2026-12-23-usb4105",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "feat",
+  "title": "A USB-C receptacle with the maker's pads",
+  "summary": "USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal gives GCT's own land pattern, with every contact from A1 to B12 and slots for the shell, and can be exported.",
+  "features": [
+    "ecad",
+    "footprints",
+    "connectors"
+  ]
+}

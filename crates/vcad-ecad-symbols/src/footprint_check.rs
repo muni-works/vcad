@@ -158,7 +158,14 @@ fn check(name: &str, pads: &[Pad]) -> Option<(String, FaultKind)> {
                 )
             });
         }
-        Err(why) => return Some(no_part(why)),
+        Err(why) => {
+            let (mut text, kind) = no_part(why);
+            if family == "USB-C" {
+                text += " Or use the one USB-C receptacle vcad has a drawing for, GCT's USB4105: \
+                         USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal.";
+            }
+            return Some((text, kind));
+        }
     };
     match fit(&part, pads) {
         Fit::Good => None,
@@ -346,7 +353,7 @@ fn from_maker(base: &str, family: &str) -> bool {
     match family {
         // Nichicon's own pads are 0.1 mm further in than the ones here.
         "CP_Elec" => base != "CP_Elec_6.3x5.4_Nichicon",
-        "SMD-Inductor" | "LGA-IMU" | "TI-DGX" => true,
+        "SMD-Inductor" | "LGA-IMU" | "TI-DGX" | "USB4105" => true,
         "TOLL" => !["HSOF-8-2", "HSOF-8-3"].iter().any(|v| base.contains(v)),
         // 43045-xx00…02 lie flat, 43045-xx12…14 stand up; both have holes. The
         // other versions have clips, lugs or surface-mounted leads.
@@ -369,11 +376,14 @@ fn from_maker(base: &str, family: &str) -> bool {
 fn same_pads(a: &[Pad], b: &[Pad]) -> bool {
     let copper: Vec<&Pad> = a.iter().filter(|p| p.pad_type != PadType::NPTH).collect();
     let near = |p: f64, q: f64| (p - q).abs() < 0.02;
+    let slot = |p: &Pad| p.drill.as_ref().and_then(|d| d.oval_height).unwrap_or(0.0);
     copper.len() == b.len()
-        && copper.iter().all(|p| {
-            let p = Land::new(p);
-            b.iter().map(Land::new).any(|q| {
-                p.num == q.num
+        && copper.iter().all(|a| {
+            let p = Land::new(a);
+            b.iter().any(|b| {
+                let q = Land::new(b);
+                near(slot(a), slot(b))
+                    && p.num == q.num
                     && near(p.x, q.x)
                     && near(p.y, q.y)
                     && near(p.w, q.w)
@@ -664,6 +674,10 @@ mod tests {
         ("JST_XH_B20B-XH-A_1x20_P2.50mm_Vertical", 20),
         ("JST_XH_S5B-XH-A_1x05_P2.50mm_Horizontal", 5),
         ("JST_XH_S5B-XH-A-1_1x05_P2.50mm_Horizontal", 5),
+        (
+            "USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal",
+            17,
+        ),
         ("CP_Radial_D10.0mm_P5.00mm", 2),
         ("LED_0603_1608Metric", 2),
         ("LED_0805_2012Metric", 2),
@@ -881,6 +895,16 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_made_round_is_a_fault() {
+        let name = "USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal";
+        let mut round = pads(name, 17);
+        for p in round.iter_mut().filter(|p| p.number == "SH") {
+            p.drill.as_mut().unwrap().oval_height = None;
+        }
+        assert!(faults(name, round)[0].blocks);
+    }
+
+    #[test]
     fn a_quarter_turn_is_named() {
         let mut old = pads("SOT-23", 3);
         for p in &mut old {
@@ -929,6 +953,8 @@ mod tests {
             ("VSON-8_3.3x3.3mm_P0.65mm_NexFET", 8, "package drawing"),
             ("CP_Radial_D10.0mm_P5.00mm_P7.50mm", 2, "package drawing"),
             ("CP_Elec_6.3x5.4_Nichicon", 2, "package drawing"),
+            ("USB-C", 24, "GCT_USB4105-xx-A_16P"),
+            ("USB_C_Receptacle_HRO_TYPE-C-31-M-12", 16, "GCT's USB4105"),
             ("JST_PH_4", 4, "maker's part number"),
             ("JST_XH_4", 4, "maker's part number"),
             (

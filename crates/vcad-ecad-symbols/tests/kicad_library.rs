@@ -74,8 +74,8 @@ fn overlap(a: &Pad, b: &Pad) -> Option<f64> {
 }
 
 /// Every one of our pads and pegs has KiCad's of the same number and kind under at
-/// least half of it, and touches no other. Pins through the board may have another
-/// origin.
+/// least half of it, and touches no other, except where KiCad too has two pads on
+/// each other. Pins through the board may have another origin.
 fn same_places(ours: &[Pad], kicad: &[Pad]) -> bool {
     let through = ours.iter().any(|p| p.pad_type == PadType::THT);
     let shift = match (ours.first(), kicad.iter().find(|p| p.number == "1")) {
@@ -88,7 +88,10 @@ fn same_places(ours: &[Pad], kicad: &[Pad]) -> bool {
         p.position.y += shift.1;
         let hits = || kicad.iter().filter_map(|k| Some((k, overlap(&p, k)?)));
         hits().any(|(k, on)| k.number == p.number && k.pad_type == p.pad_type && on >= 0.5)
-            && hits().all(|(k, _)| k.number == p.number)
+            && hits().all(|(k, _)| {
+                let on_it = |o: &Pad| o.number == p.number && o.position == k.position;
+                kicad.iter().any(on_it)
+            })
     })
 }
 
