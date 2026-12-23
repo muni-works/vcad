@@ -6691,7 +6691,7 @@ name = "vcad-kernel-physics"
 version = "0.11.0"
 dependencies = [
  "phyz",
- "rand 0.8.8",
+ "rand 0.10.4",
  "serde",
  "serde_json",
  "stl_io",
@@ -7299,7 +7299,7 @@ dependencies = [
  "phyz-gpu",
  "phyz-math",
  "phyz-model",
- "rand 0.8.8",
+ "rand 0.10.4",
  "rayon",
  "serde",
  "serde_json",
