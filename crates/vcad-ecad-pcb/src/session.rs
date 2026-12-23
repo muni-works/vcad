@@ -35,6 +35,7 @@ use vcad_ir::ecad::{Pcb, PcbLayer};
 use vcad_ir::Vec2;
 
 use crate::drc::{build_net_clearance_map, build_net_trace_width_map, NetTieGroups};
+use crate::geometry::PadHole;
 use crate::spatial::{copper_elements, CopperElement, CopperGeom};
 
 /// Reserved net name for keepout boundary obstacles. Contains a control
@@ -75,8 +76,7 @@ impl RTreeObject for SessionElement {
 /// layer-scoped copper probe yet still collide in the drill file.
 #[derive(Clone)]
 struct DrillElement {
-    center: Vec2,
-    radius: f64,
+    hole: PadHole,
     /// `Some` for a barrel the router committed — its liveness is tracked in
     /// `live` under this id, so rip-up takes the hole out with the copper.
     /// `None` for a hole that was on the board when the session was built.
@@ -87,9 +87,10 @@ impl RTreeObject for DrillElement {
     type Envelope = AABB<[f64; 2]>;
 
     fn envelope(&self) -> Self::Envelope {
+        let PadHole { a, b, radius, .. } = self.hole;
         AABB::from_corners(
-            [self.center.x - self.radius, self.center.y - self.radius],
-            [self.center.x + self.radius, self.center.y + self.radius],
+            [a.x.min(b.x) - radius, a.y.min(b.y) - radius],
+            [a.x.max(b.x) + radius, a.y.max(b.y) + radius],
         )
     }
 }
@@ -390,7 +391,7 @@ impl RouteSession {
         let max_drill_radius = net_names
             .iter()
             .map(|n| via_sizing.max_spec(n).drill / 2.0)
-            .chain(drills.iter().map(|d| d.radius))
+            .chain(drills.iter().map(|d| d.hole.radius))
             .fold(0.0_f64, f64::max);
         let pair_nets: std::collections::HashSet<String> = crate::drc::diff_pairs(pcb)
             .into_iter()
@@ -491,13 +492,10 @@ impl RouteSession {
             if hole.id.is_some_and(|i| !self.live[i]) {
                 continue;
             }
-            let d = ((hole.center.x - center.x).powi(2) + (hole.center.y - center.y).powi(2))
-                .sqrt()
-                - hole.radius
-                - r;
+            let d = hole.hole.gap(&PadHole::round(center, r));
             if d < min_spacing {
                 min_spacing = d;
-                nearest = Some(hole.center);
+                nearest = Some(hole.hole.center);
             }
         }
         DrillProbe {
@@ -584,8 +582,7 @@ impl RouteSession {
             .mark([bbox[0], bbox[1]], [bbox[2], bbox[3]], self.change_epoch);
         self.max_drill_radius = self.max_drill_radius.max(radius);
         self.drills.insert(DrillElement {
-            center,
-            radius,
+            hole: PadHole::round(center, radius),
             id: Some(id),
         });
         id
@@ -947,19 +944,14 @@ fn drill_elements(pcb: &Pcb) -> Vec<DrillElement> {
         .vias
         .iter()
         .map(|via| DrillElement {
-            center: via.position,
-            radius: via.drill / 2.0,
+            hole: PadHole::round(via.position, via.drill / 2.0),
             id: None,
         })
         .collect();
     for fp in &pcb.footprints {
         for pad in &fp.pads {
-            if let Some(drill) = &pad.drill {
-                out.push(DrillElement {
-                    center: crate::geometry::pad_world_position(fp, pad),
-                    radius: drill.diameter / 2.0,
-                    id: None,
-                });
+            if let Some(hole) = PadHole::of(fp, pad) {
+                out.push(DrillElement { hole, id: None });
             }
         }
     }

@@ -1,0 +1,17 @@
+{
+  "id": "2026-12-23-slot-checks",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Hole checks measure slots on both sides",
+  "summary": "Annular ring, hole spacing and minimum drill use the real shape of a slot, turned with its pad: no more false errors on wide slots, and narrow rings at either side are found.",
+  "features": [
+    "ecad",
+    "pcb",
+    "drc"
+  ],
+  "mcpTools": [
+    "run_drc",
+    "validate_for_fab"
+  ]
+}

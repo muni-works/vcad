@@ -4076,11 +4076,14 @@ fn board_holes(pcb: &Pcb) -> Vec<Hole> {
         .collect();
     for fp in &pcb.footprints {
         for pad in &fp.pads {
-            if let Some(drill) = &pad.drill {
-                holes.push((
-                    crate::geometry::pad_world_position(fp, pad),
-                    drill.diameter / 2.0,
-                ));
+            let Some(hole) = crate::geometry::PadHole::of(fp, pad) else {
+                continue;
+            };
+            holes.push((hole.center, hole.radius));
+            // A slot's two ends as well. The session has its exact shape
+            // ([`RouteSession::probe_drill`]) and is asked for every via too.
+            if hole.a != hole.b {
+                holes.extend([(hole.a, hole.radius), (hole.b, hole.radius)]);
             }
         }
     }

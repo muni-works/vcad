@@ -93,6 +93,108 @@ pub fn pad_world_position(fp: &vcad_ir::ecad::Footprint, pad: &vcad_ir::ecad::Pa
     )
 }
 
+/// A pad's drilled hole on the board: a tool of `radius` run from `a` to `b`.
+/// Both ends are the same point for a round hole.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PadHole {
+    /// The middle of the hole.
+    pub center: Vec2,
+    /// Where the tool starts.
+    pub a: Vec2,
+    /// Where the tool ends.
+    pub b: Vec2,
+    /// Half the narrow side.
+    pub radius: f64,
+}
+
+impl PadHole {
+    /// A round hole.
+    pub fn round(center: Vec2, radius: f64) -> Self {
+        PadHole {
+            center,
+            a: center,
+            b: center,
+            radius,
+        }
+    }
+
+    /// The hole of a pad as it lies on the board, `None` for a pad without one.
+    pub fn of(fp: &vcad_ir::ecad::Footprint, pad: &vcad_ir::ecad::Pad) -> Option<Self> {
+        let (w, h) = hole_sides(pad.drill.as_ref()?);
+        let center = pad_world_position(fp, pad);
+        let radius = w.min(h) / 2.0;
+        if w == h {
+            return Some(Self::round(center, radius));
+        }
+        let half = (w - h).abs() / 2.0;
+        let (sin, cos) = (fp.rotation + pad.rotation).to_radians().sin_cos();
+        let (dx, dy) = if w > h {
+            (half * cos, half * sin)
+        } else {
+            (-half * sin, half * cos)
+        };
+        Some(PadHole {
+            center,
+            a: Vec2::new(center.x - dx, center.y - dy),
+            b: Vec2::new(center.x + dx, center.y + dy),
+            radius,
+        })
+    }
+
+    /// Radius of the circle around `center` that holds the whole hole.
+    pub fn reach(&self) -> f64 {
+        crate::spatial::vec_dist(self.center, self.b) + self.radius
+    }
+
+    /// Material left between two holes, below zero when they overlap.
+    pub fn gap(&self, other: &PadHole) -> f64 {
+        let between = if self.a == self.b && other.a == other.b {
+            crate::spatial::vec_dist(self.a, other.a)
+        } else {
+            crate::spatial::segment_segment_distance(self.a, self.b, other.a, other.b)
+        };
+        between - self.radius - other.radius
+    }
+}
+
+/// The two sides of a pad's hole along the pad's own x and y. One size on an
+/// oval hole means a round one, as in KiCad.
+pub(crate) fn hole_sides(drill: &vcad_ir::ecad::DrillSpec) -> (f64, f64) {
+    match drill.oval_height {
+        Some(h) if drill.oval => (drill.diameter, h),
+        _ => (drill.diameter, drill.diameter),
+    }
+}
+
+/// The narrowest copper left around a pad's hole, below zero when the hole
+/// breaks out of the pad. Pad and hole share their middle and turn together, so
+/// the sides are compared pairwise. That holds for round ends too.
+pub(crate) fn pad_ring(pad: &vcad_ir::ecad::Pad, drill: &vcad_ir::ecad::DrillSpec) -> f64 {
+    let (hole_w, hole_h) = hole_sides(drill);
+    let (w, h) = match &pad.shape {
+        PadShape::Circle { diameter } => (*diameter, *diameter),
+        PadShape::Rect { width, height }
+        | PadShape::Oval { width, height }
+        | PadShape::RoundRect { width, height, .. } => (*width, *height),
+        PadShape::Custom { vertices } => {
+            let radius = hole_w.min(hole_h) / 2.0;
+            let end = Vec2::new(hole_w / 2.0 - radius, hole_h / 2.0 - radius);
+            let start = Vec2::new(-end.x, -end.y);
+            if !crate::spatial::point_in_polygon(Vec2::new(0.0, 0.0), vertices) {
+                return -radius;
+            }
+            return (0..vertices.len())
+                .map(|i| {
+                    let next = vertices[(i + 1) % vertices.len()];
+                    crate::spatial::segment_segment_distance(start, end, vertices[i], next)
+                })
+                .fold(f64::MAX, f64::min)
+                - radius;
+        }
+    };
+    ((w - hole_w) / 2.0).min((h - hole_h) / 2.0)
+}
+
 /// Keep-outs for footprint art: copper and solder-mask graphics a footprint
 /// draws on its own (a logo, a text badge), which carry no net and are not
 /// pads, so the router would otherwise lay copper straight through them.
