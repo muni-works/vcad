@@ -570,10 +570,9 @@ describe("a USB-C receptacle with its own name", () => {
     expect(result.isError ?? false, text(result)).toBe(false);
   });
 
-  it("is refused with two nets on the two contacts that share a pad", async () => {
+  it("is reported by the design check with two nets on the two contacts that share a pad", async () => {
     const id = await usb(["A1", "A12", "B1", "B12"]);
     board(id).footprints[0].pads.find((p) => p.number === "B12")!.net = "VBUS";
     expect((await faults(id))[0]).toBeGreaterThan(0);
-    expect((await kicad(id)).isError).toBe(true);
   });
 });

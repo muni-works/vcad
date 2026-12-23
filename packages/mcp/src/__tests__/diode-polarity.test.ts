@@ -110,7 +110,9 @@ describe("exporting a board that is already placed", () => {
   it("stops when the anode is on the cathode pad", async () => {
     const id = await placed("A", "K");
     const kicad = await exportKicad({ document_id: id, filename: "board.kicad_pcb" });
-    for (const refused of [await exportGerber({ document_id: id }), kicad]) {
+    // The board isn't routed; without this the design check would block the export first.
+    const gerber = await exportGerber({ document_id: id, require_clean_drc: false });
+    for (const refused of [gerber, kicad]) {
       expect((refused as Result).isError).toBe(true);
       expect(text(refused)).toContain(`D1 (${LED}) is the wrong way round`);
       expect(text(refused)).toContain("route both nets again");

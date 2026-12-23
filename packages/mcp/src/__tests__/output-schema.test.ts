@@ -148,7 +148,7 @@ async function buildBoard(): Promise<string> {
         {
           ref: "U1",
           value: "STM32F405",
-          footprint: "QFP-48",
+          footprint: "Package_QFP:LQFP-48_7x7mm_P0.5mm",
           x: 18,
           y: 18,
           pins: [
