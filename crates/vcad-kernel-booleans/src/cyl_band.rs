@@ -2517,7 +2517,16 @@ pub(crate) fn split_cylindrical_face_by_patch(
             sub_faces: vec![face_id],
         });
     }
-    if ua < u_start + margin || ub > u_top - margin || ub - ua < 1e-6 || ub - ua > PI {
+    // A strip left between two holes is exactly as wide as a third one in
+    // line with them: its loop then touches the strip's sides, and nothing
+    // is left beside it there.
+    let touches_start = !band.full_wrap && (ua - u_start).abs() <= U_EPS;
+    let touches_end = !band.full_wrap && (ub - u_top).abs() <= U_EPS;
+    if (ua < u_start + margin && !touches_start)
+        || (ub > u_top - margin && !touches_end)
+        || ub - ua < 1e-6
+        || ub - ua > PI
+    {
         return None;
     }
     // The two halves, each from P_a to P_b.
@@ -2622,14 +2631,18 @@ pub(crate) fn split_cylindrical_face_by_patch(
         side.extend(rev(&end_b));
         polys.push(side);
     } else {
-        let mut left = lo_c[..=la].to_vec();
-        left.extend(&end_a);
-        left.extend(rev(&hi_c[..=ha]));
-        polys.push(left);
-        let mut right = lo_c[lb..].to_vec();
-        right.extend(rev(&hi_c[hb..]));
-        right.extend(rev(&end_b));
-        polys.push(right);
+        if !touches_start {
+            let mut left = lo_c[..=la].to_vec();
+            left.extend(&end_a);
+            left.extend(rev(&hi_c[..=ha]));
+            polys.push(left);
+        }
+        if !touches_end {
+            let mut right = lo_c[lb..].to_vec();
+            right.extend(rev(&hi_c[hb..]));
+            right.extend(rev(&end_b));
+            polys.push(right);
+        }
     }
 
     let surface_index = brep.topology.faces[face_id].surface_index;

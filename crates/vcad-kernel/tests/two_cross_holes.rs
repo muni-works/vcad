@@ -122,20 +122,31 @@ fn bore_and_holes_as_one_tool() {
     }
 }
 
-/// Three and four holes in line: each new one lands in a strip the last one
-/// left behind.
+/// Four holes in line, in every order: a new hole lands above, below or
+/// between the ones before it. Between two of them it is exactly as wide as
+/// the strip they left.
 #[test]
-fn a_row_of_holes() {
-    let (outer, inner) = TUBES[1];
-    let tube = tube(outer, inner);
-    let one = tube.volume() - tube.difference(&hole(LOW)).volume();
-    let mut s = tube.clone();
-    for (i, z) in [6.0, 14.0, 22.0, 33.0].into_iter().enumerate() {
-        s = s.difference(&hole(z));
-        check(
-            &format!("{} holes", i + 1),
-            &s,
-            tube.volume() - (i + 1) as f64 * one,
-        );
+fn a_row_of_holes_in_any_order() {
+    const HEIGHTS: [f64; 4] = [6.0, 14.0, 22.0, 33.0];
+    for (outer, inner) in TUBES {
+        let tube = tube(outer, inner);
+        let one = tube.volume() - tube.difference(&hole(LOW)).volume();
+        for order in [
+            [0, 1, 2, 3],
+            [3, 2, 1, 0],
+            [0, 3, 1, 2],
+            [0, 1, 3, 2],
+            [1, 3, 0, 2],
+        ] {
+            let mut s = tube.clone();
+            for (i, k) in order.into_iter().enumerate() {
+                s = s.difference(&hole(HEIGHTS[k]));
+                check(
+                    &format!("r {outer}, order {order:?}, {} holes", i + 1),
+                    &s,
+                    tube.volume() - (i + 1) as f64 * one,
+                );
+            }
+        }
     }
 }
