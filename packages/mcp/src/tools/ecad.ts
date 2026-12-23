@@ -13367,16 +13367,10 @@ function padSegDist(fp: Footprint, pad: Pad, a: Vec2, b: Vec2): number {
     return Math.max(0, pointSegDist(padWorld(fp, pad), a, b) - pad.shape.diameter / 2);
   }
   const { hx, hy } = padHalfExtents(pad.shape);
-  const turn = ((pad.rotation ?? 0) * Math.PI) / 180;
-  const [cos, sin] = [Math.cos(turn), Math.sin(turn)];
+  // The pad is a frame of its own inside the footprint's.
+  const frame = { ...fp, position: pad.position, rotation: pad.rotation ?? 0 };
   const corners = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]].map(([x, y]) =>
-    padWorld(fp, {
-      ...pad,
-      position: {
-        x: pad.position.x + x! * cos - y! * sin,
-        y: pad.position.y + x! * sin + y! * cos,
-      },
-    }),
+    padWorld(fp, { ...pad, position: padWorld(frame, { ...pad, position: { x: x!, y: y! } }) }),
   );
   if (pointInPolygon(a, corners)) return 0;
   return Math.min(...corners.map((c, i) => windSegSegDist(a, b, c, corners[(i + 1) % 4]!)));
