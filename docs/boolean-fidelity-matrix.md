@@ -6,13 +6,13 @@ Each cell reports what the *representation* of the result is, not whether the ge
 
 **Coverage gap: NURBS operands are not exercised.** No modeling operation in the kernel produces a B-spline face — `loft` emits ruled planar faces (`LoftMode::Smooth` is unimplemented), and the only practical source of `SurfaceKind::BSpline` is STEP import. Booleans against imported NURBS geometry are therefore uncharacterised here.
 
-**14 of 102 cells degrade**; 0 produce the wrong solid rather than a coarse one.
+**11 of 102 cells degrade**; 0 produce the wrong solid rather than a coarse one.
 
 ## Degradations by cause
 
 | cause | cells |
 |---|---|
-| `boolean-fallback` | 14 |
+| `boolean-fallback` | 11 |
 
 ## generic-overlap
 
@@ -57,7 +57,7 @@ Each cell reports what the *representation* of the result is, not whether the ge
 | cone × cylinder | cross-drill exiting a cone's slant wall | ✅ analytic | ⚠️ soup<br>`boolean-fallback` | ⚠️ soup<br>`boolean-fallback` |
 | torus × cylinder | drill through a torus tube | ⚠️ soup<br>`boolean-fallback` | ⚠️ soup<br>`boolean-fallback` | ✅ analytic |
 | plane × cylinder | through-hole exiting two planar box faces (the control) | ✅ analytic | ✅ analytic | ✅ analytic |
-| cylinder × cylinder | Steinmetz: perpendicular equal-radius cylinders | ⚠️ soup<br>`boolean-fallback` | ⚠️ soup<br>`boolean-fallback` | ⚠️ soup<br>`boolean-fallback` |
+| cylinder × cylinder | Steinmetz: perpendicular equal-radius cylinders | ✅ analytic | ✅ analytic | ✅ analytic |
 
 ## bore
 

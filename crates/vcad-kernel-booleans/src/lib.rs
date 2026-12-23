@@ -18,7 +18,6 @@ mod api;
 pub mod bbox;
 pub mod classify;
 mod cyl_band;
-pub mod cyl_cyl;
 mod freeze;
 pub mod merge;
 pub mod mesh;

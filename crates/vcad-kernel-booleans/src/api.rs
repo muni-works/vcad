@@ -5,7 +5,6 @@ use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_tessellate::{tessellate_brep, TriangleMesh};
 
 use crate::bbox;
-use crate::cyl_cyl;
 use crate::pipeline::{brep_boolean, non_overlapping_boolean};
 use crate::ssi::SsiError;
 use crate::validate::{validate_boolean_result, ValidityError};
@@ -148,11 +147,6 @@ impl Fidelity {
 /// restructuring a design to avoid the loss needs to know which fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DegradeReason {
-    /// Two perpendicular, intersecting, equal-radius cylinders (the
-    /// Steinmetz cross-shaft). The cylindrical-face splitter cannot
-    /// decompose the figure-8 SSI boundary, so a specialised mesh path
-    /// emits the result directly.
-    SteinmetzCylinders,
     /// An operand was *already* triangle soup (a prior fallback, chained).
     /// The B-rep pipeline is skipped entirely — it gains nothing from
     /// anonymous triangles and its face-pair stages scale quadratically.
@@ -194,7 +188,6 @@ impl DegradeReason {
     /// Stable identifier, for reports and serialization.
     pub fn as_str(self) -> &'static str {
         match self {
-            DegradeReason::SteinmetzCylinders => "steinmetz-cylinders",
             DegradeReason::SoupOperand => "soup-operand",
             DegradeReason::FacetedOperand => "faceted-operand",
             DegradeReason::InvertedVolume => "inverted-volume",
@@ -210,9 +203,6 @@ impl DegradeReason {
 impl std::fmt::Display for DegradeReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = match self {
-            DegradeReason::SteinmetzCylinders => {
-                "perpendicular equal-radius cylinders (Steinmetz) take the specialised mesh path"
-            }
             DegradeReason::SoupOperand => {
                 "an operand was already triangle soup from an earlier fallback"
             }
@@ -414,20 +404,6 @@ fn boolean_op_reported_untimed(
         return Ok((result, report));
     }
 
-    // Specialized fast path: two simple cylinders with perpendicular,
-    // intersecting, equal-radius axes (the cross-shaft / Steinmetz
-    // geometry). The general BRep pipeline can't render this case
-    // correctly because cylinder × cylinder analytic SSI returns a
-    // figure-8 boundary that the cylindrical-face splitter can't
-    // decompose into faces the existing tessellator handles. Emit a
-    // tessellated mesh whose discretization respects the Steinmetz
-    // boundary directly.
-    if let Some(result) = cyl_cyl::cylinder_cylinder_mesh_boolean(solid_a, solid_b, op) {
-        let report =
-            BooleanReport::degraded(op, DegradeReason::SteinmetzCylinders).with_result(&result);
-        return Ok((result, report));
-    }
-
     // Triangle-soup operands (a prior mesh-fallback result, chained): the
     // BRep pipeline gains nothing from thousands of anonymous planar
     // triangle faces and its face-pair stages blow up quadratically — a
@@ -493,7 +469,9 @@ fn boolean_op_reported_untimed(
     // Union pays for them too: its volume bound (`union_volume_out_of_bounds`)
     // is the one sound post-hoc check a union has, and the failure it catches
     // is silent — a grossly wrong solid that still reports `Analytic`.
+    let equal_bars = crate::unrepresentable::equal_bars_cross(solid_a, solid_b);
     let operands = (flagged
+        || equal_bars
         || sphere_unrepresentable
         || inverted
         || wide_cracks
@@ -714,6 +692,10 @@ fn boolean_op_reported_untimed(
     let doubled_difference = op == BooleanOp::Difference
         && result_open_edges >= 4
         && result_structure.overused_edges >= 3;
+    // Two equal round bars crossing at right angles come out exact, but where
+    // their outlines meet a hairline can stay open. Such a pair is offered to
+    // the swap as soon as it isn't closed.
+    let open_bars = equal_bars && result_open_edges > 0;
     if std::env::var_os("VCAD_BOOLEAN_WARN").is_some() {
         eprintln!(
             "vcad boolean: {op:?} swap gate: flagged={flagged} sphere={sphere_unrepresentable} \
@@ -779,7 +761,8 @@ fn boolean_op_reported_untimed(
         || inverted
         || wide_cracks
         || missed_cut
-        || doubled_difference)
+        || doubled_difference
+        || open_bars)
     {
         return Ok(keep(result));
     }
@@ -796,7 +779,9 @@ fn boolean_op_reported_untimed(
         report.missed_cut = missed_cut;
         (result, report)
     };
-    let Ok(alt) = mesh_fallback(mesh_a, mesh_b, op, &quadrics, true) else {
+    // Two plain bars are closed meshes that cross cleanly: the conforming cut
+    // closes them where the refined one can leave a few edges open.
+    let Ok(alt) = mesh_fallback(mesh_a, mesh_b, op, &quadrics, !open_bars) else {
         return Ok(keep(result));
     };
     let alt_mesh = alt.to_mesh(segments);

@@ -69,17 +69,7 @@ fn pair_is_analytic(a: &dyn Surface, b: &dyn Surface) -> bool {
             if (1.0 - dot.abs()).abs() < 1e-9 {
                 return true;
             }
-            // Only perpendicular, equal-radius, genuinely intersecting axes
-            // have the closed form (two ellipses).
-            if dot.abs() > 1e-6 || (ca.radius - cb.radius).abs() > 1e-6 {
-                return false;
-            }
-            let d = cb.center - ca.center;
-            let t = d.dot(*ca.axis.as_ref());
-            let s = -d.dot(*cb.axis.as_ref());
-            let pa = ca.center + t * (*ca.axis.as_ref());
-            let pb = cb.center + s * (*cb.axis.as_ref());
-            (pa - pb).norm() <= 1e-6
+            cross_in_ellipses(ca, cb)
         }
         // A sphere centred on the cylinder's axis: circles (or nothing).
         (Cylinder, Sphere) | (Sphere, Cylinder) => {
@@ -99,6 +89,36 @@ fn pair_is_analytic(a: &dyn Surface, b: &dyn Surface) -> bool {
         }
         _ => false,
     }
+}
+
+/// Perpendicular, equal-radius cylinders whose axes meet: the one crossing
+/// pair with a closed form (two ellipses).
+fn cross_in_ellipses(a: &CylinderSurface, b: &CylinderSurface) -> bool {
+    let (za, zb) = (*a.axis.as_ref(), *b.axis.as_ref());
+    if za.dot(zb).abs() > 1e-6 || (a.radius - b.radius).abs() > 1e-6 {
+        return false;
+    }
+    let d = b.center - a.center;
+    let pa = a.center + d.dot(za) * za;
+    let pb = b.center - d.dot(zb) * zb;
+    (pa - pb).norm() <= 1e-6
+}
+
+/// Are the operands two plain round bars of equal radius that cross at right
+/// angles? Their two ellipses meet in two points, and there the split walls
+/// can miss each other by a few micrometres.
+pub(crate) fn equal_bars_cross(solid_a: &BRepSolid, solid_b: &BRepSolid) -> bool {
+    let wall = |solid: &BRepSolid| {
+        let faces = &solid.topology.faces;
+        (faces.len() == 3).then_some(())?;
+        faces.values().find_map(|f| {
+            solid.geometry.surfaces[f.surface_index]
+                .as_any()
+                .downcast_ref::<CylinderSurface>()
+                .cloned()
+        })
+    };
+    matches!((wall(solid_a), wall(solid_b)), (Some(a), Some(b)) if cross_in_ellipses(&a, &b))
 }
 
 /// How many points to sample across a face when testing whether it truly

@@ -4133,9 +4133,8 @@ mod tests {
             "non-overlapping intersection must be BRep-backed"
         );
 
-        // Perpendicular equal-radius cylinder Steinmetz fallback. The old
-        // `cyl_cyl` path emitted a mesh-only result; it now reconstructs a
-        // triangle-soup B-rep so the type contract holds.
+        // Two equal cylinders crossing at right angles used to come out as a
+        // mesh only.
         let cyl1 = Solid::cylinder(5.0, 30.0, 32).translate(0.0, 0.0, -15.0);
         let cyl2 = Solid::cylinder(5.0, 30.0, 32)
             .rotate(90.0, 0.0, 0.0)
