@@ -24,6 +24,9 @@ pub enum FaultKind {
     Unchecked,
     /// The part fits, with less copper under a lead than usual.
     Note,
+    /// The pads agree with the drawing of a sister part; this part's own drawing
+    /// wasn't at hand.
+    Sister,
 }
 
 /// What there is to say about a part's pads. Parts that share a footprint and a
@@ -37,7 +40,7 @@ pub struct FootprintFault {
     pub footprint: String,
     /// The part, what is wrong and what to do about it, in full sentences.
     pub message: String,
-    /// Wrong, not checked yet, or only a note.
+    /// Wrong, not checked yet, a note, or checked against a sister part.
     pub kind: FaultKind,
     /// `true` when the board must not be exported, `false` for a note.
     pub blocks: bool,
@@ -77,7 +80,7 @@ pub fn footprint_faults(pcb: &Pcb, y: BoardY) -> Vec<FootprintFault> {
         let message = match kind {
             FaultKind::Wrong => format!("wrong pads: {why}"),
             FaultKind::Unchecked => format!("not checked yet: {why}"),
-            FaultKind::Note => why,
+            FaultKind::Note | FaultKind::Sister => why,
         };
         let same = (faults.iter_mut())
             .find(|(f, _)| f.footprint == fp.footprint_name && f.message == message);
@@ -89,7 +92,7 @@ pub fn footprint_faults(pcb: &Pcb, y: BoardY) -> Vec<FootprintFault> {
                     footprint: fp.footprint_name.clone(),
                     message,
                     kind,
-                    blocks: kind != FaultKind::Note,
+                    blocks: matches!(kind, FaultKind::Wrong | FaultKind::Unchecked),
                 },
                 vec![&fp.reference],
             )),
@@ -149,12 +152,21 @@ fn check(name: &str, pads: &[Pad]) -> Option<(String, FaultKind)> {
     let part = match outline::part(base, family, count) {
         Ok(part) => part,
         Err(_) if from_maker(base, family) => {
-            return (!same_pads(&template.pads, pads)).then(|| {
-                (
+            if !same_pads(&template.pads, pads) {
+                return Some((
                     "its pads differ from the maker's land pattern, as on boards made with an \
                      older vcad. Place the part again with place_components."
                         .into(),
                     FaultKind::Wrong,
+                ));
+            }
+            // See `outline::part` for the sheets.
+            return (family == "Micro-Fit").then(|| {
+                (
+                    "checked against a sister part, not against this part's own drawing. Compare \
+                     its pads with Molex's drawing before ordering."
+                        .into(),
+                    FaultKind::Sister,
                 )
             });
         }
@@ -665,8 +677,6 @@ mod tests {
         ("R_0805_2012Metric", 2),
         ("C_1206_3216Metric", 2),
         ("LED_0402_1005Metric", 2),
-        ("Molex_Micro-Fit_3.0_43045-0600_2x03_P3.00mm_Horizontal", 6),
-        ("Molex_Micro-Fit_3.0_43045-0612_2x03_P3.00mm_Vertical", 6),
         ("WSON-6-1EP_2x2mm_P0.65mm_EP1x1.6mm_ThermalVias", 7),
         ("JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical", 4),
         ("JST_PH_S2B-PH-K-S_1x02_P2.00mm_Horizontal", 2),
@@ -764,6 +774,25 @@ mod tests {
             flip_footprint_y(&mut stored, &mut []);
             let pcb = board(&[("U1", name, stored)]);
             assert_eq!(footprint_faults(&pcb, BoardY::Down), [], "{name}");
+        }
+    }
+
+    #[test]
+    fn micro_fit_passes_with_a_word_about_its_sister_part() {
+        for name in [
+            "Molex_Micro-Fit_3.0_43045-0600_2x03_P3.00mm_Horizontal",
+            "Molex_Micro-Fit_3.0_43045-0612_2x03_P3.00mm_Vertical",
+        ] {
+            let found = faults(name, pads(name, 6));
+            assert_eq!(found.len(), 1, "{name}");
+            assert_eq!(found[0].kind, FaultKind::Sister);
+            assert!(!found[0].blocks);
+            assert!(found[0].message.contains("checked against a sister part"));
+            let json = serde_json::to_value(&found[0]).unwrap();
+            assert_eq!(json["kind"], "sister");
+            let mut mirrored = pads(name, 6);
+            flip_footprint_y(&mut mirrored, &mut []);
+            assert_eq!(faults(name, mirrored)[0].kind, FaultKind::Wrong);
         }
     }
 

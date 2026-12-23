@@ -167,7 +167,7 @@ Same format as `run_drc`: a summary with violation count and detailed error/warn
 - **wrong pads**: the part doesn't fit them, for example because they are mirrored or belong to an older vcad.
 - **not checked yet**: nobody has compared this footprint with a drawing, or the name doesn't say which part it is. The pads may be right. Use the full KiCad name, or give the part its own `pads` from the datasheet.
 
-At every size the drawing allows, at least 60 % of a lead's length and 75 % of its width must lie on its pad, and 0.1 mm must stay free to the next pin's pad. Below 85 % there is a note, and the export goes on. **These are vcad's own numbers, not a standard's.** Pads you give yourself are only checked for that 0.1 mm between two pins, not for whether the part fits.
+At every size the drawing allows, at least 60 % of a lead's length and 75 % of its width must lie on its pad, and 0.1 mm must stay free to the next pin's pad. Below 85 % there is a note, and the export goes on. Micro-Fit headers (43045-xx00 and -xx12) also get a note: they were checked against a sister part, not against their own drawing, so compare them before ordering. **These are vcad's own numbers, not a standard's.** Pads you give yourself are only checked for that 0.1 mm between two pins, not for whether the part fits.
 
 ## Diodes, LEDs and TOLL: which pad is which
 

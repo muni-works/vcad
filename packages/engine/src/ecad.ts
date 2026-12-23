@@ -1475,8 +1475,8 @@ export interface FootprintFault {
   footprint: string;
   /** A sentence: part, reason, way out. */
   message: string;
-  /** They don't fit, nobody has compared them with the drawing yet, or only a note. */
-  kind: "wrong" | "unchecked" | "note";
+  /** They don't fit, nobody has compared them with the drawing yet, only a note, or checked against a sister part. */
+  kind: "wrong" | "unchecked" | "note" | "sister";
   /** False: worth a note, but the part fits. */
   blocks: boolean;
 }
