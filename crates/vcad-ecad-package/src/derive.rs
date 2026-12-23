@@ -183,7 +183,7 @@ fn derive_no_lead(pc: &PackageClass) -> Result<DerivedPart, DeriveError> {
             pads.push(smd_rect(
                 &num.to_string(),
                 x,
-                row_center_y,
+                -row_center_y,
                 land_wid,
                 land_len,
             ));
@@ -209,7 +209,7 @@ fn derive_no_lead(pc: &PackageClass) -> Result<DerivedPart, DeriveError> {
             pads.push(smd_rect(
                 &num.to_string(),
                 x,
-                -row_center_y,
+                row_center_y,
                 land_wid,
                 land_len,
             ));

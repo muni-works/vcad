@@ -111,10 +111,12 @@ fn generate_for_footprint(
         return ic_with_marker(fp, 7.62, dip_length(pins), 4.0, cx, cy, zb, z_dir);
     }
     if name.contains("SOT-23") || name.contains("SOT23") {
-        return ic_with_marker(fp, 2.9, 1.3, 1.1, cx, cy, zb, z_dir);
+        let (w, l) = along_leads(fp, 2.9, 1.3);
+        return ic_with_marker(fp, w, l, 1.1, cx, cy, zb, z_dir);
     }
     if name.contains("SOT-223") || name.contains("SOT223") {
-        return ic_with_marker(fp, 6.5, 3.5, 1.6, cx, cy, zb, z_dir);
+        let (w, l) = along_leads(fp, 6.5, 3.5);
+        return ic_with_marker(fp, w, l, 1.6, cx, cy, zb, z_dir);
     }
     if name.contains("PinHeader") {
         return pin_header_model(fp, cx, cy, zb, z_dir);
@@ -393,7 +395,19 @@ fn chip_model(
     meshes
 }
 
-/// IC body (SOIC/QFP/DIP/SOT/QFN) plus a pin-1 marker dot on the top face.
+/// Body size along x and y, for a part whose long side runs along its row of
+/// leads. Boards made before the leads moved to KiCad's side have pads 1 and 2
+/// side by side in x; KiCad's have them one above the other.
+fn along_leads(fp: &Footprint, long: f32, short: f32) -> (f32, f32) {
+    let pad = |n: &str| fp.pads.iter().find(|p| p.number == n).map(|p| p.position);
+    match (pad("1"), pad("2")) {
+        (Some(a), Some(b)) if (a.y - b.y).abs() < 1e-6 => (long, short),
+        _ => (short, long),
+    }
+}
+
+/// IC body (SOIC/QFP/DIP/SOT/QFN) plus a pin-1 marker dot on the top face, in
+/// the corner nearest to pad 1.
 #[allow(clippy::too_many_arguments)]
 fn ic_with_marker(
     fp: &Footprint,
@@ -426,8 +440,11 @@ fn ic_with_marker(
     // Pin-1 dot near one corner of the top face, sitting just proud of the body.
     let dot_r = (w.min(l) * 0.09).clamp(0.12, 0.4);
     let inset = dot_r + 0.18;
-    let lx = -(w / 2.0 - inset);
-    let ly = -(l / 2.0 - inset);
+    let (mut lx, mut ly) = (-(w / 2.0 - inset), l / 2.0 - inset);
+    if let Some(p) = fp.pads.iter().find(|p| p.number == "1") {
+        lx = lx.copysign(p.position.x as f32);
+        ly = ly.copysign(p.position.y as f32);
+    }
     let dot_cx = cx + lx * cos_r - ly * sin_r;
     let dot_cy = cy + lx * sin_r + ly * cos_r;
     let dot_top = zb + h * z_dir;

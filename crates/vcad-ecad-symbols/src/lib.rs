@@ -31,6 +31,7 @@ pub mod altium;
 pub mod builtin;
 pub mod eagle_brd;
 pub mod footprint;
+pub mod footprint_check;
 pub mod kicad_board;
 mod kicad_keepout;
 pub mod kicad_mod;
@@ -39,6 +40,7 @@ pub mod kicad_sch;
 pub mod kicad_sym;
 pub mod kicad_write;
 
+mod outline;
 mod sexpr;
 pub mod side;
 

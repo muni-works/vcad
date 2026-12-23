@@ -108,6 +108,13 @@ impl ChipSize {
     }
 }
 
+/// The functions below are written like KiCad's top view, with y down. Turn the
+/// result to y up, and by a quarter where its pin 1 side is drawn at the bottom.
+fn from_drawing(mut t: FootprintTemplate, turn: bool) -> FootprintTemplate {
+    crate::footprint::y_up(&mut t, turn);
+    t
+}
+
 /// Generate a chip (0402/0603/0805/1206) footprint.
 pub fn fp_chip(size: ChipSize) -> FootprintTemplate {
     let (pad_w, pad_h, gap, silk_y) = size.params();
@@ -145,11 +152,14 @@ pub fn fp_soic(pins: u32) -> FootprintTemplate {
     let mut graphics = silk_rect(-body_w / 2.0, -half_len, body_w / 2.0, half_len);
     graphics.push(pin1_dot(-body_w / 2.0 + 0.5, -half_len + 0.5, 0.25));
 
-    FootprintTemplate {
-        name: format!("SOIC-{pins}"),
-        pads,
-        graphics,
-    }
+    from_drawing(
+        FootprintTemplate {
+            name: format!("SOIC-{pins}"),
+            pads,
+            graphics,
+        },
+        false,
+    )
 }
 
 /// Generate a QFP (Quad Flat Package) footprint.
@@ -195,11 +205,14 @@ pub fn fp_qfp(pins: u32, pitch: f64) -> FootprintTemplate {
     let mut graphics = silk_rect(-hs, -hs, hs, hs);
     graphics.push(pin1_dot(-hs + 0.8, hs - 0.8, 0.3));
 
-    FootprintTemplate {
-        name: format!("QFP-{pins}"),
-        pads,
-        graphics,
-    }
+    from_drawing(
+        FootprintTemplate {
+            name: format!("QFP-{pins}"),
+            pads,
+            graphics,
+        },
+        true,
+    )
 }
 
 /// Generate a DIP (Dual In-Line Package) footprint.
@@ -234,44 +247,53 @@ pub fn fp_dip(pins: u32) -> FootprintTemplate {
     let mut graphics = silk_rect(-half_w, -half_len, half_w, half_len);
     graphics.push(pin1_dot(-row_spacing / 2.0, -half_len + 1.0, 0.5));
 
-    FootprintTemplate {
-        name: format!("DIP-{pins}"),
-        pads,
-        graphics,
-    }
+    from_drawing(
+        FootprintTemplate {
+            name: format!("DIP-{pins}"),
+            pads,
+            graphics,
+        },
+        false,
+    )
 }
 
 /// Generate a SOT-23 (3-pin) footprint.
 pub fn fp_sot23() -> FootprintTemplate {
-    FootprintTemplate {
-        name: "SOT-23".to_string(),
-        pads: vec![
-            smd_pad("1", -0.95, 1.1, 0.6, 0.7),
-            smd_pad("2", 0.95, 1.1, 0.6, 0.7),
-            smd_pad("3", 0.0, -1.1, 0.6, 0.7),
-        ],
-        graphics: vec![
-            silk_line(-1.3, -0.6, 1.3, -0.6),
-            silk_line(-1.3, 0.6, -1.3, -0.6),
-            silk_line(1.3, 0.6, 1.3, -0.6),
-        ],
-    }
+    from_drawing(
+        FootprintTemplate {
+            name: "SOT-23".to_string(),
+            pads: vec![
+                smd_pad("1", -0.95, 1.1, 0.6, 0.7),
+                smd_pad("2", 0.95, 1.1, 0.6, 0.7),
+                smd_pad("3", 0.0, -1.1, 0.6, 0.7),
+            ],
+            graphics: vec![
+                silk_line(-1.3, -0.6, 1.3, -0.6),
+                silk_line(-1.3, 0.6, -1.3, -0.6),
+                silk_line(1.3, 0.6, 1.3, -0.6),
+            ],
+        },
+        true,
+    )
 }
 
 /// Generate a SOT-223 (4-pin with thermal tab) footprint.
 pub fn fp_sot223() -> FootprintTemplate {
     let pitch = 2.3;
     let graphics = silk_rect(-3.3, -2.3, 3.3, 2.3);
-    FootprintTemplate {
-        name: "SOT-223".to_string(),
-        pads: vec![
-            smd_pad("1", -pitch, 3.15, 0.7, 1.5),
-            smd_pad("2", 0.0, 3.15, 0.7, 1.5),
-            smd_pad("3", pitch, 3.15, 0.7, 1.5),
-            smd_pad("4", 0.0, -3.15, 3.5, 1.5),
-        ],
-        graphics,
-    }
+    from_drawing(
+        FootprintTemplate {
+            name: "SOT-223".to_string(),
+            pads: vec![
+                smd_pad("1", -pitch, 3.15, 0.7, 1.5),
+                smd_pad("2", 0.0, 3.15, 0.7, 1.5),
+                smd_pad("3", pitch, 3.15, 0.7, 1.5),
+                smd_pad("4", 0.0, -3.15, 3.5, 1.5),
+            ],
+            graphics,
+        },
+        true,
+    )
 }
 
 /// Generate a pin header footprint.
@@ -299,11 +321,14 @@ pub fn fp_pin_header(rows: u32, cols: u32) -> FootprintTemplate {
     let half_h = ((cols - 1) as f64 * pitch) / 2.0 + 1.5;
     let graphics = silk_rect(-half_w, -half_h, half_w, half_h);
 
-    FootprintTemplate {
-        name: format!("PinHeader_{rows}x{cols}"),
-        pads,
-        graphics,
-    }
+    from_drawing(
+        FootprintTemplate {
+            name: format!("PinHeader_{rows}x{cols}"),
+            pads,
+            graphics,
+        },
+        false,
+    )
 }
 
 // ============================================================================

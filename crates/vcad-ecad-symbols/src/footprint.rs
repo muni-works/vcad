@@ -24,7 +24,9 @@
 //! else falls back to a *compact grid* of pads sized to stay on the board,
 //! flagged `matched: false`.
 
+use crate::outline::part;
 use serde::{Deserialize, Serialize};
+use vcad_ir::board_frame::flip_footprint_y;
 use vcad_ir::ecad::*;
 use vcad_ir::Vec2;
 
@@ -50,6 +52,108 @@ pub struct FootprintResolution {
     pub family: Option<String>,
     /// Human-readable explanation of what was generated or why it fell back.
     pub note: String,
+    /// Number of the pad under the body (e.g. `"33"` on a QFN-32), as KiCad
+    /// numbers it. Schematics often call that pin `"EP"`; a caller connects it
+    /// to this pad.
+    #[serde(
+        rename = "exposedPad",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub exposed_pad: Option<String>,
+}
+
+// ============================================================================
+// Board direction
+// ============================================================================
+
+/// Families whose functions below are written in their drawing's frame: y points
+/// down and pin 1 is where KiCad's top view has it, give or take a quarter turn.
+/// [`to_board`] brings them to the frame every template leaves here in.
+const DRAWN_Y_DOWN: &[&str] = &[
+    "SOT-23",
+    "SC-70",
+    "SOT-563",
+    "SOT-223",
+    "SOT-89",
+    "DPAK",
+    "D2PAK",
+    "TO-220",
+    "TOLL",
+    "PowerSON8",
+    "TO-277A",
+    "LGA-IMU",
+    "TI-DGX",
+    "PinHeader",
+    "Micro-Fit",
+    "Crystal",
+    "AMASS-XT",
+    "AMASS-LCB",
+    "USB-C",
+    "USB-Micro-B",
+];
+
+/// Of those, the ones drawn with their leads along the bottom edge. KiCad has
+/// them on the left, and a pick-and-place file counts the angle from there.
+const LEADS_AT_BOTTOM: &[&str] = &[
+    "SOT-23",
+    "SC-70",
+    "SOT-223",
+    "SOT-89",
+    "DPAK",
+    "D2PAK",
+    "TOLL",
+    "PowerSON8",
+    "TO-277A",
+];
+
+/// Bring a template from its drawing's frame to vcad's: y up, seen from above,
+/// at KiCad's zero angle.
+fn to_board(t: &mut FootprintTemplate, family: &str) {
+    if DRAWN_Y_DOWN.contains(&family) {
+        y_up(t, LEADS_AT_BOTTOM.contains(&family));
+    }
+}
+
+/// Turn a y-down template to y up, and with `turn` also a quarter clockwise, so
+/// that its bottom edge becomes the left one.
+pub(crate) fn y_up(t: &mut FootprintTemplate, turn: bool) {
+    flip_footprint_y(&mut t.pads, &mut t.graphics);
+    if !turn {
+        return;
+    }
+    let quarter = |p: &mut Vec2| *p = Vec2::new(p.y, 0.0 - p.x);
+    for p in &mut t.pads {
+        quarter(&mut p.position);
+        // The generator makes no other shapes.
+        if let PadShape::Rect { width, height } = &mut p.shape {
+            std::mem::swap(width, height);
+        }
+    }
+    for g in &mut t.graphics {
+        match g {
+            FootprintGraphic::Line { start, end, .. }
+            | FootprintGraphic::Rect { start, end, .. } => {
+                quarter(start);
+                quarter(end);
+            }
+            FootprintGraphic::Circle { center, .. } => quarter(center),
+            // The generator draws nothing else.
+            _ => {}
+        }
+    }
+}
+
+/// Give the pad under the body KiCad's number, one past the last lead.
+fn number_exposed_pad(t: &mut FootprintTemplate) -> Option<String> {
+    let last = t
+        .pads
+        .iter()
+        .filter_map(|p| p.number.parse::<u32>().ok())
+        .max()?;
+    let pad = t.pads.iter_mut().find(|p| p.number == "EP")?;
+    pad.number = (last + 1).to_string();
+    Some(pad.number.clone())
 }
 
 // ============================================================================
@@ -193,10 +297,12 @@ fn courtyard(hx: f64, hy: f64) -> FootprintGraphic {
     }
 }
 
-/// Body silk rectangle + pin-1 dot (top-left) + courtyard, for IC packages.
+/// Body silk rectangle + pin-1 dot + courtyard, for IC packages. The dot is at
+/// −x, +y: beside pin 1 of the dual-row and quad parts (y up), and of the parts
+/// drawn with y down and their leads at the bottom.
 fn ic_graphics(body_w: f64, body_h: f64) -> Vec<FootprintGraphic> {
     let mut g = silk_rect(-body_w / 2.0, -body_h / 2.0, body_w / 2.0, body_h / 2.0);
-    g.push(pin1_dot(-body_w / 2.0 - 0.4, -body_h / 2.0 - 0.4));
+    g.push(pin1_dot(-body_w / 2.0 - 0.4, body_h / 2.0 + 0.4));
     g.push(courtyard(body_w / 2.0 + 0.25, body_h / 2.0 + 0.25));
     g
 }
@@ -380,7 +486,7 @@ fn quad(
         pads.push(rect_smd(
             &num.to_string(),
             x,
-            row_center,
+            -row_center,
             lead_wid,
             lead_len,
         ));
@@ -404,7 +510,7 @@ fn quad(
         pads.push(rect_smd(
             &num.to_string(),
             x,
-            -row_center,
+            row_center,
             lead_wid,
             lead_len,
         ));
@@ -425,15 +531,14 @@ fn quad(
 // DIP (through-hole dual in-line)
 // ============================================================================
 
-fn dip(pins: u32) -> FootprintTemplate {
+fn dip(pins: u32, row_spacing: f64) -> FootprintTemplate {
     let pitch = 2.54;
-    let row_spacing = 7.62;
     let half = pins / 2;
     let top = (half as f64 - 1.0) / 2.0 * pitch;
-    // DIP IC leads are ~0.5mm round; drill the IPC gap (→ 0.7mm) with a wide
-    // hand-insert pad.
-    let drill = tht_drill(0.5);
-    let pad = tht_pad(drill, 0.45);
+    // A DIP lead is flat, up to 0.56 × 0.36 mm (MS-001): 0.67 mm across its
+    // corners. A 0.7 mm hole can come out smaller than that once plated.
+    let drill = 0.8;
+    let pad = tht_pad(drill, 0.4);
     let mut pads = Vec::new();
     for i in 0..half {
         let y = top - i as f64 * pitch;
@@ -462,7 +567,7 @@ fn dip(pins: u32) -> FootprintTemplate {
         row_spacing / 2.0 + 1.5,
         body_h / 2.0,
     );
-    graphics.push(pin1_dot(-row_spacing / 2.0, -body_h / 2.0 + 1.0));
+    graphics.push(pin1_dot(-row_spacing / 2.0, body_h / 2.0 + 0.5));
     FootprintTemplate {
         name: format!("DIP-{pins}"),
         pads,
@@ -1066,6 +1171,11 @@ fn delimited_contains(s: &str, token: &str) -> bool {
         from = i + 1;
     }
     false
+}
+
+/// Size of the pad under the body, from KiCad's `_EP3.1x3.1mm`.
+fn named_exposed_pad(base: &str) -> Option<(f64, f64)> {
+    base.find("_EP").and_then(|i| body_mm(&base[i + 3..]))
 }
 
 /// Build a QFN land pattern via the unified parametric generator
@@ -2028,8 +2138,9 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
         };
         return Some((sot_dual(name, pins, 0.95, 1.1, 0.6, 0.9), "SOT-23"));
     }
-    if base.contains("SC-70") || base.contains("SOT-353") || base.contains("SOT-363") {
-        let pins = family_pins(base, &["SOT-353-", "SOT-363-", "SC-70-"], 5).max(3);
+    let small = [("SOT-323", 3), ("SOT-353", 5), ("SOT-363", 6), ("SC-70", 5)];
+    if let Some((_, pins)) = small.into_iter().find(|(name, _)| base.contains(name)) {
+        let pins = family_pins(base, &["SC-70-"], pins).max(3);
         return Some((
             sot_dual(format!("SC-70-{pins}"), pins, 0.65, 0.95, 0.4, 0.7),
             "SC-70",
@@ -2085,10 +2196,11 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
                 .map(|(w, _)| w)
                 .unwrap_or((pins / 4) as f64 * pitch + 1.0);
             let ep = (body * 0.55).max(1.0);
+            let named_ep = named_exposed_pad(base);
             // Prefer the unified parametric generator (one PackageClass →
             // footprint + symbol + 3D body in one pass); fall back to the
             // legacy table only if derivation ever fails.
-            let template = qfn_via_derive(pins, pitch, body, ep).unwrap_or_else(|| {
+            let mut template = qfn_via_derive(pins, pitch, body, ep).unwrap_or_else(|| {
                 let row_center = body / 2.0 - 0.25;
                 quad(
                     format!("QFN-{pins}"),
@@ -2100,6 +2212,12 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
                     Some(ep),
                 )
             });
+            if let (Some((w, h)), Some(pad)) = (named_ep, template.pads.last_mut()) {
+                pad.shape = PadShape::Rect {
+                    width: w,
+                    height: h,
+                };
+            }
             return Some((template, "QFN"));
         }
     }
@@ -2114,13 +2232,9 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
         let body = body_mm(base).map(|(w, _)| w).unwrap_or(2.0);
         // Dual no-lead: pads on left & right, tight.
         let mut fp = dual_lr(format!("DFN-{pins}"), pins, pitch, body, 0.45, 0.25);
-        fp.pads.push(rect_smd(
-            "EP",
-            0.0,
-            0.0,
-            (body * 0.5).max(0.8),
-            pins as f64 / 2.0 * pitch * 0.6,
-        ));
+        let (ep_w, ep_h) = named_exposed_pad(base)
+            .unwrap_or(((body * 0.5).max(0.8), pins as f64 / 2.0 * pitch * 0.6));
+        fp.pads.push(rect_smd("EP", 0.0, 0.0, ep_w, ep_h));
         return Some((fp, "DFN"));
     }
 
@@ -2175,19 +2289,17 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
         let pitch = float_after(base, "_P").unwrap_or(0.65);
         let body_w = body_mm(base).map(|(w, _)| w).unwrap_or(4.4);
         let mut fp = dual_lr(format!("HTSSOP-{pins}"), pins, pitch, body_w, 1.0, 0.3);
-        let (ep_w, ep_h) = base
-            .find("_EP")
-            .and_then(|i| body_mm(&base[i + 3..]))
-            .unwrap_or((
-                (body_w * 0.55).max(1.5),
-                (pins as f64 / 2.0 * pitch * 0.55).max(1.5),
-            ));
+        let (ep_w, ep_h) = named_exposed_pad(base).unwrap_or((
+            (body_w * 0.55).max(1.5),
+            (pins as f64 / 2.0 * pitch * 0.55).max(1.5),
+        ));
         fp.pads.push(rect_smd("EP", 0.0, 0.0, ep_w, ep_h));
         return Some((fp, "HTSSOP"));
     }
 
     // --- SOIC / SO / SOP / SSOP / TSSOP / MSOP / VSSOP ----------------------
     // Longest markers first so TSSOP isn't shadowed by SOP/SO.
+    let named_width = body_mm(base).map(|(w, _)| w);
     for (marker, pitch, body_w, lead_len, lead_wid, label) in [
         ("TSSOP-", 0.65, 4.4, 1.0, 0.3, "TSSOP"),
         ("VSSOP-", 0.5, 3.0, 0.9, 0.3, "VSSOP"),
@@ -2203,8 +2315,8 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
                 let mut fp = dual_lr(
                     format!("SOIC-{pins}"),
                     pins,
-                    pitch,
-                    body_w,
+                    float_after(base, "_P").unwrap_or(pitch),
+                    named_width.unwrap_or(body_w),
                     lead_len,
                     lead_wid,
                 );
@@ -2213,9 +2325,7 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
                 // sized from the `_EP<w>x<h>mm` token. Dropping it silently
                 // lost the thermal/GND pad of LDOs and buck regulators.
                 if base.contains("-1EP") {
-                    if let Some((ep_w, ep_h)) =
-                        base.find("_EP").and_then(|i| body_mm(&base[i + 3..]))
-                    {
+                    if let Some((ep_w, ep_h)) = named_exposed_pad(base) {
                         fp.pads
                             .push(rect_smd(&(pins + 1).to_string(), 0.0, 0.0, ep_w, ep_h));
                     }
@@ -2229,7 +2339,8 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
     for marker in ["DIP-", "PDIP-"] {
         if let Some(pins) = uint_after(base, marker) {
             if pins >= 4 && pins.is_multiple_of(2) {
-                return Some((dip(pins), "DIP"));
+                let row = float_after(base, "_W").unwrap_or(7.62);
+                return Some((dip(pins, row), "DIP"));
             }
         }
     }
@@ -2294,6 +2405,49 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
 // Public API
 // ============================================================================
 
+/// The built-in footprint for a name, the number of its middle pad, and its
+/// family. The pads come from the package drawing where there is one.
+pub(crate) fn built_in(
+    base: &str,
+    pin_count: u32,
+) -> Option<(FootprintTemplate, Option<String>, &'static str)> {
+    let (mut template, family) = match_family(base, pin_count)?;
+    to_board(&mut template, family);
+    let Ok(part) = part(base, family, pin_count) else {
+        let exposed_pad = number_exposed_pad(&mut template);
+        return Some((template, exposed_pad, family));
+    };
+    template.pads = part.pads();
+    fit_courtyard(&mut template);
+    Some((
+        template,
+        part.exposed.map(|_| part.exposed_number()),
+        family,
+    ))
+}
+
+/// Widen a drawn courtyard until it holds every pad.
+fn fit_courtyard(t: &mut FootprintTemplate) {
+    let reach = t.pads.iter().fold((0.0_f64, 0.0_f64), |(x, y), p| {
+        let (x0, y0, x1, y1) = pad_extent(p);
+        (x.max(-x0).max(x1), y.max(-y0).max(y1))
+    });
+    for g in &mut t.graphics {
+        if let FootprintGraphic::Rect {
+            start,
+            end,
+            layer: PcbLayer::FCrtYd,
+            ..
+        } = g
+        {
+            let hx = end.x.abs().max(start.x.abs()).max(reach.0 + 0.25);
+            let hy = end.y.abs().max(start.y.abs()).max(reach.1 + 0.25);
+            *start = Vec2::new(-hx, -hy);
+            *end = Vec2::new(hx, hy);
+        }
+    }
+}
+
 /// Resolve a KiCad-style footprint id into a land pattern + resolution status.
 ///
 /// Parses the package family, pin count, pitch, and body size out of `name`
@@ -2303,8 +2457,9 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
 pub fn resolve_footprint(name: &str, pin_count: u32) -> FootprintResolution {
     let base = name.rsplit(':').next().unwrap_or(name);
 
-    if let Some((template, family)) = match_family(base, pin_count) {
+    if let Some((template, exposed_pad, family)) = built_in(base, pin_count) {
         return FootprintResolution {
+            exposed_pad,
             note: format!("matched {family} family ({} pads)", template.pads.len()),
             template: Some(template),
             matched: true,
@@ -2316,12 +2471,14 @@ pub fn resolve_footprint(name: &str, pin_count: u32) -> FootprintResolution {
     // stays on the board, but flagged so the caller can warn.
     match pin_count {
         0 => FootprintResolution {
+            exposed_pad: None,
             template: None,
             matched: false,
             family: None,
             note: format!("unrecognized footprint '{base}' and no pins to synthesize from"),
         },
         1 | 2 => FootprintResolution {
+            exposed_pad: None,
             template: Some(chip("0805")),
             matched: false,
             family: None,
@@ -2333,6 +2490,7 @@ pub fn resolve_footprint(name: &str, pin_count: u32) -> FootprintResolution {
             ),
         },
         n => FootprintResolution {
+            exposed_pad: None,
             template: Some(grid_fallback(n)),
             matched: false,
             family: None,
@@ -2456,7 +2614,7 @@ mod tests {
             panic!("expected rect pad");
         }
         assert!(
-            fp.pads.iter().any(|p| p.number == "EP"),
+            fp.pads.iter().any(|p| p.number == "41"),
             "exposed pad present"
         );
     }
@@ -2476,16 +2634,18 @@ mod tests {
 
     #[test]
     fn dpak_tab_is_pin2() {
-        // TO-252-3_TabPin2 = MOSFET: gate(1)/source(3) small leads, drain tab=2.
+        // TO-252-3_TabPin2 = MOSFET: gate(1)/source(3) small leads, drain tab=2,
+        // and the cut-off middle lead, which is the drain too.
         let r = resolve_footprint("Package_TO_SOT_SMD:TO-252-3_TabPin2", 3);
         assert!(r.matched);
         assert_eq!(r.family.as_deref(), Some("DPAK"));
         let fp = r.template.unwrap();
-        assert_eq!(fp.pads.len(), 3);
+        assert_eq!(fp.pads.len(), 4);
         let nums: Vec<&str> = fp.pads.iter().map(|p| p.number.as_str()).collect();
         assert!(nums.contains(&"1") && nums.contains(&"2") && nums.contains(&"3"));
         // Tab (pad 2) is the largest pad.
-        let tab = fp.pads.iter().find(|p| p.number == "2").unwrap();
+        let tab = fp.pads.last().unwrap();
+        assert_eq!(tab.number, "2");
         let area = |p: &Pad| match p.shape {
             PadShape::Rect { width, height } => width * height,
             PadShape::Circle { diameter } => diameter * diameter,
@@ -3141,7 +3301,7 @@ mod tests {
             let ep = fp
                 .pads
                 .iter()
-                .find(|p| p.number == "EP")
+                .find(|p| p.number == (pins + 1).to_string())
                 .unwrap_or_else(|| panic!("{id}: EP pad missing"));
             assert_eq!(ep.pad_type, PadType::SMD);
             assert!(
@@ -3155,7 +3315,7 @@ mod tests {
         let fp = resolve_footprint("Package_SO:HTSSOP-16-1EP_4.4x5mm_P0.65mm_EP3.4x5mm", 16)
             .template
             .unwrap();
-        let ep = fp.pads.iter().find(|p| p.number == "EP").unwrap();
+        let ep = fp.pads.iter().find(|p| p.number == "17").unwrap();
         match ep.shape {
             PadShape::Rect { width, height } => {
                 assert!((width - 3.4).abs() < 1e-9 && (height - 5.0).abs() < 1e-9);
@@ -3217,10 +3377,9 @@ mod tests {
     /// pads with DIFFERENT numbers overlap (same-number pads may abut: they
     /// are one terminal split into rectangles).
     fn power_fp(name: &str, family: &str) -> FootprintTemplate {
-        let r = resolve_footprint(name, 0);
-        assert!(r.matched, "{name}: {}", r.note);
-        assert_eq!(r.family.as_deref(), Some(family), "{name}");
-        let t = r.template.unwrap();
+        // In the drawing's own frame, before `to_board`.
+        let (t, found) = match_family(name, 0).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(found, family, "{name}");
         for (i, a) in t.pads.iter().enumerate() {
             for b in &t.pads[i + 1..] {
                 if a.number == b.number && !a.number.is_empty() {
