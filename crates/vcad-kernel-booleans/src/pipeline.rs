@@ -537,6 +537,27 @@ fn planar_wall_crossings(
     }
 }
 
+/// The distinct points where a face's boundary meets a plane, given the
+/// height above it.
+fn plane_crossings(edges: &[(Point3, Point3)], height: impl Fn(&Point3) -> f64) -> Vec<Point3> {
+    const TOL: f64 = 1e-6;
+    let mut crossings: Vec<Point3> = Vec::new();
+    for (p, q) in edges {
+        let (hp, hq) = (height(p), height(q));
+        let hit = if hp.abs() < TOL {
+            *p
+        } else if hq.abs() >= TOL && hp * hq < 0.0 {
+            *p + (*q - *p) * (hp / (hp - hq))
+        } else {
+            continue;
+        };
+        if !crossings.iter().any(|c| (*c - hit).norm() < TOL) {
+            crossings.push(hit);
+        }
+    }
+    crossings
+}
+
 /// The segments in which `other`'s flat walls cross a plane, and whether
 /// that is every wall reaching it. A curved or re-entrant wall is left out.
 fn flat_wall_segments(
@@ -548,33 +569,10 @@ fn flat_wall_segments(
     let height = |p: &Point3| (*p - origin).dot(normal);
     let mut segments = Vec::new();
     let mut all_flat = true;
-    for (fid, face) in &other.topology.faces {
-        let mut crossings: Vec<Point3> = Vec::new();
-        let mut any_off_plane = false;
-        for lp in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
-            let verts: Vec<Point3> = other
-                .topology
-                .loop_half_edges(lp)
-                .map(|he| other.topology.vertices[other.topology.half_edges[he].origin].point)
-                .collect();
-            any_off_plane |= verts.iter().any(|p| height(p).abs() >= TOL);
-            for i in 0..verts.len() {
-                let (p, q) = (verts[i], verts[(i + 1) % verts.len()]);
-                let (hp, hq) = (height(&p), height(&q));
-                let hit = if hp.abs() < TOL {
-                    Some(p)
-                } else if hq.abs() >= TOL && hp * hq < 0.0 {
-                    Some(p + (q - p) * (hp / (hp - hq)))
-                } else {
-                    None
-                };
-                let Some(hit) = hit else { continue };
-                if !crossings.iter().any(|c| (*c - hit).norm() < TOL) {
-                    crossings.push(hit);
-                }
-            }
-        }
-        if crossings.is_empty() || !any_off_plane {
+    for fid in other.topology.faces.keys() {
+        let edges = face_boundary(other, fid);
+        let crossings = plane_crossings(&edges, height);
+        if crossings.is_empty() || edges.iter().all(|(p, _)| height(p).abs() < TOL) {
             continue;
         }
         if !split::is_planar_face(other, fid) || crossings.len() != 2 {
@@ -644,20 +642,7 @@ fn clear_of_boundary(
     face_id: FaceId,
     loops: Vec<Vec<Point3>>,
 ) -> Vec<Vec<Point3>> {
-    let face = &solid.topology.faces[face_id];
-    let boundary: Vec<(Point3, Point3)> = std::iter::once(face.outer_loop)
-        .chain(face.inner_loops.iter().copied())
-        .flat_map(|lp| {
-            let verts: Vec<Point3> = solid
-                .topology
-                .loop_half_edges(lp)
-                .map(|he| solid.topology.vertices[solid.topology.half_edges[he].origin].point)
-                .collect();
-            (0..verts.len())
-                .map(|i| (verts[i], verts[(i + 1) % verts.len()]))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let boundary = face_boundary(solid, face_id);
     loops
         .into_iter()
         .filter(|l| {
@@ -692,22 +677,158 @@ fn loop_edges(loops: &[Vec<Point3>]) -> impl Iterator<Item = (Point3, Point3)> +
         .flat_map(|l| (0..l.len()).map(move |i| (l[i], l[(i + 1) % l.len()])))
 }
 
-/// Move the cuts of holes that lie wholly inside a planar face out of
-/// `splits` where other cuts cross the same face.
+/// The edges of open vertex chains.
+fn chain_edges(chains: &[Vec<Point3>]) -> impl Iterator<Item = (Point3, Point3)> + '_ {
+    chains
+        .iter()
+        .flat_map(|c| c.windows(2).map(|w| (w[0], w[1])))
+}
+
+/// Whether two segments have the same ends.
+fn same_segment(a: &(Point3, Point3), b: &(Point3, Point3)) -> bool {
+    let same = |p: &Point3, q: &Point3| (*p - *q).norm() < 1e-6;
+    (same(&a.0, &b.0) && same(&a.1, &b.1)) || (same(&a.0, &b.1) && same(&a.1, &b.0))
+}
+
+/// The edges of one loop of a face.
+fn loop_edges_of(solid: &BRepSolid, lp: vcad_kernel_topo::LoopId) -> Vec<(Point3, Point3)> {
+    let verts: Vec<Point3> = solid
+        .topology
+        .loop_half_edges(lp)
+        .map(|he| solid.topology.vertices[solid.topology.half_edges[he].origin].point)
+        .collect();
+    loop_edges(&[verts]).collect()
+}
+
+/// The edges of a face's boundary and holes.
+fn face_boundary(solid: &BRepSolid, face_id: FaceId) -> Vec<(Point3, Point3)> {
+    let face = &solid.topology.faces[face_id];
+    std::iter::once(face.outer_loop)
+        .chain(face.inner_loops.iter().copied())
+        .flat_map(|lp| loop_edges_of(solid, lp))
+        .collect()
+}
+
+/// Distance from a point to a segment.
+fn point_to_segment(p: &Point3, r: &Point3, s: &Point3) -> f64 {
+    let v = *s - *r;
+    let t = ((*p - *r).dot(v) / v.norm_squared().max(1e-18)).clamp(0.0, 1.0);
+    (*p - (*r + v * t)).norm()
+}
+
+/// The parts of `segments` running through a planar face, cut off where they
+/// meet its boundary or a hole. A stretch along the boundary is left out.
+fn clip_to_face(
+    solid: &BRepSolid,
+    face_id: FaceId,
+    segments: &[(Point3, Point3)],
+) -> Vec<(Point3, Point3)> {
+    const TOL: f64 = 1e-6;
+    let boundary = face_boundary(solid, face_id);
+    let Some((_, normal)) = face_plane(solid, face_id) else {
+        return Vec::new();
+    };
+    let mut inside = Vec::new();
+    for (p, q) in segments {
+        let u = *q - *p;
+        let len = u.norm();
+        if len < TOL {
+            continue;
+        }
+        let mut stops: Vec<(f64, Point3)> = vec![(0.0, *p), (1.0, *q)];
+        for (r, s) in &boundary {
+            for end in [r, s] {
+                let t = (*end - *p).dot(u) / (len * len);
+                if (*end - (*p + u * t)).norm() < TOL {
+                    stops.push((t, *end));
+                }
+            }
+            let v = *s - *r;
+            let det = u.cross(v).dot(normal);
+            if det.abs() < 1e-9 * len * v.norm() {
+                continue;
+            }
+            let t = (*r - *p).cross(v).dot(normal) / det;
+            let k = (*r - *p).cross(u).dot(normal) / det;
+            if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&k) {
+                stops.push((t, *p + u * t));
+            }
+        }
+        stops.retain(|(t, _)| (-TOL / len..=1.0 + TOL / len).contains(t));
+        stops.sort_by(|x, y| x.0.total_cmp(&y.0));
+        stops.dedup_by(|x, y| (x.1 - y.1).norm() < TOL);
+        for w in stops.windows(2) {
+            let (from, to) = (w[0].1, w[1].1);
+            let mid = from + (to - from) * 0.5;
+            if boundary
+                .iter()
+                .all(|(r, s)| point_to_segment(&mid, r, s) > TOL)
+                && trim::point_in_face(solid, face_id, &mid)
+            {
+                inside.push((from, to));
+            }
+        }
+    }
+    inside
+}
+
+/// Where `segments` cross a planar face from boundary to boundary with at
+/// least one corner on the way. Each chain runs from one end to the other.
+fn chains_across(
+    solid: &BRepSolid,
+    face_id: FaceId,
+    segments: &[(Point3, Point3)],
+) -> Vec<Vec<Point3>> {
+    const TOL: f64 = 1e-5;
+    let (position, neighbors) = vertex_graph(segments);
+    let outer = loop_edges_of(solid, solid.topology.faces[face_id].outer_loop);
+    let boundary = face_boundary(solid, face_id);
+    let near = |edges: &[(Point3, Point3)], p: &Point3| {
+        edges.iter().any(|(r, s)| point_to_segment(p, r, s) < TOL)
+    };
+    let mut ends: Vec<[i64; 3]> = neighbors
+        .keys()
+        .copied()
+        .filter(|k| near(&outer, &position[k]))
+        .collect();
+    ends.sort();
+    let mut chains = Vec::new();
+    for start in &ends {
+        for first in &neighbors[start] {
+            let mut chain = vec![position[start]];
+            let (mut prev, mut at) = (*start, *first);
+            while !near(&boundary, &position[&at]) && neighbors[&at].len() == 2 {
+                chain.push(position[&at]);
+                let n = &neighbors[&at];
+                let next = if n[0] != prev { n[0] } else { n[1] };
+                prev = at;
+                at = next;
+            }
+            // Every chain is met from both of its ends.
+            if chain.len() > 1 && at > *start && ends.contains(&at) {
+                chain.push(position[&at]);
+                chains.push(chain);
+            }
+        }
+    }
+    chains
+}
+
+/// Move the cuts that are outlines on a planar face out of `splits`: holes
+/// lying wholly inside it, where other cuts cross the same face, and
+/// notches running from boundary to boundary around a corner.
 ///
 /// One tool can do both at once: a window through a plate's edge and, beside
-/// it, a flat-walled hole. The window's cuts run from boundary to boundary
-/// and split the face; the hole is an outline in one of the pieces. Cut chord
-/// by chord with the rest it shatters the face, see
-/// [`is_interior_polygon_section`].
-fn take_interior_sections(
+/// it, a flat-walled hole. Cut chord by chord either one shatters the face,
+/// see [`is_interior_polygon_section`].
+fn take_partial_sections(
     solid: &BRepSolid,
     other: &BRepSolid,
     splits: &mut HashMap<FaceId, FaceSplits>,
 ) -> Vec<(FaceId, FaceSplits)> {
     let mut faces: Vec<FaceId> = splits
         .iter()
-        .filter(|(fid, list)| list.len() > 3 && split::is_planar_face(solid, **fid))
+        .filter(|(fid, list)| list.len() > 1 && split::is_planar_face(solid, **fid))
         .map(|(fid, _)| *fid)
         .collect();
     faces.sort();
@@ -717,38 +838,40 @@ fn take_interior_sections(
             continue;
         };
         let (segments, _) = flat_wall_segments(other, origin, normal);
-        let inside = clear_of_boundary(solid, fid, simple_loops(&segments).0);
-        if inside.is_empty() {
+        let clipped = clip_to_face(solid, fid, &segments);
+        let holes = clear_of_boundary(solid, fid, simple_loops(&clipped).0);
+        let chains = chains_across(solid, fid, &clipped);
+        let outlines: Vec<(Point3, Point3)> =
+            loop_edges(&holes).chain(chain_edges(&chains)).collect();
+        if outlines.is_empty() {
             continue;
         }
-        let of_a_hole = |p: &Point3| inside.iter().flatten().any(|q| (*p - *q).norm() < 1e-6);
-        let rest: Vec<(Point3, Point3)> = segments
-            .iter()
-            .copied()
-            .filter(|(p, _)| !of_a_hole(p))
+        let rest: Vec<(Point3, Point3)> = clipped
+            .into_iter()
+            .filter(|s| !outlines.iter().any(|o| same_segment(s, o)))
             .collect();
         // A line that also carries a wall of something else splits the face.
         let list = splits.remove(&fid).expect("key was just read");
-        let (holes, others): (FaceSplits, FaceSplits) =
+        let (partial, others): (FaceSplits, FaceSplits) =
             list.into_iter().partition(|(curve, _, _)| match curve {
                 ssi::IntersectionCurve::Line(l) => {
-                    line_carries_one_of(l, loop_edges(&inside))
+                    line_carries_one_of(l, outlines.iter().copied())
                         && !line_carries_one_of(l, rest.iter().copied())
                 }
                 _ => false,
             });
         splits.insert(fid, others);
-        if !holes.is_empty() {
-            taken.push((fid, holes));
+        if !partial.is_empty() {
+            taken.push((fid, partial));
         }
     }
     taken
 }
 
-/// Cut the holes taken by [`take_interior_sections`] out of the pieces the
+/// Cut the outlines taken by [`take_partial_sections`] out of the pieces the
 /// other cuts left of their face. `before` are the solid's faces before any
 /// cut. Gives back the pieces of the face with the cuts that found no outline.
-fn imprint_interior_sections(
+fn imprint_partial_sections(
     solid: &mut BRepSolid,
     face_id: FaceId,
     surface_index: usize,
@@ -756,7 +879,7 @@ fn imprint_interior_sections(
     cuts: FaceSplits,
     other: &BRepSolid,
 ) -> Vec<(FaceId, FaceSplits)> {
-    let mut pieces: Vec<FaceId> = solid
+    let mut open: Vec<FaceId> = solid
         .topology
         .faces
         .iter()
@@ -765,35 +888,58 @@ fn imprint_interior_sections(
         })
         .map(|(fid, _)| fid)
         .collect();
-    pieces.sort();
-    let plane = pieces.iter().find_map(|&f| face_plane(solid, f));
-    let mut done: Vec<Vec<Point3>> = Vec::new();
-    if let Some((origin, normal)) = plane {
-        for outline in simple_loops(&section_segments(other, origin, normal)).0 {
-            let target = pieces
-                .iter()
-                .copied()
-                .find(|&f| !clear_of_boundary(solid, f, vec![outline.clone()]).is_empty());
-            let Some(target) = target else { continue };
-            let wanted = cuts.iter().any(|(curve, _, _)| match curve {
-                ssi::IntersectionCurve::Line(l) => {
-                    line_carries_one_of(l, loop_edges(std::slice::from_ref(&outline)))
-                }
-                _ => false,
-            });
-            if !wanted {
-                continue;
+    open.sort();
+    let Some((origin, normal)) = open.iter().find_map(|&f| face_plane(solid, f)) else {
+        return Vec::new();
+    };
+    let mut segments = section_segments(other, origin, normal);
+    segments.extend(uncut_wall_segments(other, origin, normal));
+    segments.retain(|s| {
+        cuts.iter().any(|(curve, _, _)| match curve {
+            ssi::IntersectionCurve::Line(l) => line_carries_one_of(l, std::iter::once(*s)),
+            _ => false,
+        })
+    });
+    let mut pieces = Vec::new();
+    let mut done: Vec<(Point3, Point3)> = Vec::new();
+    let mut missed: Vec<(Point3, Point3)> = Vec::new();
+    while let Some(piece) = open.pop() {
+        let clipped = clip_to_face(solid, piece, &segments);
+        let mut parts = None;
+        for chain in chains_across(solid, piece, &clipped) {
+            let (from, to) = (chain[0], chain[chain.len() - 1]);
+            let edges: Vec<_> = chain_edges(std::slice::from_ref(&chain)).collect();
+            let curve = ssi::IntersectionCurve::Sampled(chain);
+            let faces = split::split_face_by_curve(solid, piece, &curve, &from, &to).sub_faces;
+            if faces.len() > 1 {
+                done.extend(edges);
+                parts = Some(faces);
+                break;
             }
-            let result = split::split_planar_face_by_closed_loop(solid, target, &outline);
-            pieces.retain(|&f| f != target);
-            pieces.extend(result.sub_faces);
-            done.push(outline);
+        }
+        if parts.is_none() {
+            let holes = clear_of_boundary(solid, piece, simple_loops(&clipped).0);
+            if let Some(outline) = holes.first() {
+                done.extend(loop_edges(std::slice::from_ref(outline)));
+                parts =
+                    Some(split::split_planar_face_by_closed_loop(solid, piece, outline).sub_faces);
+            }
+        }
+        match parts {
+            Some(faces) => open.extend(faces),
+            None => {
+                missed.extend(clipped);
+                pieces.push(piece);
+            }
         }
     }
     let left: FaceSplits = cuts
         .into_iter()
         .filter(|(curve, _, _)| match curve {
-            ssi::IntersectionCurve::Line(l) => !line_carries_one_of(l, loop_edges(&done)),
+            ssi::IntersectionCurve::Line(l) => {
+                !line_carries_one_of(l, done.iter().copied())
+                    || line_carries_one_of(l, missed.iter().copied())
+            }
             _ => true,
         })
         .collect();
@@ -866,6 +1012,33 @@ fn section_segments(
     segments
 }
 
+/// Where `other`'s flat walls run through a plane without having been split
+/// at it.
+fn uncut_wall_segments(
+    other: &BRepSolid,
+    origin: Point3,
+    normal: vcad_kernel_math::Vec3,
+) -> Vec<(Point3, Point3)> {
+    let height = |p: &Point3| (*p - origin).dot(normal);
+    let mut segments = Vec::new();
+    for fid in other.topology.faces.keys() {
+        let edges = face_boundary(other, fid);
+        let (lo, hi) = edges
+            .iter()
+            .map(|(p, _)| height(p))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
+                (lo.min(h), hi.max(h))
+            });
+        if lo > -1e-6 || hi < 1e-6 || !split::is_planar_face(other, fid) {
+            continue;
+        }
+        if let [p, q] = plane_crossings(&edges, height)[..] {
+            segments.push((p, q));
+        }
+    }
+    segments
+}
+
 /// Chain segments into closed vertex loops. Empty unless they form simple
 /// loops, every vertex meeting exactly two distinct neighbours.
 fn chain_into_loops(segments: &[(Point3, Point3)]) -> Vec<Vec<Point3>> {
@@ -877,9 +1050,11 @@ fn chain_into_loops(segments: &[(Point3, Point3)]) -> Vec<Vec<Point3>> {
     }
 }
 
-/// The simple closed loops among `segments`, and whether that is all of them.
-/// Whatever is connected to an open end or a branch is left out.
-fn simple_loops(segments: &[(Point3, Point3)]) -> (Vec<Vec<Point3>>, bool) {
+/// The distinct ends of `segments`, and which of them are joined.
+#[allow(clippy::type_complexity)]
+fn vertex_graph(
+    segments: &[(Point3, Point3)],
+) -> (HashMap<[i64; 3], Point3>, HashMap<[i64; 3], Vec<[i64; 3]>>) {
     const TOL: f64 = 1e-6;
     type Key = [i64; 3];
     let key = |p: &Point3| -> Key {
@@ -907,11 +1082,18 @@ fn simple_loops(segments: &[(Point3, Point3)]) -> (Vec<Vec<Point3>>, bool) {
             around_q.push(kp);
         }
     }
-    let mut starts: Vec<Key> = neighbors.keys().copied().collect();
+    (position, neighbors)
+}
+
+/// The simple closed loops among `segments`, and whether that is all of them.
+/// Whatever is connected to an open end or a branch is left out.
+fn simple_loops(segments: &[(Point3, Point3)]) -> (Vec<Vec<Point3>>, bool) {
+    let (position, neighbors) = vertex_graph(segments);
+    let mut starts: Vec<[i64; 3]> = neighbors.keys().copied().collect();
     starts.sort();
     let mut visited = std::collections::HashSet::new();
     // Everything reachable from an open end or a branch.
-    let mut spoiled: Vec<Key> = starts
+    let mut spoiled: Vec<[i64; 3]> = starts
         .iter()
         .copied()
         .filter(|k| neighbors[k].len() != 2)
@@ -2542,8 +2724,8 @@ pub(crate) fn brep_boolean(
     let (mut splits_a, mut splits_b) = (splits_a, splits_b);
     let outlines_a = take_section_outlines(&a, &b, &mut splits_a);
     let outlines_b = take_section_outlines(&b, &a, &mut splits_b);
-    let holes_a = take_interior_sections(&a, &b, &mut splits_a);
-    let holes_b = take_interior_sections(&b, &a, &mut splits_b);
+    let holes_a = take_partial_sections(&a, &b, &mut splits_a);
+    let holes_b = take_partial_sections(&b, &a, &mut splits_b);
     let surfaces_of = |solid: &BRepSolid, holes: &[(FaceId, FaceSplits)]| -> Vec<usize> {
         holes
             .iter()
@@ -2602,13 +2784,13 @@ pub(crate) fn brep_boolean(
         }
     }
     for ((fid, cuts), surface) in holes_a.into_iter().zip(surfaces_a) {
-        for piece in imprint_interior_sections(&mut a, fid, surface, &before_a, cuts, &b) {
+        for piece in imprint_partial_sections(&mut a, fid, surface, &before_a, cuts, &b) {
             let single = HashMap::from([piece]);
             apply_splits_to_solid(&mut a, single, segments, "A", &b, &mut sphere_split_unsound);
         }
     }
     for ((fid, cuts), surface) in holes_b.into_iter().zip(surfaces_b) {
-        for piece in imprint_interior_sections(&mut b, fid, surface, &before_b, cuts, &a) {
+        for piece in imprint_partial_sections(&mut b, fid, surface, &before_b, cuts, &a) {
             let single = HashMap::from([piece]);
             apply_splits_to_solid(&mut b, single, segments, "B", &a, &mut sphere_split_unsound);
         }
