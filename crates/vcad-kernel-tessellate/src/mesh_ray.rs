@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use vcad_kernel_math::Point3;
 
+use crate::mesh_winding::GroupedMesh;
 use crate::TriangleMesh;
 
 /// Test if a point is inside a closed triangle mesh using ray casting with exact predicates.
@@ -388,6 +389,39 @@ pub fn remove_interior_membranes(mesh: &mut TriangleMesh) {
     }
 }
 
+/// A mesh turned so that the ray [`MeshRayIndex`] casts along +x runs along
+/// `sign` · `axis` of the original. Turned and indexed on first use.
+struct AxisView<'m> {
+    mesh: &'m TriangleMesh,
+    axis: usize,
+    sign: f64,
+    turned: &'m std::sync::OnceLock<TriangleMesh>,
+    index: std::sync::OnceLock<MeshRayIndex<'m>>,
+}
+
+impl AxisView<'_> {
+    fn index(&self) -> &MeshRayIndex<'_> {
+        self.index.get_or_init(|| {
+            MeshRayIndex::new(self.turned.get_or_init(|| {
+                let mut m = TriangleMesh::new();
+                m.indices = self.mesh.indices.clone();
+                m.vertices = self.mesh.vertices.clone();
+                for v in m.vertices.as_chunks_mut::<3>().0 {
+                    v.rotate_left(self.axis);
+                    v[0] *= self.sign as f32;
+                }
+                m
+            }))
+        })
+    }
+
+    fn point(&self, p: &Point3) -> Point3 {
+        let mut v = [p.x, p.y, p.z];
+        v.rotate_left(self.axis);
+        Point3::new(self.sign * v[0], v[1], v[2])
+    }
+}
+
 /// Below this many triangles the membrane probes run serially: the pass is
 /// already fast, and booleans call it mid-pipeline from inside their own
 /// parallel loops.
@@ -428,6 +462,19 @@ pub fn strip_membranes_once(mesh: &mut TriangleMesh) -> bool {
     let mut doomed = vec![false; ntri];
     {
         let index = MeshRayIndex::new(mesh);
+        let meshes: [std::sync::OnceLock<TriangleMesh>; 5] = Default::default();
+        let views: Vec<AxisView> = [(0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0)]
+            .into_iter()
+            .zip(&meshes)
+            .map(|((axis, sign), turned)| AxisView {
+                mesh,
+                axis,
+                sign,
+                turned,
+                index: std::sync::OnceLock::new(),
+            })
+            .collect();
+        let grouped = std::sync::OnceLock::new();
         let p = |i: u32| {
             let k = i as usize * 3;
             Point3::new(
@@ -474,8 +521,23 @@ pub fn strip_membranes_once(mesh: &mut TriangleMesh) -> bool {
             // → a floating flap (measured: an un-notched annulus fragment
             // left spanning a slot mouth). Either way it is not boundary.
             let (hi_in, lo_in) = (index.contains(&hi), index.contains(&lo));
+            // The parity comes from one ray, and a ray that slips through a
+            // crack reads the wrong side along its whole length: measured on
+            // a keyway that touches a bore, a crack a few µm wide condemned
+            // 17 triangles of the keyway's floor, and the repair closed the
+            // hole with a web across the slot. So rays go out the other five
+            // ways too, and where one disagrees the whole surface decides.
+            // One ray back is not enough: on a real part both met cracks for
+            // 124 good triangles.
             if hi_in == lo_in {
-                *doom = true;
+                let agree = |v: &AxisView| {
+                    let index = v.index();
+                    index.contains(&v.point(&hi)) == hi_in && index.contains(&v.point(&lo)) == lo_in
+                };
+                *doom = views.iter().all(agree)
+                    || !grouped
+                        .get_or_init(|| GroupedMesh::new(mesh))
+                        .separates_solid_from_void(&hi, &lo);
             }
         };
         if ntri >= PARALLEL_PROBE_MIN_TRIS {
@@ -546,6 +608,55 @@ mod tests {
         for q in quads {
             m.indices.extend([base + q[0], base + q[1], base + q[2]]);
             m.indices.extend([base + q[0], base + q[2], base + q[3]]);
+        }
+    }
+
+    /// Eight blocks beside each other. The first has a crack in its +x side,
+    /// 10 µm high along the whole edge to the top.
+    fn cracked_block() -> TriangleMesh {
+        let mut m = TriangleMesh::new();
+        for i in 0..8 {
+            let y = 20.0 * i as f32;
+            push_box(&mut m, [0.0, y, 0.0], [40.0, y + 10.0, 10.0]);
+        }
+        let base = (m.vertices.len() / 3) as u32;
+        m.vertices.extend([40.0, 0.0, 9.99, 40.0, 10.0, 9.99]);
+        for i in &mut m.indices[30..36] {
+            *i = match *i {
+                5 => base,
+                7 => base + 1,
+                other => other,
+            };
+        }
+        m
+    }
+
+    /// Rays along x that leave through the crack miss the +x side, and used
+    /// to condemn the top, up to 40 mm away from it.
+    #[test]
+    fn a_crack_does_not_cost_the_surface_behind_it() {
+        let mut m = cracked_block();
+        // Just below the top: the ray goes through the crack.
+        assert!(!MeshRayIndex::new(&m).contains(&Point3::new(5.0, 3.0, 9.999)));
+        let before = m.indices.clone();
+        assert!(!strip_membranes_once(&mut m), "real surface was removed");
+        assert_eq!(m.indices, before);
+    }
+
+    /// The second opinion must not save what the step is there for: a doubled
+    /// wall through the material, whichever way its two sheets face.
+    #[test]
+    fn walls_through_material_still_go() {
+        for back in [[0, 2, 1], [0, 1, 2]] {
+            let mut m = cracked_block();
+            let surface = m.indices.clone();
+            let base = (m.vertices.len() / 3) as u32;
+            m.vertices
+                .extend([20.0, 1.0, 1.0, 20.0, 9.0, 1.0, 20.0, 5.0, 9.0]);
+            m.indices.extend([base, base + 1, base + 2]);
+            m.indices.extend(back.map(|k| base + k));
+            assert!(strip_membranes_once(&mut m));
+            assert_eq!(m.indices, surface, "{back:?}");
         }
     }
 

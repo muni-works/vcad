@@ -24,6 +24,7 @@ pub mod frozen;
 pub mod manifold;
 pub mod mesh_props;
 pub mod mesh_ray;
+mod mesh_winding;
 pub use mesh_props::{compute_mesh_properties, MeshBBox, MeshProperties};
 pub mod placement;
 pub mod probe;
