@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 cfb = "0.7"
-roxmltree = "0.20"
+roxmltree = "0.21"
 vcad-ir = { workspace = true }
 vcad-ecad-package = { workspace = true }
 vcad-ecad-schematic = { workspace = true }
