@@ -47,30 +47,42 @@ fn stops(name: &str, pads: Vec<Pad>, y: BoardY) -> Option<String> {
     faults.into_iter().find(|f| f.blocks).map(|f| f.message)
 }
 
-fn size(p: &Pad) -> (f64, f64) {
-    let (w, h) = match &p.shape {
-        PadShape::Circle { diameter } => (*diameter, *diameter),
+/// Left, bottom, right and top edge of a pad's copper.
+fn bounds(p: &Pad) -> [f64; 4] {
+    let corners = |w: f64, h: f64| {
+        let (x, y) = (w / 2.0, h / 2.0);
+        [(-x, -y), (x, -y), (x, y), (-x, y)].map(|(x, y)| Vec2::new(x, y))
+    };
+    let points = match &p.shape {
+        PadShape::Circle { diameter } => corners(*diameter, *diameter).to_vec(),
         PadShape::Rect { width, height }
         | PadShape::Oval { width, height }
-        | PadShape::RoundRect { width, height, .. } => (*width, *height),
-        PadShape::Custom { .. } => (0.0, 0.0),
+        | PadShape::RoundRect { width, height, .. } => corners(*width, *height).to_vec(),
+        // Need not lie around the pad's position.
+        PadShape::Custom { vertices } => vertices.clone(),
     };
     let (sin, cos) = p.rotation.to_radians().sin_cos();
-    (
-        (w * cos).abs() + (h * sin).abs(),
-        (w * sin).abs() + (h * cos).abs(),
-    )
+    let start = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    points.iter().fold(start, |b, v| {
+        let x = p.position.x + v.x * cos - v.y * sin;
+        let y = p.position.y + v.x * sin + v.y * cos;
+        [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
+    })
 }
 
 /// Share of the smaller of two pads that lies on the other; `None` when they
 /// don't meet.
 fn overlap(a: &Pad, b: &Pad) -> Option<f64> {
-    let ((aw, ah), (bw, bh)) = (size(a), size(b));
-    let shared = |d: f64, p: f64, q: f64| ((p + q) / 2.0 - d.abs()).min(p).min(q);
-    let w = shared(a.position.x - b.position.x, aw, bw);
-    let h = shared(a.position.y - b.position.y, ah, bh);
-    let smaller = (aw * ah).min(bw * bh);
-    (w > 0.0 && h > 0.0).then(|| if smaller > 0.0 { w * h / smaller } else { 1.0 })
+    let (a, b) = (bounds(a), bounds(b));
+    let area = |r: [f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+    let w = a[2].min(b[2]) - a[0].max(b[0]);
+    let h = a[3].min(b[3]) - a[1].max(b[1]);
+    (w > 0.0 && h > 0.0).then(|| w * h / area(a).min(area(b)))
 }
 
 /// Every one of our pads and pegs has KiCad's of the same number and kind under at
