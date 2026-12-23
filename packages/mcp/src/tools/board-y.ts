@@ -193,6 +193,21 @@ function onTheWrongSide(pcb: Pcb, recorded: boolean): Footprint[] {
   });
 }
 
+/** How to get past a footprint that stops an export, complete without other docs. */
+function ownPadsHelp(refs: string): string {
+  const ref = refs.split(",")[0];
+  const pad = (number: string, x: number) =>
+    `{"number":"${number}","shape":{"type":"Rect","width":1,"height":1.3},"position":{"x":${x},"y":0}}`;
+  return (
+    `To give ${ref} its own pads, add them to it in the components of create_schematic, or of ` +
+    "update_schematic's root (which replaces the whole sheet, so send all of its parts and nets): " +
+    `{"ref":"${ref}", …, "pads":[${pad("1", -1)},${pad("2", 1)}]}, with one entry for each pin and the ` +
+    "datasheet's sizes in mm, y up, seen from the front; a through-hole pad also needs " +
+    '"padType":"THT" and "drill":{"diameter":0.8}. Then run place_components, which places all parts ' +
+    "again: the old positions and tracks are gone, so set the positions and route the board again"
+  );
+}
+
 function outlineMiddleTwice(vertices: Vec2[]): number {
   if (vertices.length === 0) return 0;
   const ys = vertices.map((v) => v.y);
@@ -243,10 +258,7 @@ export async function boardForExport(
   if (!faults.ok) return refuse(faults.message);
   const blocking = faults.value.filter((f) => f.blocks);
   if (blocking.length > 0) {
-    return refuse(
-      `${blocking.map((f) => f.message).join(" ")} Note that place_components lays the whole board out ` +
-        "again, so positions and tracks have to be made again",
-    );
+    return refuse(`${blocking.map((f) => f.message).join(" ")} ${ownPadsHelp(blocking[0].ref)}`);
   }
   notes.push(...faults.value.map((f) => f.message));
 

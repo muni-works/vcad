@@ -13,6 +13,7 @@ import {
   exportKicad,
   placeComponents,
   setPlacement,
+  updateSchematic,
   validateForFab,
 } from "../tools/ecad.js";
 import { importKicad } from "../tools/import-pcb.js";
@@ -301,6 +302,52 @@ describe("what can't be exported", () => {
     expect(json(await validateForFab({ document_id: id })).verdict).not.toBe("ready");
     expect(text(await validateForFab({ document_id: id }))).toContain("another program");
     expect(json(await describePcb({ document_id: id })).exportability.gerber_exportable).toBe(false);
+  });
+});
+
+describe("a part whose built-in pads stop the export", () => {
+  const nets = (n: number, ref: string) => Object.fromEntries(pins(n).map((p) => [`${ref}_${p.number}`, [`${ref}.${p.number}`]]));
+
+  it.each([
+    ["a family without a drawing", "USB-C", 24, /drawing/],
+    ["a short name", "QFN-16", 16, /full KiCad name/],
+  ])("is named with the reason and the way out: %s", async (_, footprint, n, why) => {
+    const id = await make([{ ref: "X1", footprint, pins: n, at: [30, 20, 0] }]);
+    const refused = await kicad(id);
+    expect(refused.isError).toBe(true);
+    expect(text(refused)).toContain(`X1 (${footprint})`);
+    expect(text(refused)).toMatch(why);
+    expect(text(refused)).toContain('{"ref":"X1", …, "pads":[{"number":"1","shape":');
+    expect(text(refused)).toMatch(/place_components.*route the board again/s);
+  });
+
+  it("is exported with its own pads", async () => {
+    const part = { ref: "J1", value: "x", footprint: "ScrewTerminal_1x02", pins: pins(2) };
+    const id = json(await createSchematic({ components: [part], nets: nets(2, "J1") })).document_id as string;
+    const place = { document_id: id, board_width: 30, board_height: 20 };
+    json(await placeComponents(place));
+    expect(text(await kicad(id))).toContain("J1");
+    // Unsymmetrical, so a mirrored part shows.
+    const pads = [
+      { number: "1", padType: "THT", shape: { type: "Rect", width: 2.4, height: 2.4 }, position: { x: -2.54, y: 1 }, drill: { diameter: 1.3 } },
+      { number: "2", padType: "THT", shape: { type: "Circle", diameter: 2.4 }, position: { x: 2.54, y: -0.5 }, drill: { diameter: 1.3 } },
+    ];
+    json(await updateSchematic({ document_id: id, root: { components: [{ ...part, pads }], nets: nets(2, "J1") } }));
+    json(await placeComponents(place));
+    expectSame(await written(await kicad(id)), board(id), (v) => 20 - v);
+  });
+
+  it("on an older board is right after placing the parts again", async () => {
+    const TSSOP = "Package_SO:TSSOP-16_4.4x5mm_P0.65mm";
+    const id = await make([{ ref: "U1", footprint: TSSOP, pins: 16, at: [30, 20, 0] }]);
+    older(board(id));
+    // As older versions stored it: the rows run the wrong way.
+    for (const p of board(id).footprints[0].pads) p.position.y = -p.position.y;
+    const refused = await kicad(id);
+    expect(refused.isError).toBe(true);
+    expect(text(refused)).toMatch(/U1.*mirrored.*place_components.*route the board again/s);
+    json(await placeComponents({ document_id: id, board_width: 60, board_height: 40 }));
+    expectSame(await written(await kicad(id)), board(id), (v) => 40 - v);
   });
 });
 
