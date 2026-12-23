@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashMap};
 use vcad_ir::ecad::{Footprint, FootprintGraphic, Pad, PadShape, PadType, Pcb, PcbLayer};
 use vcad_ir::Vec2;
 
-#[cfg(feature = "gpu")]
 use crate::geometry::PadHole;
+#[cfg(feature = "gpu")]
 use crate::spatial::CopperElement;
 use crate::spatial::{
     pad_geom, point_in_polygon, segment_polygon_intersects, segment_segment_distance, CopperGeom,
