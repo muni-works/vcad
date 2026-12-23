@@ -12992,8 +12992,7 @@ export async function addMotorWinding(args: Record<string, unknown>) {
           for (const fp of pcb.footprints) {
             for (const pad of fp.pads) {
               if (pad.net === net || !pad.layers.includes(t.layer)) continue;
-              const pw = padWorld(fp, pad);
-              if (pointSegDist(pw, t.a, t.b) < padApproxRadius(pad) + halfW + clearance) return false;
+              if (padSegDist(fp, pad, t.a, t.b) < halfW + clearance) return false;
             }
           }
         }
@@ -13012,8 +13011,7 @@ export async function addMotorWinding(args: Record<string, unknown>) {
           for (const fp of pcb.footprints) {
             for (const pad of fp.pads) {
               if (pad.net === net) continue;
-              const pw = padWorld(fp, pad);
-              if (Math.hypot(pw.x - v.x, pw.y - v.y) < padApproxRadius(pad) + viaR + clearance) {
+              if (padSegDist(fp, pad, v, v) < viaR + clearance) {
                 return false;
               }
             }
@@ -13362,7 +13360,29 @@ export function checkWinding(args: Record<string, unknown>) {
   };
 }
 
-/** Coarse pad radius from its shape, for feed-escape collision checks. */
+/** Distance from the segment ab to a pad's copper: 0 where they touch. A pad that
+ *  isn't round is taken as its rectangle, corners included. */
+function padSegDist(fp: Footprint, pad: Pad, a: Vec2, b: Vec2): number {
+  if (pad.shape.type === "Circle") {
+    return Math.max(0, pointSegDist(padWorld(fp, pad), a, b) - pad.shape.diameter / 2);
+  }
+  const { hx, hy } = padHalfExtents(pad.shape);
+  const turn = ((pad.rotation ?? 0) * Math.PI) / 180;
+  const [cos, sin] = [Math.cos(turn), Math.sin(turn)];
+  const corners = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]].map(([x, y]) =>
+    padWorld(fp, {
+      ...pad,
+      position: {
+        x: pad.position.x + x! * cos - y! * sin,
+        y: pad.position.y + x! * sin + y! * cos,
+      },
+    }),
+  );
+  if (pointInPolygon(a, corners)) return 0;
+  return Math.min(...corners.map((c, i) => windSegSegDist(a, b, c, corners[(i + 1) % 4]!)));
+}
+
+/** Coarse pad radius from its shape: how large to keep a via on it. */
 function padApproxRadius(pad: Pad): number {
   const s = pad.shape as { type: string; diameter?: number; width?: number; height?: number };
   if (s.type === "Circle") return (s.diameter ?? 1) / 2;
