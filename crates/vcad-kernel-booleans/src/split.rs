@@ -2735,21 +2735,11 @@ fn merge_circle_with_crossing_hole(
         if found.is_some() {
             return None; // crosses two holes: not handled here
         }
-        // Only a circular hole (a bore): its own SSI circle is fully cut, so
-        // `hole ∪ circle` is the final opening. A non-circular hole (a slot
-        // whose tool is trimmed by other faces) may only take part of this
-        // circle; leave that to the regular splitters.
-        let c = h.iter().fold(Vec3::zeros(), |acc, p| acc + p.to_vec()) / h.len() as f64;
-        let radii: Vec<f64> = h.iter().map(|p| (p.to_vec() - c).norm()).collect();
-        let (rmin, rmax) = radii
-            .iter()
-            .fold((f64::MAX, f64::MIN), |(lo, hi), &r| (lo.min(r), hi.max(r)));
-        if rmax - rmin > 1e-3 * rmax.max(1.0) {
-            continue;
-        }
         // A hole some coplanar sibling face still fills is a split boundary
         // from this same boolean, not an opening: the disk on the other side
-        // is classified later, so the circle cannot be merged into it.
+        // is classified later, so the circle cannot be merged into it. Only
+        // where the circle runs, though: what fills the hole elsewhere is
+        // cut from it by another circle and has no part in this one.
         let surface = brep.topology.faces[face_id].surface_index;
         let hole2: Vec<(f64, f64)> = h.iter().map(&p2).collect();
         let strictly_inside = |p: &Point3| {
@@ -2761,13 +2751,22 @@ fn merge_circle_with_crossing_hole(
                 })
         };
         let filled = brep.topology.faces.iter().any(|(fid, f)| {
-            fid != face_id
-                && f.surface_index == surface
-                && brep.topology.loop_half_edges(f.outer_loop).any(|he| {
-                    strictly_inside(
-                        &brep.topology.vertices[brep.topology.half_edges[he].origin].point,
-                    )
-                })
+            fid != face_id && f.surface_index == surface && {
+                let sibling: Vec<Point3> = brep
+                    .topology
+                    .loop_half_edges(f.outer_loop)
+                    .map(|he| brep.topology.vertices[brep.topology.half_edges[he].origin].point)
+                    .collect();
+                let outline: Vec<(f64, f64)> = sibling.iter().map(&p2).collect();
+                sibling
+                    .iter()
+                    .any(|p| dist(p) < r + eps && strictly_inside(p))
+                    || (outline.len() > 2
+                        && disk.iter().any(|p| {
+                            let (x, y) = p2(p);
+                            strictly_inside(p) && point_in_polygon_2d(x, y, &outline)
+                        }))
+            }
         });
         if filled {
             continue;
