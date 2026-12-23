@@ -7009,11 +7009,14 @@ mod ecad_wasm {
             .collect();
         files.sort_by(|a, b| a.name.cmp(&b.name));
 
+        // A through-hole pad without a hole counts too, so that the drill writer
+        // sees it instead of the file being left out.
         let has_holes = !pcb.vias.is_empty()
             || pcb
                 .footprints
                 .iter()
-                .any(|fp| fp.pads.iter().any(|p| p.drill.is_some()));
+                .flat_map(|fp| &fp.pads)
+                .any(|p| p.drill.is_some() || p.pad_type != vcad_ir::ecad::PadType::SMD);
         if has_holes {
             for (name, content) in vcad_ecad_export::excellon::generate_drill_files(&pcb)
                 .map_err(|e| JsError::new(&e.to_string()))?
@@ -7252,7 +7255,11 @@ mod ecad_wasm {
         let y = match y {
             "up" => BoardY::Up,
             "down" => BoardY::Down,
-            other => return Err(JsError::new(&format!("y must be up or down, not {other:?}"))),
+            other => {
+                return Err(JsError::new(&format!(
+                    "y must be up or down, not {other:?}"
+                )))
+            }
         };
         let faults = vcad_ecad_symbols::footprint_check::footprint_faults(&pcb, y);
         serde_json::to_string(&faults).map_err(|e| JsError::new(&e.to_string()))
