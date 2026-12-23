@@ -427,7 +427,9 @@ fn folded_triangles(model: &SheetMetalModel) -> Result<Vec<[Point3; 3]>, String>
     };
     triangles.extend(
         mesh.indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|t| [corner(t[0]), corner(t[1]), corner(t[2])]),
     );
     Ok(triangles)
@@ -1215,7 +1217,7 @@ fn flat_pattern_to_dto(flat: FlatPattern, fold_check: FoldCheckDto) -> FlatPatte
         creases,
         area_mm2: flat.area_mm2,
         bbox: [bbox.0 .0, bbox.0 .1, bbox.1 .0, bbox.1 .1],
-        drawn_from: has_bends.then(|| DrawnFromDto {
+        drawn_from: has_bends.then_some(DrawnFromDto {
             panel: flat.drawn_from.panel,
             normal: [
                 flat.drawn_from.normal.x,
@@ -1297,7 +1299,9 @@ mod tests {
         let mesh = crate::folded_sheet_solid(&model, 32).unwrap().to_mesh(128);
         let solid: Vec<[Point3; 3]> = mesh
             .indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|t| {
                 [t[0], t[1], t[2]].map(|i| {
                     let p = &mesh.vertices[3 * i as usize..][..3];
@@ -1716,7 +1720,9 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
     };
     let part: Vec<[Point3; 3]> = req
         .indices
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|t| [corner(t[0]), corner(t[1]), corner(t[2])])
         .collect();
     let root = &recovered.model.panels[recovered.model.root].frame_flat;
