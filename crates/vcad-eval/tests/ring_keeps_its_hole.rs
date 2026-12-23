@@ -171,6 +171,17 @@ fn a_pin_that_touches_the_ring_does_not_eat_it() {
     assert!((left - whole).abs() < 1e-3 * whole, "{left} of {whole}");
 }
 
+/// The kernel's own figure for a plain ring read 304 mm³ instead of 1754: the
+/// default fineness wasn't filled in.
+#[test]
+fn the_volume_figure_is_that_of_the_exported_mesh() {
+    let ring = eval(RING);
+    let (figure, mesh) = (ring.solid.as_ref().unwrap().volume(), volume(&ring));
+    assert!((figure - mesh).abs() < 1e-4 * mesh, "{figure}, mesh {mesh}");
+    let exact = 2.0 * std::f64::consts::PI.powi(2) * 10.0 * 9.0;
+    assert!((figure - exact).abs() < 0.02 * exact, "{figure} of {exact}");
+}
+
 /// Nothing left is right where a bigger block takes all of a smaller one, also
 /// when the two share faces.
 #[test]

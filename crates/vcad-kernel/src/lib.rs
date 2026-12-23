@@ -559,6 +559,7 @@ impl Solid {
     /// `major_radius` is the distance from the central axis to the tube center;
     /// `minor_radius` is the tube cross-section radius.
     pub fn torus(major_radius: f64, minor_radius: f64, segments: u32) -> Self {
+        let segments = resolve_segments(segments);
         let brep = vcad_kernel_primitives::make_torus(major_radius, minor_radius, segments);
         Self {
             names: Some(vcad_kernel_naming::seed_names(&brep, "torus")),
