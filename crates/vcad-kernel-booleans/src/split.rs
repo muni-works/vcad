@@ -393,6 +393,34 @@ fn merge_crossed_hole(
     Some((l1, l2))
 }
 
+/// Whether a polygon is too thin to be a face of its own, as when a cut runs
+/// along an existing edge.
+///
+/// Small alone is no reason: where one body's corner just pokes through
+/// another's side the piece is tiny, but the walls beside it are kept and
+/// need it.
+fn is_sliver(points: &[Point3]) -> bool {
+    const SMALL_AREA: f64 = 1e-3;
+    const THIN: f64 = 1e-4;
+    let Some(first) = points.first() else {
+        return true;
+    };
+    let area = 0.5
+        * points
+            .windows(2)
+            .map(|w| (w[0] - *first).cross(w[1] - *first))
+            .fold(vcad_kernel_math::Vec3::zeros(), |sum, n| sum + n)
+            .norm();
+    if area >= SMALL_AREA {
+        return false;
+    }
+    let reach = points
+        .iter()
+        .flat_map(|p| points.iter().map(move |q| (*p - *q).norm()))
+        .fold(0.0, f64::max);
+    area <= THIN * reach
+}
+
 /// Split a face along an intersection curve.
 ///
 /// The curve must already be trimmed to the face's domain. This function:
@@ -721,31 +749,8 @@ pub fn split_face_by_curve(
         };
     }
 
-    // Check for degenerate faces (zero or near-zero area)
-    // This can happen when the split line lies along an existing edge
-    fn polygon_area_3d(points: &[Point3]) -> f64 {
-        if points.len() < 3 {
-            return 0.0;
-        }
-        // Sum cross products of triangles from first vertex
-        let mut total = vcad_kernel_math::Vec3::zeros();
-        let p0 = points[0];
-        for i in 1..points.len() - 1 {
-            let e1 = points[i] - p0;
-            let e2 = points[i + 1] - p0;
-            total += e1.cross(e2);
-        }
-        0.5 * total.norm()
-    }
-
-    let area1 = polygon_area_3d(&loop1_points);
-    let area2 = polygon_area_3d(&loop2_points);
-    // Minimum area threshold - faces smaller than this are considered degenerate
-    // The value 0.001 catches thin strips while allowing legitimate small faces
-    let min_area = 0.001;
-
-    if area1 < min_area || area2 < min_area {
-        split_dbg!("sfbc: degenerate areas {area1:.5} {area2:.5}");
+    if is_sliver(&loop1_points) || is_sliver(&loop2_points) {
+        split_dbg!("sfbc: degenerate piece");
         // One of the faces is degenerate (near-zero area)
         // This happens when the split line lies along an existing edge
         return SplitResult {
@@ -1547,7 +1552,7 @@ fn split_planar_face_beside_hole(
     let holes = face.inner_loops.clone();
     let outer = loop_points(brep, face.outer_loop);
     let normal = winding(&outer);
-    if winding(&piece).norm() < 1e-3 || normal.norm() < 1e-12 {
+    if is_sliver(&piece) || normal.norm() < 1e-12 {
         return whole;
     }
     // The piece winds like its parent, a hole the other way.
