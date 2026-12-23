@@ -958,8 +958,8 @@ describe("THT drill sizing (drill = lead + ~0.2mm)", () => {
 
     // 2.54mm header: standard 1.0mm drill, not the old pitch-scaled 1.016mm.
     for (const d of drill("J1")) expect(d).toBeLessThanOrEqual(1.0 + 1e-9);
-    // JST-PH 0.5mm post → 0.7mm drill, not the old flat 1.0mm.
-    for (const d of drill("J2")) expect(d).toBeCloseTo(0.7, 6);
+    // JST-PH's 0.5 mm square post is 0.71 across its corners; JST asks for 0.7 to 0.8.
+    for (const d of drill("J2")) expect(d).toBeCloseTo(0.8, 6);
 
     // No self-inflicted hole-to-hole / annular / drill manufacturing flags.
     const drc = out(await runDrc({ document_id: id, detail: "full" }));

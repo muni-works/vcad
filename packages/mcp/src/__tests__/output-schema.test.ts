@@ -125,6 +125,7 @@ function addMountingHoles(pcb: Pcb) {
       value: "M3",
       footprintName: "MountingHole_3.2mm_M3",
       position: { x: h.x, y: h.y },
+      properties: { padSource: "inline" },
       pads: [
         {
           number: "1",

@@ -282,13 +282,15 @@ describe("a KiCad board with holes and pads vcad can't take over exactly", () =>
   it("says in the import what isn't right", async () => {
     const pad = (drill: string) =>
       `(pad "1" thru_hole oval (at 0 0 30) (size 2 3) (drill ${drill}) (layers "*.Cu" "*.Mask") (net 1 "A"))`;
-    expect((await load(pad("1"))).summary.warnings).toBeUndefined();
+    // Every import without edge clearance says so; that one is about something else.
+    const others = (w?: string[]) => (w ?? []).filter((m) => !m.includes("board's edge"));
+    expect(others((await load(pad("1"))).summary.warnings)).toEqual([]);
     const offset = await load(pad("1 (offset 0 0.5)"));
     expect(offset.summary.warnings.join(" ")).toContain("copper is in the wrong place");
     const polygon = (width: number) =>
       '(pad "3" smd custom (at 0 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 1 "A") (options (clearance outline) ' +
       `(anchor circle)) (primitives (gr_poly (pts (xy -2 -2) (xy 2 -2) (xy 2 2) (xy -2 2)) (width ${width}) (fill yes))))`;
-    expect((await load(polygon(0))).summary.warnings).toBeUndefined();
+    expect(others((await load(polygon(0))).summary.warnings)).toEqual([]);
     const wide = (await load(polygon(0.2))).summary.warnings.join(" ");
     expect(wide).toMatch(/J1 .*pad "3".*copper is wrong.*original KiCad file/s);
   });
@@ -424,7 +426,9 @@ describe("a part whose built-in pads stop the export", () => {
 });
 
 describe("list_footprints", () => {
-  const families = json(listFootprints({})).families as Array<Record<string, any>>;
+  // USB4105's pins have names and share pads: tested below with its real nets.
+  const all = json(listFootprints({})).families as Array<Record<string, any>>;
+  const families = all.filter((f) => f.family !== "USB4105");
 
   it.each(families.map((f) => [f.family, f] as const))("says whether %s can be exported", async (_, f) => {
     const id = await make([{ ref: "X1", footprint: f.example, pins: f.example_pins, at: [30, 20, 0] }]);
@@ -559,7 +563,17 @@ describe("a USB-C receptacle with its own name", () => {
     expectSame(await written(await kicad(id)), board(id), (v) => 30 - v);
   });
 
-  it("is reported when one of two contacts on one pad has no net", async () => {
-    expect((await faults(await usb(["A1", "A12", "B1"])))[0]).toBeGreaterThan(0);
+  it("can be exported, as list_footprints says", async () => {
+    const listed = (json(listFootprints({})).families as Array<Record<string, any>>).find((f) => f.family === "USB4105")!;
+    expect(listed.needs_own_pads).toBeUndefined();
+    const result = await kicad(await usb(["A1", "A12", "B1", "B12"]));
+    expect(result.isError ?? false, text(result)).toBe(false);
+  });
+
+  it("is refused with two nets on the two contacts that share a pad", async () => {
+    const id = await usb(["A1", "A12", "B1", "B12"]);
+    board(id).footprints[0].pads.find((p) => p.number === "B12")!.net = "VBUS";
+    expect((await faults(id))[0]).toBeGreaterThan(0);
+    expect((await kicad(id)).isError).toBe(true);
   });
 });
