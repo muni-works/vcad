@@ -1,0 +1,316 @@
+import { describe, expect, it, beforeEach } from "vitest";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { exportKicadPcb, parseKicadPcb } from "@vcad/engine";
+import { getPcbNodeIds, getNodePcb } from "@vcad/core";
+import type { Footprint, Pcb } from "@vcad/ir";
+import {
+  createSchematic,
+  describePcb,
+  exportGerber,
+  exportKicad,
+  placeComponents,
+  setPlacement,
+  validateForFab,
+} from "../tools/ecad.js";
+import { importKicad } from "../tools/import-pcb.js";
+import { boardDirection, boardForExport, boardForPicture, isOwnMirrorImage } from "../tools/board-y.js";
+import { documents, getSession, registerSession } from "../tools/session.js";
+
+type Result = { isError?: boolean; content: Array<{ text?: string }> };
+const text = (r: unknown): string => (r as Result).content.map((c) => c.text ?? "").join("\n");
+const json = (r: unknown): Record<string, any> => {
+  expect((r as Result).isError, text(r)).toBeFalsy();
+  return JSON.parse((r as Result).content[0].text!);
+};
+const board = (id: string): Pcb => {
+  const doc = getSession(id);
+  return getNodePcb(doc, getPcbNodeIds(doc)[0]!)!;
+};
+/** As saved before boards had a record. */
+const older = (pcb: Pcb): void => void delete (pcb as { record?: unknown }).record;
+
+const SOIC = "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm";
+const R0805 = "Resistor_SMD:R_0805";
+const pins = (n: number) => Array.from({ length: n }, (_, i) => ({ number: `${i + 1}`, name: `P${i + 1}` }));
+const SOT23 = [
+  { number: "1", shape: { type: "Rect", width: 1.3, height: 0.6 }, position: { x: -1, y: 0.95 } },
+  { number: "2", shape: { type: "Rect", width: 1.3, height: 0.6 }, position: { x: -1, y: -0.95 } },
+  { number: "3", shape: { type: "Rect", width: 1.3, height: 0.6 }, position: { x: 1, y: 0 } },
+];
+
+async function make(
+  parts: Array<{ ref: string; footprint: string; pins: number; pads?: unknown[]; at: [number, number, number]; side?: string }>,
+): Promise<string> {
+  const id = json(
+    await createSchematic({
+      components: parts.map((p) => ({
+        ref: p.ref,
+        value: "x",
+        footprint: p.footprint,
+        pins: pins(p.pins),
+        ...(p.pads ? { pads: p.pads } : {}),
+      })),
+      // Every pin on its own net, so a swapped pad shows.
+      nets: Object.fromEntries(
+        parts.flatMap((p) => pins(p.pins).map((n) => [`${p.ref}_${n.number}`, [`${p.ref}.${n.number}`]])),
+      ),
+    }),
+  ).document_id as string;
+  json(await placeComponents({ document_id: id, board_width: 60, board_height: 40 }));
+  json(
+    await setPlacement({
+      document_id: id,
+      placements: parts.map((p) => ({
+        ref: p.ref,
+        x: p.at[0],
+        y: p.at[1],
+        rotation: p.at[2],
+        ...(p.side ? { side: p.side } : {}),
+      })),
+    }),
+  );
+  return id;
+}
+
+const soicBoard = () =>
+  make([
+    { ref: "U1", footprint: SOIC, pins: 8, at: [15, 10, 0] },
+    { ref: "U2", footprint: SOIC, pins: 8, at: [40, 25, 30], side: "bottom" },
+  ]);
+
+/** Every pad on the board: where it is, its net and its copper. */
+function padsOf(pcb: Pcb): Map<string, { x: number; y: number; net?: string; copper: string }> {
+  const out = new Map();
+  for (const fp of pcb.footprints) {
+    const a = ((fp.rotation ?? 0) * Math.PI) / 180;
+    for (const p of fp.pads) {
+      const { x, y } = p.position;
+      out.set(`${fp.ref}.${p.number}`, {
+        x: fp.position.x + x * Math.cos(a) - y * Math.sin(a),
+        y: fp.position.y + x * Math.sin(a) + y * Math.cos(a),
+        net: p.net,
+        copper: p.layers.filter((l) => l.endsWith("Cu")).join(),
+      });
+    }
+  }
+  return out;
+}
+
+function expectSame(got: Pcb, want: Pcb, y: (v: number) => number): void {
+  const [a, b] = [padsOf(got), padsOf(want)];
+  expect([...a.keys()].sort()).toEqual([...b.keys()].sort());
+  for (const [name, pad] of b) {
+    const other = a.get(name)!;
+    expect(other.x, name).toBeCloseTo(pad.x, 3);
+    expect(other.y, name).toBeCloseTo(y(pad.y), 3);
+    expect([other.net, other.copper], name).toEqual([pad.net, pad.copper]);
+  }
+}
+
+const kicad = async (id: string, more = {}): Promise<Result> =>
+  (await exportKicad({
+    document_id: id,
+    filename: "b.kicad_pcb",
+    output_dir: mkdtempSync(join(tmpdir(), "board-y-")),
+    ...more,
+  })) as Result;
+const written = async (r: Result): Promise<Pcb> => {
+  const source = readFileSync(json(r).path as string, "utf8");
+  return (await parseKicadPcb(source))!;
+};
+/** Positions from the position file: ref → [x, y, rotation, side]. */
+const gerber = async (id: string, more = {}): Promise<Result> =>
+  (await exportGerber({
+    document_id: id,
+    require_clean_drc: false,
+    output_dir: mkdtempSync(join(tmpdir(), "board-y-")),
+    ...more,
+  })) as Result;
+const positions = (r: Result): Record<string, [number, number, number, string]> => {
+  const csv = readFileSync(join(json(r).output_dir as string, "pick_place.csv"), "utf8");
+  return Object.fromEntries(
+    csv.trim().split("\n").slice(1).map((l) => {
+      const c = l.split(",");
+      return [c[0], [Number(c[3]), Number(c[4]), Number(c[5]), c[6]] as [number, number, number, string]];
+    }),
+  );
+};
+
+beforeEach(() => documents.clear());
+
+describe("a board made here", () => {
+  it("is turned for KiCad and written as stored for fabrication", async () => {
+    const id = await soicBoard();
+    const stored = structuredClone(board(id));
+    // The board is 40 high from y = 0, so it stays on the same part of the sheet.
+    expectSame(await written(await kicad(id)), stored, (y) => 40 - y);
+    expect(positions(await gerber(id))).toMatchObject({ U1: [15, 10, 0, "Top"], U2: [40, 25, 30, "Bottom"] });
+    expect(board(id)).toEqual(stored);
+  });
+
+  it("survives export, import and export again", async () => {
+    const id = await soicBoard();
+    const first = readFileSync(json(await kicad(id)).path as string, "utf8");
+    const again = json(await importKicad({ content_base64: Buffer.from(first).toString("base64") })).document_id;
+    expectSame(await written(await kicad(again)), (await parseKicadPcb(first))!, (y) => y);
+    // Fabrication files of both show the same board, shifted by its height.
+    const [a, b] = [positions(await gerber(id)), positions(await gerber(again))];
+    for (const ref of ["U1", "U2"]) {
+      expect(b[ref][0]).toBeCloseTo(a[ref][0], 3);
+      expect(b[ref][1]).toBeCloseTo(a[ref][1] - 40, 3);
+      expect((((b[ref][2] - a[ref][2]) % 360) + 360) % 360).toBeCloseTo(0, 3);
+      expect(b[ref][3]).toBe(a[ref][3]);
+    }
+  });
+
+  it("keeps its record through save and load, and the kernel ignores it", async () => {
+    const id = await soicBoard();
+    const again = registerSession(JSON.parse(JSON.stringify(getSession(id))));
+    expect((board(again) as { record?: unknown }).record).toEqual({ origin: "vcad", laidOutIn: "mcp", y: "up" });
+    const bare = structuredClone(board(id));
+    older(bare);
+    expect(await exportKicadPcb(board(id))).toBe(await exportKicadPcb(bare));
+  });
+
+  it("tells its direction from its parts when it is older, resistors included", async () => {
+    const id = await make([{ ref: "R1", footprint: R0805, pins: 2, at: [10, 10, 0] }]);
+    older(board(id));
+    expect(boardDirection(board(id))).toMatchObject({ ok: true, y: "up", recorded: false });
+    expect((await kicad(id)).isError).toBeFalsy();
+  });
+});
+
+describe("a board from KiCad", () => {
+  async function imported(): Promise<{ id: string; source: string }> {
+    const source = readFileSync(json(await kicad(await soicBoard())).path as string, "utf8");
+    const id = json(await importKicad({ content_base64: Buffer.from(source).toString("base64") })).document_id;
+    return { id, source };
+  }
+
+  it("goes back to KiCad unturned and to fabrication turned", async () => {
+    const { id } = await imported();
+    const stored = structuredClone(board(id));
+    expectSame(await written(await kicad(id)), stored, (y) => y);
+    const at = positions(await gerber(id));
+    for (const fp of stored.footprints) expect(at[fp.ref][1]).toBeCloseTo(-fp.position.y, 3);
+  });
+
+  it("is refused without a record until the user names the program", async () => {
+    const { id } = await imported();
+    older(board(id));
+    for (const run of [kicad, gerber]) {
+      const refused = await run(id);
+      expect(refused.isError).toBe(true);
+      expect(text(refused)).toContain("board_made_in");
+      expect((await run(id, { board_made_in: "kicad" })).isError).toBeFalsy();
+    }
+    expect((board(id) as { record?: unknown }).record).toBeUndefined(); // the answer isn't stored
+    expect(text(await kicad(id, { board_made_in: "Fusion" }))).toContain("must be one of");
+  });
+
+  it("is refused when parts placed here are added, whatever the user says", async () => {
+    const { id } = await imported();
+    const other = await make([{ ref: "U9", footprint: SOIC, pins: 8, at: [30, 10, 90] }]);
+    board(id).footprints.push(structuredClone(board(other).footprints[0]));
+    for (const strip of [false, true]) {
+      if (strip) older(board(id));
+      for (const more of [{}, { board_made_in: "kicad" }, { board_made_in: "vcad_mcp" }]) {
+        const refused = await kicad(id, more);
+        expect(refused.isError).toBe(true);
+        expect(text(refused)).toContain("U9");
+      }
+    }
+  });
+});
+
+describe("what can't be exported", () => {
+  const unknown = (parts: Array<Partial<Footprint>>, record?: unknown): Pcb =>
+    ({ footprints: parts, outline: { vertices: [] }, ...(record ? { record } : {}) }) as unknown as Pcb;
+
+  it("never guesses", () => {
+    expect(boardDirection(unknown([])).ok).toBe(false);
+    expect(boardDirection(unknown([{ ref: "R1", properties: {} }])).ok).toBe(false);
+    // Values from a newer vcad are "not known", not the default.
+    const mcp = [{ ref: "R1", properties: { padSource: "generated" } }];
+    expect(boardDirection(unknown(mcp, { origin: "vcad", y: "sideways" })).ok).toBe(false);
+    expect(boardDirection(unknown(mcp, { origin: "newer", y: "up" })).ok).toBe(false);
+    expect(boardDirection(unknown(mcp, { origin: "vcad", y: "up" })).ok).toBe(true);
+    // Another program added a part.
+    const added = unknown([{ ref: "X1", properties: {} }], { origin: "vcad", laidOutIn: "mcp", y: "up" });
+    expect(boardDirection(added).ok).toBe(false);
+    // The user's word doesn't override the board's own data.
+    expect(boardDirection(unknown(mcp), "kicad").ok).toBe(false);
+    const loon = unknown([{ ref: "U1", properties: { footprint_id: "a:b" } }]);
+    expect(boardDirection(loon)).toMatchObject({ ok: true, y: "down" });
+  });
+
+  it("asks about typed-in pads on an older board, and says so in the result", async () => {
+    const id = await make([{ ref: "Q1", footprint: "Mine:SOT", pins: 3, pads: SOT23, at: [10, 10, 0] }]);
+    expect((await kicad(id)).isError).toBeFalsy();
+    older(board(id));
+    const refused = await kicad(id);
+    expect(refused.isError).toBe(true);
+    expect(text(refused)).toMatch(/Q1.*confirm_typed_pads/s);
+    const confirmed = json(await kicad(id, { confirm_typed_pads: true }));
+    expect(confirmed.board_notes.join(" ")).toContain("Q1");
+    expect((await kicad(id)).isError).toBe(true); // once per export
+  });
+
+  it("refuses a part whose side and pads disagree, and set_placement repairs it", async () => {
+    const id = await soicBoard();
+    older(board(id));
+    board(id).footprints.find((f) => f.ref === "U1")!.front = false;
+    const refused = await gerber(id);
+    expect(refused.isError).toBe(true);
+    expect(text(refused)).toMatch(/U1.*set_placement/s);
+    json(await setPlacement({ document_id: id, placements: [{ ref: "U1", side: "bottom" }] }));
+    expect((await gerber(id)).isError).toBeFalsy();
+  });
+
+  it("is not promised by validate_for_fab or describe_pcb", async () => {
+    const id = await soicBoard();
+    board(id).footprints[0].properties = {};
+    expect(json(await validateForFab({ document_id: id })).verdict).not.toBe("ready");
+    expect(text(await validateForFab({ document_id: id }))).toContain("another program");
+    expect(json(await describePcb({ document_id: id })).exportability.gerber_exportable).toBe(false);
+  });
+});
+
+describe("pictures", () => {
+  it("shows a KiCad board the right way round and draws an unknown one with a note", async () => {
+    const id = await soicBoard();
+    expect(await boardForPicture(board(id))).toEqual({ pcb: board(id) });
+    const down = structuredClone(board(id));
+    older(down);
+    for (const fp of down.footprints) fp.properties = {};
+    expect((await boardForPicture(down)).note).toContain("may be mirrored");
+    Object.assign(down, { record: { origin: "kicadPcb", y: "down" } });
+    expectSame((await boardForPicture(down)).pcb, down, (y) => 40 - y);
+  });
+});
+
+describe("isOwnMirrorImage", () => {
+  const pad = (number: string, x: number, y: number, rotation = 0) =>
+    ({ number, padType: "SMD", shape: { type: "Rect", width: 1, height: 2 }, position: { x, y }, rotation, layers: [] }) as Footprint["pads"][number];
+  it("sees which parts turning y over changes", () => {
+    expect(isOwnMirrorImage([pad("1", -1, 0), pad("2", 1, 0)])).toBe(true);
+    expect(isOwnMirrorImage([pad("1", 0, -1), pad("2", 0, 1)])).toBe(false); // pin 1 would move
+    expect(isOwnMirrorImage([pad("1", 0, 0, 30)])).toBe(false);
+    expect(isOwnMirrorImage([pad("1", 0, 0, 90)])).toBe(true);
+  });
+});
+
+describe("boardForExport", () => {
+  it("turns copper, holes, areas and rules with the parts", async () => {
+    const id = await soicBoard();
+    const pcb = structuredClone(board(id));
+    pcb.traces = [{ start: { x: 1, y: 2 }, end: { x: 3, y: 4 }, width: 0.2, layer: "FCu", net: "U1_1" }];
+    pcb.outline.cutouts = [[{ x: 5, y: 5 }, { x: 6, y: 5 }, { x: 6, y: 7 }]];
+    const turned = await boardForExport(pcb, "down");
+    if (!turned.ok) throw new Error(turned.message);
+    expect(turned.value.pcb.traces[0]).toMatchObject({ start: { x: 1, y: 38 }, end: { x: 3, y: 36 } });
+    expect(turned.value.pcb.outline.cutouts![0]).toContainEqual({ x: 6, y: 33 });
+  });
+});

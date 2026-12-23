@@ -251,6 +251,8 @@ export {
   footprintForName,
   resolveFootprint,
   placePart,
+  flipBoardY,
+  footprintFaults,
   computeRatsnest,
   componentMeshes,
   pcbPreviewMeshes,
@@ -317,6 +319,8 @@ export type {
   FootprintTemplate,
   FootprintResolution,
   PartMove,
+  BoardY,
+  FootprintFault,
   PlacedPart,
   MotorSpecInput,
   MotorPerformanceResult,
@@ -3114,6 +3118,9 @@ export class Engine {
     ) as Document;
     // The wire format omits serde-default fields; restore them so the source
     // reads explicitly fresh (`diverged: false`) to session bookkeeping.
+    // A loon program lays its board out in KiCad's coordinates, y down (see
+    // BoardRecord in packages/mcp/src/tools/board-y.ts).
+    if (doc.pcb) Object.assign(doc.pcb, { record: { origin: "vcad", laidOutIn: "loon", y: "down" } });
     if (doc.source) {
       doc.source.diverged ??= false;
       doc.source.diverged_by ??= [];

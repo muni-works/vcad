@@ -1481,6 +1481,7 @@ fn export_file(
             .pcb
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("{} has no board (EcadBoard)", input.display()))?;
+        refuse_mcp_board(input, pcb)?;
         fs::write(
             output,
             stamp_board(&vcad_ecad_symbols::write_kicad_pcb_for_project(pcb)),
@@ -1864,6 +1865,7 @@ fn route_file(
         .pcb
         .clone()
         .ok_or_else(|| anyhow::anyhow!("{} has no board (EcadBoard)", input.display()))?;
+    refuse_mcp_board(input, &pcb)?;
     // the copper the source itself lays is never deleted, moved, shortened or
     // resized below: the clean-up reports what it objects to instead
     vcad_ecad_pcb::input_copper::mark_input(&mut pcb);
@@ -3640,6 +3642,16 @@ fn load_vcad_document(file: &PathBuf) -> Result<vcad_ir::Document> {
     Ok(doc)
 }
 
+/// Every KiCad file the CLI writes is y down; a board from the MCP server isn't.
+fn refuse_mcp_board(input: &std::path::Path, pcb: &vcad_ir::ecad::Pcb) -> Result<()> {
+    let file: Option<serde_json::Value> = std::fs::read(input)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let stored = file.as_ref().and_then(|f| f.pointer("/pcb"));
+    vcad_ir::board_frame::refuse_y_up_for_kicad(pcb, stored)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", input.display()))
+}
+
 fn load_vcad_document_raw(file: &PathBuf) -> Result<vcad_ir::Document> {
     use std::fs;
 
@@ -5122,6 +5134,65 @@ mod route_pour_tests {
             let missing = missing_declared_pours(&board().zones, &routed.zones);
             assert!(missing.is_empty(), "fast={fast}: {missing:?}");
         }
+    }
+
+    #[test]
+    fn boards_from_the_mcp_server_are_not_written_as_kicad_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("b.vcad");
+        let output = dir.path().join("b.kicad_pcb");
+        let mut doc = vcad_ir::Document::new();
+        doc.pcb = Some(board());
+        let plain = serde_json::to_value(&doc).unwrap();
+        let mut recorded = plain.clone();
+        recorded["pcb"]["record"] = serde_json::json!({ "origin": "vcad", "y": "up" });
+
+        std::fs::write(&input, recorded.to_string()).unwrap();
+        let export = export_file(&input, &output, false, &[]).unwrap_err();
+        let route = route_file(
+            &input,
+            &output,
+            None,
+            &[],
+            false,
+            false,
+            None,
+            true,
+            0.1,
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap_err();
+        for e in [export, route] {
+            assert!(e.to_string().contains("export_kicad"), "{e}");
+        }
+        let fab = crate::fabprep::run(&crate::fabprep::FabPrepArgs {
+            input: {
+                let board = dir.path().join("b.pcb.json");
+                std::fs::write(&board, recorded["pcb"].to_string()).unwrap();
+                board
+            },
+            output: dir.path().join("fab"),
+            calibrate_rules: false,
+            skip_routing: true,
+            skip_prune: true,
+            max_rounds: 0,
+            budget: 1,
+            max_cluster: 1,
+            report_only: false,
+            skip_svg: true,
+            accept: vec![],
+            allow_incomplete: true,
+            allow_blind_vias: false,
+        });
+        assert!(fab.unwrap_err().to_string().contains("export_kicad"));
+        assert!(!output.exists() && !dir.path().join("fab").exists());
+
+        std::fs::write(&input, plain.to_string()).unwrap();
+        export_file(&input, &output, false, &[]).unwrap();
+        assert!(output.exists());
     }
 
     /// The build stamp is one KiCad board property, and changes nothing else

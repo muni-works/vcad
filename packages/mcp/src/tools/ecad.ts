@@ -137,6 +137,7 @@ import { findPartCandidate, partIdForNode, partIdForRoot } from "./part-ids.js";
 import { canonicalJson, diffParts, snapshotParts } from "./registry-dispatch.js";
 import { documentSolids, type DocumentSolid } from "./document-solids.js";
 import type { ToolResult } from "./tool-result.js";
+import { boardForExport, boardOriginProperties, markBoard } from "./board-y.js";
 
 /** Get PCB data from a document — checks PcbBoard nodes first, falls back to legacy doc.pcb */
 function getDocPcb(doc: Document): Pcb | null {
@@ -1012,7 +1013,13 @@ export const createSchematicSchema = {
               "Optional explicit pad geometry (footprint-local mm), an escape " +
               "hatch overriding the parametric footprint engine for parts it " +
               "doesn't cover. Each pad's `number` should match a pin number; " +
-              "net/layers are assigned automatically.",
+              "net/layers are assigned automatically. y points UP and rotation is " +
+              "counter-clockwise, seen from the front of the board. KiCad's y points " +
+              "down: change the sign of y when you copy pads from a .kicad_mod, or the " +
+              "part is mirrored. Example, a SOT-23 with pin 1 at the top left: " +
+              '[{"number":"1","shape":{"type":"Rect","width":1.3,"height":0.6},"position":{"x":-1,"y":0.95}}, ' +
+              '{"number":"2","shape":{"type":"Rect","width":1.3,"height":0.6},"position":{"x":-1,"y":-0.95}}, ' +
+              '{"number":"3","shape":{"type":"Rect","width":1.3,"height":0.6},"position":{"x":1,"y":0}}].',
             items: {
               type: "object" as const,
               properties: {
@@ -1026,7 +1033,7 @@ export const createSchematicSchema = {
                 },
                 position: {
                   type: "object" as const,
-                  description: "Footprint-local position {x, y} in mm",
+                  description: "Footprint-local position {x, y} in mm, y up",
                   properties: { x: { type: "number" as const }, y: { type: "number" as const } },
                 },
                 rotation: { type: "number" as const },
@@ -1491,6 +1498,7 @@ export const exportGerberSchema = {
         "waive the blind/buried via gate — see allow_blind_vias.",
     },
     allow_blind_vias: allowBlindViasProperty,
+    ...boardOriginProperties,
   },
   required: [],
 };
@@ -1501,6 +1509,7 @@ export const validateForFabSchema = {
   properties: {
     ...docInputProperties,
     allow_blind_vias: allowBlindViasProperty,
+    ...boardOriginProperties,
   },
   required: [],
 };
@@ -1622,6 +1631,7 @@ export const exportKicadSchema = {
         "Without it, the export writes nothing and names them. They may be the user's " +
         "own work, so ask the user first.",
     },
+    ...boardOriginProperties,
   },
   required: [],
 };
@@ -3255,6 +3265,22 @@ export async function placeComponents(args: Record<string, unknown>) {
         : resolveFootprint(c.footprintId, c.pins.length),
     ),
   );
+  // The middle pad has a number, as in KiCad; pin lists often call it "EP".
+  const middlePins = new Map<string, string>();
+  for (const [i, c] of components.entries()) {
+    const middle = resolutions[i]?.exposedPad;
+    if (middle === undefined || middle === "EP" || !c.pins.some((p) => p.number === "EP")) continue;
+    if (c.pins.some((p) => p.number === middle)) {
+      return ecadError(
+        `place_components REFUSED: ${c.ref} has a pin "EP" and a pin "${middle}", and both mean the middle ` +
+          `pad of ${c.footprintId}. Nothing was placed or changed. Keep one of them in the schematic.`,
+      );
+    }
+    middlePins.set(c.ref, middle);
+    warnings.push(`${c.ref}: pin EP connected to pad ${middle}, the middle pad`);
+  }
+  const pinForPad = (comp: SchematicComponent, pad: string): SchematicPin | undefined =>
+    comp.pins.find((p) => p.number === (middlePins.get(comp.ref) === pad ? "EP" : pad));
   const halfExtent = (shape: Pad["shape"]): number => {
     switch (shape.type) {
       case "Circle":
@@ -3301,7 +3327,7 @@ export async function placeComponents(args: Record<string, unknown>) {
   // > generic spread). Feeds cross-net clearance legalization. Net resolution
   // matches netIdForPin but is side-effect free (doesn't populate the net list).
   const padNetOf = (comp: SchematicComponent, padNumber: string): string | undefined => {
-    const pin = comp.pins.find((p) => p.number === padNumber);
+    const pin = pinForPad(comp, padNumber);
     if (!pin) return undefined;
     return useConnectivity
       ? netByPin.get(pinKey(comp.ref, pin.number))
@@ -3420,7 +3446,7 @@ export async function placeComponents(args: Record<string, unknown>) {
   const fallbackFootprints: Array<{ ref: string; footprint: string; reason: string }> = [];
 
   const applyNet = (comp: SchematicComponent, pad: Pad): Pad => {
-    const pin = comp.pins.find((p) => p.number === pad.number);
+    const pin = pinForPad(comp, pad.number);
     const netId = pin ? netIdForPin(comp, pin) : undefined;
     // Normalize copper/mask/paste layers by mounting tech, but honor a
     // deliberate no-paste choice on SMD pads (bare-copper spring-pin / test
@@ -3520,6 +3546,7 @@ export async function placeComponents(args: Record<string, unknown>) {
     vias: [],
     zones: [],
   };
+  markBoard(pcb, { origin: "vcad", laidOutIn: "mcp", y: "up" });
 
   // Create (or replace) the PcbBoard DAG node instead of legacy doc.pcb.
   // Re-running place_components on a session re-lays-out the same board
@@ -6272,7 +6299,10 @@ export async function exportGerber(args: Record<string, unknown>) {
     };
   }
 
-  const exported = await tryExportFabFiles(pcb);
+  const board = await boardForExport(pcb, "up", args);
+  if (!board.ok) return ecadError(`export_gerber: no files were written: ${board.message}.`);
+  const notes = board.value.notes;
+  const exported = await tryExportFabFiles(board.value.pcb);
   if (!exported.ok) {
     return ecadError(`export_gerber: no files were written. ${exported.message}`);
   }
@@ -6309,6 +6339,7 @@ export async function exportGerber(args: Record<string, unknown>) {
               message: `Wrote ${files.length} fabrication files`,
               output_dir: dir,
               files: files.map((f) => ({ name: f.name, bytes: f.content.length })),
+              ...(notes.length > 0 ? { board_notes: notes } : {}),
             }),
           },
         ],
@@ -6323,7 +6354,7 @@ export async function exportGerber(args: Record<string, unknown>) {
     }
   }
 
-  return deliverFabFiles(files);
+  return deliverFabFiles(files, notes);
 }
 
 /**
@@ -6334,7 +6365,8 @@ export async function exportGerber(args: Record<string, unknown>) {
  * over the default cap, so it offloads by default — the whole point: the fab
  * files stop transiting model context and an order can reference them by id.
  */
-function deliverFabFiles(files: FabFile[]) {
+function deliverFabFiles(files: FabFile[], notes: string[]) {
+  const boardNotes = notes.length > 0 ? { board_notes: notes } : {};
   const total = bundleBytes(files);
   const cap = maxInlineArtifactBytes();
   const base = `Generated ${files.length} fabrication files`;
@@ -6349,6 +6381,7 @@ function deliverFabFiles(files: FabFile[]) {
             message: `${base}; returning contents inline`,
             bytes: total,
             files,
+            ...boardNotes,
           }),
         },
       ],
@@ -6364,6 +6397,7 @@ function deliverFabFiles(files: FabFile[]) {
           success: true,
           message: `${base}; ${total} bytes exceeds the ${cap}-byte inline limit — written to the artifact store`,
           bytes: total,
+          ...boardNotes,
           artifact_id: handle.artifact_id,
           artifact_url: handle.artifact_url,
           manifest: handle.manifest,
@@ -6489,10 +6523,12 @@ async function deliverKicadProject(
   overwrite: boolean,
   documentId: string | undefined,
   schematicNote?: string,
+  boardNotes: string[] = [],
 ) {
   const total = bundleBytes(files);
   const docField = {
     ...(schematicNote ? { schematic_note: schematicNote } : {}),
+    ...(boardNotes.length > 0 ? { board_notes: boardNotes } : {}),
     kicad_rules_note: kicadProjectRulesNote(name),
     ...(documentId ? { document_id: documentId } : {}),
   };
@@ -6702,9 +6738,11 @@ export async function exportKicad(args: Record<string, unknown>) {
           "Export the schematic alone as .kicad_sch.",
       );
     }
+    const board = await boardForExport(pcb, "down", args);
+    if (!board.ok) return ecadError(`export_kicad: no files were written: ${board.message}.`);
     const checked = await writeCheckedSchematic(
       flat,
-      (s) => exportKicadProject(s, pcb, name),
+      (s) => exportKicadProject(s, board.value.pcb, name),
       (files) => files.find(([n]) => n.endsWith(".kicad_sch"))?.[1] ?? "",
     );
     if (!checked) {
@@ -6712,12 +6750,21 @@ export async function exportKicad(args: Record<string, unknown>) {
     }
     if (!checked.ok) return checked.error;
     const files = checked.value.map(([n, c]) => ({ name: n, content: c }));
-    return deliverKicadProject(files, name, outputDir, overwrite, documentId, checked.note);
+    return deliverKicadProject(
+      files,
+      name,
+      outputDir,
+      overwrite,
+      documentId,
+      checked.note,
+      board.value.notes,
+    );
   }
 
   let content: string | null;
   let format: "kicad_pcb" | "kicad_sch";
   let schematicNote: string | undefined;
+  let boardNotes: string[] = [];
 
   if (ext === "kicad_sch") {
     format = "kicad_sch";
@@ -6737,7 +6784,10 @@ export async function exportKicad(args: Record<string, unknown>) {
     if (!pcb) {
       return ecadError("Document has no PCB to export.");
     }
-    content = await exportKicadPcb(pcb);
+    const board = await boardForExport(pcb, "down", args);
+    if (!board.ok) return ecadError(`export_kicad: no file was written: ${board.message}.`);
+    boardNotes = board.value.notes;
+    content = await exportKicadPcb(board.value.pcb);
   } else {
     return ecadError(
       `Unsupported KiCad extension '.${ext ?? ""}'. Use .kicad_pcb (board) or .kicad_sch (schematic).`,
@@ -6752,6 +6802,7 @@ export async function exportKicad(args: Record<string, unknown>) {
   const notes = {
     ...(format === "kicad_pcb" ? { kicad_rules_note: kicadBoardRulesNote(filename) } : {}),
     ...(schematicNote ? { schematic_note: schematicNote } : {}),
+    ...(boardNotes.length > 0 ? { board_notes: boardNotes } : {}),
   };
 
   // Disk path: write to output_dir when provided and the host allows it.
@@ -6967,6 +7018,7 @@ export async function fabPrep(args: Record<string, unknown>) {
     pcb.rules = fixed.rules;
   }
 
+  const exportable = await boardForExport(pcb, "up");
   const payload = {
     success: true,
     ...(dryRun ? { dry_run: true } : {}),
@@ -7003,7 +7055,9 @@ export async function fabPrep(args: Record<string, unknown>) {
     offenders: report.delta.offenders.slice(0, 25),
     offender_count: report.delta.offenders.length,
     next_action: report.converged
-      ? fabPrepNextStep(fixed, args.allow_blind_vias === true)
+      ? exportable.ok
+        ? fabPrepNextStep(fixed, args.allow_blind_vias === true)
+        : `DRC is clean, but export_gerber will still refuse this board: ${exportable.message}.`
       : "resolve the offenders above (fix_drc / route_nets / set_placement), then re-run fab_prep",
     ...docResultPayload(ctx),
   };
@@ -7112,9 +7166,13 @@ export async function validateForFab(args: Record<string, unknown>) {
 
   // 3. Gerber-exportability — actually attempt serialization; on failure report
   //    the exact field if the serde error names one.
-  const gerber = await tryExportFabFiles(pcb);
+  const board = await boardForExport(pcb, "up", args);
+  const gerber = await tryExportFabFiles(board.ok ? board.value.pcb : pcb);
   let gerberPayload: Record<string, unknown>;
-  if (gerber.ok) {
+  if (!board.ok) {
+    gerberPayload = { ok: false, reason: board.message };
+    blockers.push(`Gerber and KiCad export: ${board.message}.`);
+  } else if (gerber.ok) {
     gerberPayload = { ok: true, files: gerber.value.length };
   } else if (gerber.reason === "error") {
     const field = extractSerdeField(gerber.message);
@@ -9638,6 +9696,7 @@ export const describePcbSchema = {
   type: "object" as const,
   properties: {
     ...docInputProperties,
+    ...boardOriginProperties,
   },
   required: ["document_id"],
 };
@@ -9842,10 +9901,16 @@ export async function describePcb(args: Record<string, unknown>) {
   let renderable: boolean | null = null;
   let previewMeshCount = 0;
   if (wasmAvailable) {
-    const fab = await tryExportFabFiles(pcb);
-    gerberExportable = fab.ok && fab.value.length > 0;
-    if (fab.ok) gerberFileCount = fab.value.length;
-    else gerberError = fab.message;
+    const board = await boardForExport(pcb, "up", args);
+    if (board.ok) {
+      const fab = await tryExportFabFiles(board.value.pcb);
+      gerberExportable = fab.ok && fab.value.length > 0;
+      if (fab.ok) gerberFileCount = fab.value.length;
+      else gerberError = fab.message;
+    } else {
+      gerberExportable = false;
+      gerberError = board.message;
+    }
     const meshes = await pcbPreviewMeshes(pcb);
     renderable = meshes.length > 0;
     previewMeshCount = meshes.length;

@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-cli-refuses-mcp-boards-for-kicad",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "breaking",
+  "title": "The CLI won't write MCP boards as KiCad files",
+  "summary": "vcad export, route and fab-prep refuse boards made with the MCP server, because their KiCad files would be mirrored. Export those with the MCP server's export_kicad.",
+  "features": ["ecad", "pcb", "kicad", "cli"]
+}

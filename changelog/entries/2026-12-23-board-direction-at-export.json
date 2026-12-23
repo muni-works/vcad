@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-23-board-direction-at-export",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Exported boards are no longer mirrored",
+  "summary": "KiCad files of boards made here and Gerbers of boards from KiCad came out mirrored. Exports turn the board now, and stop if its direction or a part's pins aren't certain.",
+  "features": ["ecad", "pcb", "kicad", "gerber"],
+  "mcpTools": ["export_kicad", "export_gerber", "validate_for_fab", "describe_pcb", "render_pcb"]
+}

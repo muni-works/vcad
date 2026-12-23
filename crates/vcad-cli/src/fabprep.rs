@@ -55,6 +55,12 @@ pub fn run(args: &FabPrepArgs) -> Result<bool> {
         .with_context(|| format!("reading {}", args.input.display()))?;
     let mut pcb: Pcb = serde_json::from_str(&text)
         .with_context(|| format!("parsing {} as a .pcb.json board", args.input.display()))?;
+    if !args.report_only {
+        // The package holds a KiCad board next to the Gerbers.
+        let stored: serde_json::Value = serde_json::from_str(&text)?;
+        vcad_ir::board_frame::refuse_y_up_for_kicad(&pcb, Some(&stored))
+            .map_err(|e| anyhow::anyhow!("{}: {e}", args.input.display()))?;
+    }
 
     println!(
         "fab-prep: {} — {} footprints, {} traces, {} vias",

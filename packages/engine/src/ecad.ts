@@ -1353,6 +1353,8 @@ export interface FootprintResolution {
   family: string | null;
   /** Human-readable explanation of what was generated or why it fell back. */
   note: string;
+  /** Number of the exposed middle pad, when the footprint has one. */
+  exposedPad?: string;
 }
 
 export interface SymbolDef {
@@ -1413,6 +1415,65 @@ export async function resolveFootprint(
   } catch (e) {
     console.warn("[ECAD] resolveFootprint failed:", e);
     return null;
+  }
+}
+
+/** Which way a stored board's y points, seen from the front. */
+export type BoardY = "up" | "down";
+
+/**
+ * Turn a whole board between y up and y down: every y becomes `about - y`. The
+ * board passed in is not changed. "unavailable" when the kernel is missing or
+ * too old to do this.
+ */
+export async function flipBoardY(pcb: Pcb, about: number): Promise<EcadProbe<Pcb>> {
+  const wasm = (await loadEcadWasm()) as {
+    ecadFlipBoardY?: (pcbJson: string, about: number) => string;
+  } | null;
+  if (typeof wasm?.ecadFlipBoardY !== "function") {
+    return {
+      ok: false,
+      reason: "unavailable",
+      message: "this vcad kernel is too old to turn a board between y up and y down; update vcad",
+    };
+  }
+  try {
+    return { ok: true, value: JSON.parse(wasm.ecadFlipBoardY(JSON.stringify(pcb), about)) as Pcb };
+  } catch (e) {
+    return { ok: false, reason: "error", message: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** A built-in footprint on a board that doesn't fit its real part. */
+export interface FootprintFault {
+  ref: string;
+  footprint: string;
+  /** A sentence: part, reason, way out. */
+  message: string;
+  /** False: worth a note, but the part fits. */
+  blocks: boolean;
+}
+
+/**
+ * Check the built-in footprints on a board stored with `y`. "unavailable" when
+ * the kernel is missing or too old to do this.
+ */
+export async function footprintFaults(pcb: Pcb, y: BoardY): Promise<EcadProbe<FootprintFault[]>> {
+  const wasm = (await loadEcadWasm()) as {
+    ecadFootprintFaults?: (pcbJson: string, y: string) => string;
+  } | null;
+  if (typeof wasm?.ecadFootprintFaults !== "function") {
+    return {
+      ok: false,
+      reason: "unavailable",
+      message: "this vcad kernel is too old to check the built-in footprints; update vcad",
+    };
+  }
+  try {
+    const faults = JSON.parse(wasm.ecadFootprintFaults(JSON.stringify(pcb), y)) as FootprintFault[];
+    return { ok: true, value: faults };
+  } catch (e) {
+    return { ok: false, reason: "error", message: e instanceof Error ? e.message : String(e) };
   }
 }
 

@@ -7226,6 +7226,19 @@ mod ecad_wasm {
         serde_wasm_bindgen::to_value(&resolution).map_err(|e| JsError::new(&e.to_string()))
     }
 
+    /// Turn a whole board between y up and y down: every y becomes
+    /// `about - y` (`vcad_ir::board_frame::flip_board_y`).
+    ///
+    /// # Returns
+    /// The turned `Pcb` as JSON.
+    #[wasm_bindgen(js_name = ecadFlipBoardY)]
+    pub fn ecad_flip_board_y(pcb_json: &str, about: f64) -> Result<String, JsError> {
+        let mut pcb: Pcb =
+            serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        vcad_ir::board_frame::flip_board_y(&mut pcb, about);
+        serde_json::to_string(&pcb).map_err(|e| JsError::new(&e.to_string()))
+    }
+
     /// Move a placed part: position, rotation and side
     /// (`vcad_ecad_symbols::side::place_part`). A part that changes sides is
     /// mirrored and changes layers as in KiCad.

@@ -32,6 +32,7 @@ import { resolveWithinRoot } from "./safe-path.js";
 import { isRemoteDeployment } from "./remote.js";
 import { getPcbNodeIds } from "@vcad/core";
 import { getSession, registerSession } from "./session.js";
+import { markBoard, type BoardRecord } from "./board-y.js";
 import { behavior, type ToolDef } from "./tool-def.js";
 import type { ToolResult } from "./tool-result.js";
 
@@ -130,12 +131,18 @@ function readSourceBytes(input: ImportPcbInput, label: string): Buffer {
  * Wrap a parsed board as a PcbBoard session document (the same shape
  * place_components produces) so the returned id works with every PCB tool.
  */
-function registerBoard(pcb: Pcb, name: string, documentId?: string): string {
+function registerBoard(
+  pcb: Pcb,
+  name: string,
+  record: BoardRecord,
+  documentId?: string,
+): string {
   // Everything that can refuse happens before the first write.
   const doc = documentId ? getSession(documentId) : createDocument();
   if (documentId && getPcbNodeIds(doc).length > 0) {
     throw new Error(`Document ${documentId} already has a board; a document holds one. Nothing was changed.`);
   }
+  markBoard(pcb, record);
   const id = Math.max(0, ...Object.keys(doc.nodes).map(Number)) + 1;
   doc.nodes[String(id)] = {
     id,
@@ -234,7 +241,7 @@ export async function importKicad(input: unknown) {
 
   let documentId: string;
   try {
-    documentId = registerBoard(pcb, boardName(args), args.document_id);
+    documentId = registerBoard(pcb, boardName(args), { origin: "kicadPcb", y: "down" }, args.document_id);
   } catch (e) {
     return importError(e instanceof Error ? e.message : String(e));
   }
@@ -331,7 +338,7 @@ export async function importAltium(input: unknown) {
 
   let documentId: string;
   try {
-    documentId = registerBoard(pcb, boardName(args), args.document_id);
+    documentId = registerBoard(pcb, boardName(args), { origin: "altium", y: "up" }, args.document_id);
   } catch (e) {
     return importError(e instanceof Error ? e.message : String(e));
   }
@@ -491,7 +498,7 @@ export async function importEagle(input: unknown) {
 
   let documentId: string;
   try {
-    documentId = registerBoard(pcb, boardName(args), args.document_id);
+    documentId = registerBoard(pcb, boardName(args), { origin: "eagle", y: "up" }, args.document_id);
   } catch (e) {
     return importError(e instanceof Error ? e.message : String(e));
   }

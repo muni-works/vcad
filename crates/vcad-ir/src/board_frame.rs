@@ -87,6 +87,27 @@ pub fn flip_board_y(pcb: &mut Pcb, about: f64) {
     }
 }
 
+/// Refuse to write a KiCad file from a board made with vcad's MCP server.
+///
+/// Those boards have y up, and everything that writes a `.kicad_pcb` without
+/// turning the board first would mirror them. `stored` is the board as it was
+/// read from the file: its `record` is not part of [`Pcb`].
+pub fn refuse_y_up_for_kicad(pcb: &Pcb, stored: Option<&serde_json::Value>) -> Result<(), String> {
+    let recorded = stored
+        .and_then(|board| board.pointer("/record/y"))
+        .is_some_and(|y| y == "up");
+    let placed = (pcb.footprints.iter()).any(|f| f.properties.contains_key("padSource"));
+    if !recorded && !placed {
+        return Ok(());
+    }
+    Err(
+        "this board was made with vcad's MCP server and is stored with y up, but KiCad's y \
+         points down: the KiCad file would show it mirrored. Nothing was written. Export it with \
+         the MCP server instead (export_kicad), which turns the board"
+            .into(),
+    )
+}
+
 fn flip_part(fp: &mut Footprint, about: f64) {
     fp.position.y = about - fp.position.y;
     fp.rotation = 0.0 - fp.rotation;
@@ -421,6 +442,23 @@ mod tests {
             flip_board_y(&mut after, about);
             assert_eq!(after, before);
         }
+    }
+
+    #[test]
+    fn only_boards_from_the_mcp_server_are_refused_for_kicad() {
+        let mut pcb = board();
+        let refused = refuse_y_up_for_kicad(&pcb, None).unwrap_err();
+        assert!(refused.contains("export_kicad"), "{refused}");
+
+        pcb.footprints[0].properties.remove("padSource");
+        assert_eq!(refuse_y_up_for_kicad(&pcb, None), Ok(()));
+        let record = |y: &str| serde_json::json!({ "record": { "origin": "vcad", "y": y } });
+        assert!(refuse_y_up_for_kicad(&pcb, Some(&record("up"))).is_err());
+        assert_eq!(refuse_y_up_for_kicad(&pcb, Some(&record("down"))), Ok(()));
+        assert_eq!(
+            refuse_y_up_for_kicad(&pcb, Some(&serde_json::json!({}))),
+            Ok(())
+        );
     }
 
     #[test]
