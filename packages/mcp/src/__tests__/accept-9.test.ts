@@ -164,6 +164,9 @@ describe("update / undo change reports on a board + case document", () => {
     const changed = out(moved).changed as { added: unknown[]; removed: unknown[]; modified: Array<{ part_id: string; name?: string }> };
     // Only the case moved its cutter; the board beside it is untouched.
     expect(changed.modified.map((p) => p.part_id), JSON.stringify(changed)).toEqual([casePart]);
+    // The board still knows where it came from, so it can be exported.
+    const board = Object.values(getSession(id).nodes).find((n) => n.op.type === "PcbBoard")!.op as unknown as { board: { record?: unknown } };
+    expect(board.board.record).toEqual({ origin: "kicadPcb", y: "down" });
     expect(changed.added).toEqual([]);
     expect(changed.removed).toEqual([]);
 

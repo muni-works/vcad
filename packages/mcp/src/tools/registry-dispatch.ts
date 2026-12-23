@@ -732,9 +732,16 @@ function runMutationViaEngine(
     // would then fingerprint as "modified" and its copper diff as removed +
     // re-added on undo. Keep the caller's own object wherever the engine's
     // output means the same thing, so only real edits read as changes.
+    // A board's `record` (which way its y points) is unknown to the engine and
+    // missing from its output; the caller's own board still has it.
+    const boards = Object.values(doc.nodes ?? {}).filter((n) => n.op.type === "PcbBoard");
     for (const [k, node] of Object.entries(next.nodes ?? {})) {
       const prev = doc.nodes?.[k];
-      if (prev && sameUnderSerdeDefaults(prev, node)) next.nodes[k] = prev;
+      if (prev && sameUnderSerdeDefaults(withoutRecord(prev), node)) next.nodes[k] = prev;
+      else if (node.op.type === "PcbBoard") {
+        const same = boards.find((b) => sameUnderSerdeDefaults(withoutRecord(b).op, node.op));
+        if (same) next.nodes[k] = { ...node, op: same.op };
+      }
     }
     for (const k of Object.keys(doc)) delete (doc as unknown as Record<string, unknown>)[k];
     Object.assign(doc, next);
@@ -810,6 +817,13 @@ export function sameUnderSerdeDefaults(a: unknown, b: unknown): boolean {
     if (!sameUnderSerdeDefaults(ao[k], bo[k])) return false;
   }
   return true;
+}
+
+/** A board node as the document engine knows it; any other node as it is. */
+function withoutRecord(node: import("@vcad/ir").Node): import("@vcad/ir").Node {
+  if (node.op.type !== "PcbBoard") return node;
+  const { record: _, ...board } = node.op.board as import("@vcad/ir").Pcb & { record?: unknown };
+  return { ...node, op: { ...node.op, board } };
 }
 
 export function runMutation(
