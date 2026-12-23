@@ -3281,6 +3281,45 @@ export async function placeComponents(args: Record<string, unknown>) {
   }
   const pinForPad = (comp: SchematicComponent, pad: string): SchematicPin | undefined =>
     comp.pins.find((p) => p.number === (middlePins.get(comp.ref) === pad ? "EP" : pad));
+  // A pin whose number is on no pad: its connection would be missing on the board.
+  const lost: string[] = [];
+  for (const [i, c] of components.entries()) {
+    const pads = c.pads && c.pads.length > 0 ? c.pads : resolutions[i]?.template?.pads;
+    if (!pads) continue; // generic pads, one per pin
+    const numbers = new Set(pads.map((p) => p.number));
+    const without = c.pins.filter(
+      (p) => !numbers.has(p.number === "EP" ? (middlePins.get(c.ref) ?? "EP") : p.number),
+    );
+    if (without.length === 0) continue;
+    const netOf = (p: SchematicPin): string | undefined => {
+      if (useConnectivity) return netByPin.get(pinKey(c.ref, p.number));
+      // Without connections, pins of the same name are joined.
+      const named = (o: SchematicComponent, q: SchematicPin) => q.name === p.name && !(o === c && q === p);
+      return p.name && p.name !== "~" && components.some((o) => o.pins.some((q) => named(o, q))) ? p.name : undefined;
+    };
+    const connected = without.filter((p) => netOf(p) !== undefined);
+    const free = without.filter((p) => netOf(p) === undefined);
+    if (connected.length > 0) {
+      const have = [...numbers].filter((n) => n !== "");
+      lost.push(
+        `${c.ref} (${c.footprintId}): ` +
+          connected.map((p) => `pin ${p.number} on net "${netOf(p)}"`).join(", ") +
+          `; the footprint has ${have.length > 0 ? `pads ${have.join(", ")}` : "no numbered pads"}.`,
+      );
+    }
+    if (free.length > 0) {
+      warnings.push(
+        `${c.ref}: no pad on ${c.footprintId} for pin ${free.map((p) => p.number).join(", ")}, not connected to anything`,
+      );
+    }
+  }
+  if (lost.length > 0) {
+    return ecadError(
+      `place_components REFUSED: connected pins have no pad on their footprint. ${lost.join(" ")} ` +
+        "Nothing was placed or changed. Give the pins the numbers of the pads they belong to, choose the " +
+        "footprint that fits the part, or give the part its own `pads`, one for each pin.",
+    );
+  }
   const halfExtent = (shape: Pad["shape"]): number => {
     switch (shape.type) {
       case "Circle":
@@ -7178,7 +7217,9 @@ export async function validateForFab(args: Record<string, unknown>) {
   const board = await boardForExport(pcb, "up", args);
   const gerber = await tryExportFabFiles(board.ok ? board.value.pcb : pcb);
   let gerberPayload: Record<string, unknown>;
-  if (!board.ok) {
+  // A board the kernel can't read is named by its field below.
+  const unreadable = !gerber.ok && gerber.reason === "error" && isParseError(gerber.message);
+  if (!board.ok && !unreadable) {
     gerberPayload = { ok: false, reason: board.message };
     blockers.push(`Gerber and KiCad export: ${board.message}.`);
   } else if (gerber.ok) {

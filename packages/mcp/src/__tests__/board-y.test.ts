@@ -1,8 +1,8 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeAll, beforeEach } from "vitest";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { exportKicadPcb, parseKicadPcb } from "@vcad/engine";
+import { Engine, exportKicadPcb, parseKicadPcb } from "@vcad/engine";
 import { getPcbNodeIds, getNodePcb } from "@vcad/core";
 import type { Footprint, Pcb } from "@vcad/ir";
 import {
@@ -19,6 +19,10 @@ import {
 import { importKicad } from "../tools/import-pcb.js";
 import { boardDirection, boardForExport, boardForPicture, isOwnMirrorImage } from "../tools/board-y.js";
 import { documents, getSession, registerSession } from "../tools/session.js";
+
+beforeAll(async () => {
+  await Engine.init();
+});
 
 type Result = { isError?: boolean; content: Array<{ text?: string }> };
 const text = (r: unknown): string => (r as Result).content.map((c) => c.text ?? "").join("\n");
@@ -460,5 +464,33 @@ describe("boardForExport", () => {
     if (!turned.ok) throw new Error(turned.message);
     expect(turned.value.pcb.traces[0]).toMatchObject({ start: { x: 1, y: 38 }, end: { x: 3, y: 36 } });
     expect(turned.value.pcb.outline.cutouts![0]).toContainEqual({ x: 6, y: 33 });
+  });
+});
+
+describe("a pin without a pad", () => {
+  const mosfet = (nets: Record<string, string[]>) =>
+    createSchematic({
+      components: [
+        { ref: "Q1", value: "x", footprint: "Package_TO_SOT_SMD:SOT-23", pins: pins(8) },
+        { ref: "R1", value: "x", footprint: R0805, pins: pins(2) },
+      ],
+      nets,
+    });
+  const place = (id: string) => placeComponents({ document_id: id, board_width: 30, board_height: 20 });
+
+  it("stops the placement when it is connected, and names part, pins and nets", async () => {
+    const id = json(await mosfet({ GATE: ["Q1.1", "R1.1"], VIN: ["Q1.5", "Q1.6", "R1.2"] })).document_id;
+    const refused = await place(id);
+    expect((refused as Result).isError).toBe(true);
+    expect(text(refused)).toContain('Q1 (Package_TO_SOT_SMD:SOT-23): pin 5 on net "VIN", pin 6 on net "VIN"');
+    expect(text(refused)).toContain("pads 1, 2, 3");
+    expect(text(refused)).not.toContain("R1 (");
+    expect(getPcbNodeIds(getSession(id))).toEqual([]);
+  });
+
+  it("is only a note when it is not connected", async () => {
+    const id = json(await mosfet({ GATE: ["Q1.1", "R1.1"] })).document_id;
+    const placed = json(await place(id));
+    expect(placed.warnings.join(" ")).toContain("Q1: no pad on Package_TO_SOT_SMD:SOT-23 for pin 4, 5, 6, 7, 8");
   });
 });
