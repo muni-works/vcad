@@ -40,7 +40,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde-wasm-bindgen = "0.6"
 getrandom = { version = "0.2", features = ["js"] }
-ts-rs = { version = "10", optional = true }
+ts-rs = { version = "12", optional = true }
 
 [features]
 # The `default` set is deliberately kitchen-sink. `wasm-pack build` (see
