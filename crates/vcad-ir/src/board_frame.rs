@@ -4,8 +4,101 @@
 //! x to the right and y up. KiCad's y points down. Both describe the same
 //! board: only the numbers change, never a side, a layer or an order of pads.
 
-use crate::ecad::{FootprintGraphic, Pad, PadShape};
+use crate::ecad::{BoardOutline, Footprint, FootprintGraphic, Pad, PadShape, Pcb};
 use crate::Vec2;
+
+/// Which way a stored board's y points, seen from the front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardY {
+    /// Away from the reader, as in vcad's kernel, Gerber files and boards made
+    /// with the MCP server.
+    Up,
+    /// Towards the reader, as in KiCad and boards imported from it.
+    Down,
+}
+
+/// Turn a whole board from y down to y up, or back: every `y` becomes
+/// `about - y`. Applying it twice with the same `about` changes nothing.
+///
+/// KiCad's own fabrication files use `about = 0`. The sum of the outline's
+/// lowest and highest y keeps the board where it is on the sheet.
+///
+/// Closed outlines are listed the other way round, so they keep their winding.
+/// A part's KiCad library source (`properties["kicad_mod"]`) is text and stays
+/// y down; only the KiCad writer reads it.
+pub fn flip_board_y(pcb: &mut Pcb, about: f64) {
+    let y = |p: &mut Vec2| p.y = about - p.y;
+    let ring = |points: &mut Vec<Vec2>| {
+        points.iter_mut().for_each(y);
+        points.reverse();
+    };
+
+    // Every field is named: a new one with coordinates must not be forgotten.
+    let Pcb {
+        outline:
+            BoardOutline {
+                vertices,
+                cutouts,
+                thickness: _,
+            },
+        stackup: _,
+        nets: _,
+        rules,
+        footprints,
+        traces,
+        trace_arcs,
+        vias,
+        zones,
+        keepouts,
+        net_ties,
+    } = pcb;
+
+    ring(vertices);
+    cutouts.iter_mut().for_each(ring);
+    for area in &mut rules.rule_areas {
+        ring(&mut area.outline);
+    }
+    for fp in footprints {
+        flip_part(fp, about);
+    }
+    for trace in traces {
+        y(&mut trace.start);
+        y(&mut trace.end);
+    }
+    for arc in trace_arcs {
+        y(&mut arc.center);
+        // Arcs run from start to end with growing angles.
+        (arc.start_angle, arc.end_angle) = (0.0 - arc.end_angle, 0.0 - arc.start_angle);
+    }
+    for via in vias {
+        y(&mut via.position);
+    }
+    for zone in zones {
+        ring(&mut zone.outline);
+        zone.holes.iter_mut().for_each(ring);
+    }
+    for keepout in keepouts {
+        ring(&mut keepout.outline);
+    }
+    for tie in net_ties {
+        if let Some(position) = &mut tie.position {
+            y(position);
+        }
+    }
+}
+
+fn flip_part(fp: &mut Footprint, about: f64) {
+    fp.position.y = about - fp.position.y;
+    fp.rotation = 0.0 - fp.rotation;
+    flip_footprint_y(&mut fp.pads, &mut fp.graphics);
+    // Where the designator goes, "x y" in the part's own coordinates.
+    if let Some(at) = fp.properties.get_mut("ref_at") {
+        let mut it = at.split_whitespace().map(str::parse::<f64>);
+        if let (Some(Ok(x)), Some(Ok(y))) = (it.next(), it.next()) {
+            *at = format!("{x} {}", 0.0 - y);
+        }
+    }
+}
 
 /// Turn a footprint's own contents from y down to y up, or back. Applying it
 /// twice changes nothing.
@@ -222,6 +315,112 @@ mod tests {
         assert_ne!((&pads, &graphics), (&part().0, &part().1));
         flip_footprint_y(&mut pads, &mut graphics);
         assert_eq!((pads, graphics), part());
+    }
+
+    /// One of everything that has coordinates, none of it symmetrical.
+    fn board() -> Pcb {
+        serde_json::from_value(serde_json::json!({
+            "outline": {
+                "vertices": [{"x":0.0,"y":0.0},{"x":40.0,"y":0.0},{"x":40.0,"y":20.0},{"x":5.0,"y":30.0}],
+                "cutouts": [[{"x":10.0,"y":5.0},{"x":12.0,"y":5.0},{"x":12.0,"y":9.0}]],
+                "thickness": 1.6
+            },
+            "stackup": {"layers": []},
+            "rules": {
+                "defaultRules": {"name":"Default","traceWidth":0.25,"clearance":0.2,"viaDiameter":0.8,"viaDrill":0.4},
+                "ruleAreas": [{"name":"a","outline":[{"x":1.0,"y":2.0},{"x":4.0,"y":2.0},{"x":4.0,"y":7.0}],"minTraceWidth":0.1}]
+            },
+            "footprints": [{
+                "ref":"U1","value":"","footprintName":"","position":{"x":20.0,"y":8.0},"rotation":30.0,
+                "pads":[{"number":"1","padType":"SMD","shape":{"type":"Rect","width":2.0,"height":0.5},
+                         "position":{"x":3.0,"y":1.0},"rotation":15.0,"layers":["FCu"]}],
+                "properties":{"ref_at":"1.5 -2","padSource":"generated"}
+            }],
+            "traces": [{"start":{"x":1.0,"y":2.0},"end":{"x":3.0,"y":7.0},"width":0.2,"layer":"FCu","net":"A"}],
+            "traceArcs": [{"center":{"x":5.0,"y":6.0},"radius":2.0,"startAngle":10.0,"endAngle":80.0,"width":0.2,"layer":"FCu","net":"A"}],
+            "vias": [{"position":{"x":9.0,"y":4.0},"diameter":0.8,"drill":0.4,"startLayer":"FCu","endLayer":"BCu","net":"A"}],
+            "zones": [{
+                "outline":[{"x":0.0,"y":1.0},{"x":9.0,"y":1.0},{"x":9.0,"y":8.0}],
+                "holes":[[{"x":6.0,"y":2.0},{"x":7.0,"y":2.0},{"x":7.0,"y":3.0}]],
+                "net":"A","layer":"FCu","clearance":0.2
+            }],
+            "keepouts": [{"outline":[{"x":2.0,"y":3.0},{"x":4.0,"y":3.0},{"x":4.0,"y":5.0}],"layers":["FCu"]}],
+            "netTies": [{"nets":["A","B"],"position":{"x":8.0,"y":3.0},"radius":1.0}]
+        }))
+        .unwrap()
+    }
+
+    /// Every board point, as it lies on the board; rings start anywhere.
+    fn board_points(pcb: &Pcb) -> Vec<(f64, f64)> {
+        let mut out: Vec<Vec2> = pcb.outline.vertices.clone();
+        out.extend(pcb.outline.cutouts.iter().flatten());
+        out.extend(pcb.rules.rule_areas.iter().flat_map(|a| &a.outline));
+        for fp in &pcb.footprints {
+            for pad in &fp.pads {
+                let at = turned(pad.position, fp.rotation);
+                let axis = turned(v(1.0, 0.0), fp.rotation + pad.rotation);
+                let centre = v(fp.position.x + at.x, fp.position.y + at.y);
+                out.extend([centre, v(centre.x + axis.x, centre.y + axis.y)]);
+            }
+        }
+        out.extend(pcb.traces.iter().flat_map(|t| [t.start, t.end]));
+        for a in &pcb.trace_arcs {
+            for deg in [
+                a.start_angle,
+                (a.start_angle + a.end_angle) / 2.0,
+                a.end_angle,
+            ] {
+                let p = turned(v(a.radius, 0.0), deg);
+                out.push(v(a.center.x + p.x, a.center.y + p.y));
+            }
+        }
+        out.extend(pcb.vias.iter().map(|v| v.position));
+        for z in &pcb.zones {
+            out.extend(z.outline.iter().chain(z.holes.iter().flatten()));
+        }
+        out.extend(pcb.keepouts.iter().flat_map(|k| &k.outline));
+        out.extend(pcb.net_ties.iter().filter_map(|t| t.position));
+        let mut out: Vec<_> = out.iter().map(|p| (p.x, p.y)).collect();
+        out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        out
+    }
+
+    fn winding(ring: &[Vec2]) -> f64 {
+        (0..ring.len())
+            .map(|i| {
+                let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
+                p.x * q.y - q.x * p.y
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_whole_board_lands_on_its_mirror_image() {
+        for about in [0.0, 30.0] {
+            let before = board();
+            let mut after = before.clone();
+            flip_board_y(&mut after, about);
+            let mut expected: Vec<_> = (board_points(&before).iter())
+                .map(|(x, y)| (*x, about - y))
+                .collect();
+            expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let got = board_points(&after);
+            assert_eq!(expected.len(), got.len());
+            // Equal x values can sort differently after rounding, so each point
+            // is looked up instead of compared in order.
+            for e in &expected {
+                assert!(
+                    (got.iter()).any(|g| (g.0 - e.0).abs() < 1e-9 && (g.1 - e.1).abs() < 1e-9),
+                    "nothing at {e:?}"
+                );
+            }
+            assert!(winding(&after.outline.vertices) * winding(&before.outline.vertices) > 0.0);
+            assert!(winding(&after.zones[0].outline) * winding(&before.zones[0].outline) > 0.0);
+            assert_eq!(after.footprints[0].properties["ref_at"], "1.5 2");
+
+            flip_board_y(&mut after, about);
+            assert_eq!(after, before);
+        }
     }
 
     #[test]
