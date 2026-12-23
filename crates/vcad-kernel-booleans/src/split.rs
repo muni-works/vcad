@@ -393,6 +393,34 @@ fn merge_crossed_hole(
     Some((l1, l2))
 }
 
+/// Whether a polygon is too thin to be a face of its own, as when a cut runs
+/// along an existing edge.
+///
+/// Small alone is no reason: where one body's corner just pokes through
+/// another's side the piece is tiny, but the walls beside it are kept and
+/// need it.
+fn is_sliver(points: &[Point3]) -> bool {
+    const SMALL_AREA: f64 = 1e-3;
+    const THIN: f64 = 1e-4;
+    let Some(first) = points.first() else {
+        return true;
+    };
+    let area = 0.5
+        * points
+            .windows(2)
+            .map(|w| (w[0] - *first).cross(w[1] - *first))
+            .fold(vcad_kernel_math::Vec3::zeros(), |sum, n| sum + n)
+            .norm();
+    if area >= SMALL_AREA {
+        return false;
+    }
+    let reach = points
+        .iter()
+        .flat_map(|p| points.iter().map(move |q| (*p - *q).norm()))
+        .fold(0.0, f64::max);
+    area <= THIN * reach
+}
+
 /// Split a face along an intersection curve.
 ///
 /// The curve must already be trimmed to the face's domain. This function:
@@ -721,31 +749,8 @@ pub fn split_face_by_curve(
         };
     }
 
-    // Check for degenerate faces (zero or near-zero area)
-    // This can happen when the split line lies along an existing edge
-    fn polygon_area_3d(points: &[Point3]) -> f64 {
-        if points.len() < 3 {
-            return 0.0;
-        }
-        // Sum cross products of triangles from first vertex
-        let mut total = vcad_kernel_math::Vec3::zeros();
-        let p0 = points[0];
-        for i in 1..points.len() - 1 {
-            let e1 = points[i] - p0;
-            let e2 = points[i + 1] - p0;
-            total += e1.cross(e2);
-        }
-        0.5 * total.norm()
-    }
-
-    let area1 = polygon_area_3d(&loop1_points);
-    let area2 = polygon_area_3d(&loop2_points);
-    // Minimum area threshold - faces smaller than this are considered degenerate
-    // The value 0.001 catches thin strips while allowing legitimate small faces
-    let min_area = 0.001;
-
-    if area1 < min_area || area2 < min_area {
-        split_dbg!("sfbc: degenerate areas {area1:.5} {area2:.5}");
+    if is_sliver(&loop1_points) || is_sliver(&loop2_points) {
+        split_dbg!("sfbc: degenerate piece");
         // One of the faces is degenerate (near-zero area)
         // This happens when the split line lies along an existing edge
         return SplitResult {
@@ -1445,6 +1450,157 @@ fn crossing_on_rim_circle(
         return snap_point(crossing + dir * t);
     }
     crossing
+}
+
+/// Split a planar face along a polyline that starts and ends on `rim`, its
+/// outer boundary or one of its holes.
+///
+/// The ends are read off the loop's polygon, so they are moved onto the true
+/// circle where they meet a round rim, as for a straight cut.
+pub(crate) fn split_planar_face_along(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    rim: LoopId,
+    mut chain: Vec<Point3>,
+) -> SplitResult {
+    let polygon = loop_points(brep, rim);
+    let last = chain.len() - 1;
+    for (end, next) in [(0, 1), (last, last - 1)] {
+        let line = vcad_kernel_geom::Line3d::from_points(chain[end], chain[next]);
+        chain[end] = crossing_on_rim_circle(brep, &polygon, &line, chain[end]);
+    }
+    if rim != brep.topology.faces[face_id].outer_loop {
+        return split_planar_face_beside_hole(brep, face_id, rim, &chain);
+    }
+    let (from, to) = (chain[0], chain[last]);
+    split_face_by_curve(
+        brep,
+        face_id,
+        &IntersectionCurve::Sampled(chain),
+        &from,
+        &to,
+    )
+}
+
+/// The vertices of a loop, in order.
+fn loop_points(brep: &BRepSolid, lp: LoopId) -> Vec<Point3> {
+    brep.topology
+        .loop_half_edges(lp)
+        .map(|he| brep.topology.vertices[brep.topology.half_edges[he].origin].point)
+        .collect()
+}
+
+/// Cut the piece between a hole and a polyline from one point of its rim to
+/// another off a planar face. The hole grows by that piece.
+fn split_planar_face_beside_hole(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    hole: LoopId,
+    chain: &[Point3],
+) -> SplitResult {
+    const TOL: f64 = 1e-6;
+    let whole = SplitResult {
+        sub_faces: vec![face_id],
+    };
+    // The rim with the ends of the chain among its corners.
+    let mut rim = loop_points(brep, hole);
+    let mut corner = |p: &Point3| {
+        if let Some(i) = rim.iter().position(|q| (*q - *p).norm() < TOL) {
+            return rim[i];
+        }
+        let (edge, _) = find_closest_edge_with_dist(&rim, p);
+        rim.insert(edge + 1, *p);
+        *p
+    };
+    let (from, to) = (corner(&chain[0]), corner(&chain[chain.len() - 1]));
+    let at = |p: Point3| rim.iter().position(|q| *q == p);
+    let (Some(i), Some(j)) = (at(from), at(to)) else {
+        return whole;
+    };
+    if i == j {
+        return whole;
+    }
+    let walk = |start: usize, end: usize| {
+        let steps = (end + rim.len() - start) % rim.len();
+        (0..=steps)
+            .map(|k| rim[(start + k) % rim.len()])
+            .collect::<Vec<_>>()
+    };
+    // Either way round the rim closes with the chain. The smaller outline is
+    // the piece, the larger one the piece and the hole together.
+    let inner = &chain[1..chain.len() - 1];
+    let one: Vec<Point3> = walk(i, j)
+        .into_iter()
+        .chain(inner.iter().rev().copied())
+        .collect();
+    let other: Vec<Point3> = walk(j, i)
+        .into_iter()
+        .chain(inner.iter().copied())
+        .collect();
+    let winding = |pts: &[Point3]| {
+        (1..pts.len() - 1)
+            .map(|i| (pts[i] - pts[0]).cross(pts[i + 1] - pts[0]))
+            .fold(Vec3::zeros(), |sum, n| sum + n)
+    };
+    let (mut piece, mut grown) = if winding(&one).norm() < winding(&other).norm() {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    let face = &brep.topology.faces[face_id];
+    let (surface_index, orientation, shell) = (face.surface_index, face.orientation, face.shell);
+    let holes = face.inner_loops.clone();
+    let outer = loop_points(brep, face.outer_loop);
+    let normal = winding(&outer);
+    if is_sliver(&piece) || normal.norm() < 1e-12 {
+        return whole;
+    }
+    // The piece winds like its parent, a hole the other way.
+    if winding(&piece).dot(normal) < 0.0 {
+        piece.reverse();
+    }
+    if winding(&grown).dot(normal) > 0.0 {
+        grown.reverse();
+    }
+
+    let add_hole = |brep: &mut BRepSolid, to: FaceId, points: &[Point3]| {
+        let hes: Vec<_> = points
+            .iter()
+            .map(|p| {
+                let vertex = find_or_create_vertex(brep, p, TOL);
+                brep.topology.add_half_edge(vertex)
+            })
+            .collect();
+        let lp = brep.topology.add_loop(&hes);
+        brep.topology.loops[lp].face = Some(to);
+        brep.topology.faces[to].inner_loops.push(lp);
+    };
+    let u = (outer[1] - outer[0]).normalize();
+    let v = normal.normalize().cross(u);
+    let flat = |p: &Point3| ((*p - outer[0]).dot(u), (*p - outer[0]).dot(v));
+    let outline: Vec<(f64, f64)> = piece.iter().map(&flat).collect();
+    let cut_off = create_face_from_points(brep, &piece, surface_index, orientation);
+    let kept = create_face_from_points(brep, &outer, surface_index, orientation);
+    add_hole(brep, kept, &grown);
+    for lp in holes.into_iter().filter(|&lp| lp != hole) {
+        let points = loop_points(brep, lp);
+        let inside = points.first().is_some_and(|p| {
+            let (x, y) = flat(p);
+            point_in_polygon_2d(x, y, &outline)
+        });
+        add_hole(brep, if inside { cut_off } else { kept }, &points);
+    }
+    if let Some(shell) = shell {
+        let faces = &mut brep.topology.shells[shell].faces;
+        faces.retain(|&f| f != face_id);
+        faces.extend([cut_off, kept]);
+        brep.topology.faces[cut_off].shell = Some(shell);
+        brep.topology.faces[kept].shell = Some(shell);
+    }
+    brep.topology.faces.remove(face_id);
+    SplitResult {
+        sub_faces: vec![cut_off, kept],
+    }
 }
 
 /// Create a new face in the BRep from a set of 3D points.
@@ -2579,21 +2735,11 @@ fn merge_circle_with_crossing_hole(
         if found.is_some() {
             return None; // crosses two holes: not handled here
         }
-        // Only a circular hole (a bore): its own SSI circle is fully cut, so
-        // `hole ∪ circle` is the final opening. A non-circular hole (a slot
-        // whose tool is trimmed by other faces) may only take part of this
-        // circle; leave that to the regular splitters.
-        let c = h.iter().fold(Vec3::zeros(), |acc, p| acc + p.to_vec()) / h.len() as f64;
-        let radii: Vec<f64> = h.iter().map(|p| (p.to_vec() - c).norm()).collect();
-        let (rmin, rmax) = radii
-            .iter()
-            .fold((f64::MAX, f64::MIN), |(lo, hi), &r| (lo.min(r), hi.max(r)));
-        if rmax - rmin > 1e-3 * rmax.max(1.0) {
-            continue;
-        }
         // A hole some coplanar sibling face still fills is a split boundary
         // from this same boolean, not an opening: the disk on the other side
-        // is classified later, so the circle cannot be merged into it.
+        // is classified later, so the circle cannot be merged into it. Only
+        // where the circle runs, though: what fills the hole elsewhere is
+        // cut from it by another circle and has no part in this one.
         let surface = brep.topology.faces[face_id].surface_index;
         let hole2: Vec<(f64, f64)> = h.iter().map(&p2).collect();
         let strictly_inside = |p: &Point3| {
@@ -2605,13 +2751,22 @@ fn merge_circle_with_crossing_hole(
                 })
         };
         let filled = brep.topology.faces.iter().any(|(fid, f)| {
-            fid != face_id
-                && f.surface_index == surface
-                && brep.topology.loop_half_edges(f.outer_loop).any(|he| {
-                    strictly_inside(
-                        &brep.topology.vertices[brep.topology.half_edges[he].origin].point,
-                    )
-                })
+            fid != face_id && f.surface_index == surface && {
+                let sibling: Vec<Point3> = brep
+                    .topology
+                    .loop_half_edges(f.outer_loop)
+                    .map(|he| brep.topology.vertices[brep.topology.half_edges[he].origin].point)
+                    .collect();
+                let outline: Vec<(f64, f64)> = sibling.iter().map(&p2).collect();
+                sibling
+                    .iter()
+                    .any(|p| dist(p) < r + eps && strictly_inside(p))
+                    || (outline.len() > 2
+                        && disk.iter().any(|p| {
+                            let (x, y) = p2(p);
+                            strictly_inside(p) && point_in_polygon_2d(x, y, &outline)
+                        }))
+            }
         });
         if filled {
             continue;

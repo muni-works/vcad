@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-cross-holes-on-a-seam",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Cross holes on a tube's seam come out clean",
+  "summary": "A round hole across a tube could leave open edges when it sat on the line where two parts of the tube's wall meet; it is now cut exactly.",
+  "features": ["boolean", "cylinder", "export"]
+}

@@ -10,7 +10,7 @@ use web_time::Instant;
 
 use vcad_ir::ecad::{Footprint, Pad, PadShape, Pcb, PcbLayer, Trace, TraceArc, Via, Zone};
 use vcad_ir::{CsgOp, Document, NodeId, PathCurve};
-use vcad_kernel::{Solid, SolidFidelity};
+use vcad_kernel::{LossKind, Solid, SolidFidelity};
 use vcad_kernel_geom::Line3d;
 use vcad_kernel_math::{Transform, Vec3};
 use vcad_kernel_sweep::{CylindricalPath, Helix, LoftOptions, SweepOptions};
@@ -91,6 +91,25 @@ impl Drop for FoldGuard {
     }
 }
 
+thread_local! {
+    /// Refuse a scale that gives a round face the wrong shape. Off for the
+    /// plain functions here, on for everything in [`crate::checked`].
+    static REFUSE_UNEVEN_SCALE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII guard behind [`crate::checked`] (panic-safe — restored on drop).
+pub(crate) struct RefuseUnevenScaleGuard(bool);
+impl RefuseUnevenScaleGuard {
+    pub(crate) fn enable() -> Self {
+        RefuseUnevenScaleGuard(REFUSE_UNEVEN_SCALE.with(|f| f.replace(true)))
+    }
+}
+impl Drop for RefuseUnevenScaleGuard {
+    fn drop(&mut self) {
+        REFUSE_UNEVEN_SCALE.with(|f| f.set(self.0));
+    }
+}
+
 /// Like [`evaluate_document`], but foundation-tier sheet-metal ops fold to real
 /// BRep solids (the kernel-direct path used by the native app). The default
 /// [`evaluate_document`] leaves them empty so the web/MCP engine's sheet-metal
@@ -108,6 +127,9 @@ pub fn evaluate_document_with_sheet_metal(
 /// If the document declares `parameters` or `bindings`, the pre-pass
 /// [`crate::resolve::resolve_document_cloned`] is invoked to produce a
 /// concretized copy before the kernel walk begins.
+///
+/// Round shapes scaled by different amounts per direction come out wrong
+/// here; use [`crate::checked`], which returns an error for them.
 pub fn evaluate_document(
     doc: &Document,
     options: &EvalOptions,
@@ -190,7 +212,8 @@ fn evaluate_inner(
             &doc.nodes,
             (u64::from(segments)
                 | (u64::from(fold) << 32)
-                | (u64::from(DISPLAY_PREVIEW.with(|p| p.get())) << 33))
+                | (u64::from(DISPLAY_PREVIEW.with(|p| p.get())) << 33)
+                | (u64::from(REFUSE_UNEVEN_SCALE.with(|r| r.get())) << 34))
                 ^ chord.to_bits().rotate_left(17),
         )
     });
@@ -912,6 +935,9 @@ pub struct RootSolid {
 /// Unlike [`evaluate_document`] this never tessellates, so the result is
 /// suitable for exact exports such as STEP. Roots that evaluate to no
 /// geometry (e.g. `ImportedMesh` chains) are skipped.
+///
+/// Round shapes scaled by different amounts per direction come out wrong
+/// here; use [`crate::checked`], which returns an error for them.
 pub fn evaluate_root_solids(doc: &Document) -> Result<Vec<RootSolid>, EvalError> {
     // Resolve parameters + bindings, mirroring evaluate_document.
     let resolved_owned;
@@ -960,7 +986,7 @@ pub fn evaluate_node(
 
     let mut result = evaluate_op(&node.op, nodes, cache)?;
     scope_primitive_names(node_id, &node.op, &mut result);
-    attribute_losses(node_id, &mut result);
+    attribute_losses(node_id, &mut result)?;
     cache.insert(node_id, result.clone());
     Ok(result)
 }
@@ -1037,12 +1063,13 @@ fn evaluate_and_mesh(
                 let t_mesh = clock.map(|c| c.now_ms());
                 let (s, split) = finish_root(s);
                 let chord = DISPLAY_CHORD_TOL.with(|t| t.get());
+                let sides = s.mesh_segments(segments);
                 let tri = if DISPLAY_PREVIEW.with(|p| p.get()) {
                     s.to_preview_mesh(segments, chord)
                 } else if chord > 0.0 {
-                    s.to_mesh_with_chord(segments, chord)
+                    s.to_mesh_with_chord(sides, chord)
                 } else {
-                    s.to_mesh(segments)
+                    s.to_mesh(sides)
                 };
                 let mesh_ms = match (t_mesh, clock) {
                     (Some(t0), Some(c)) => c.now_ms() - t0,
@@ -1127,6 +1154,7 @@ impl Prepass {
         let fold = FOLD_SHEET_METAL.with(|f| f.get());
         let chord = DISPLAY_CHORD_TOL.with(|t| t.get());
         let preview = DISPLAY_PREVIEW.with(|t| t.get());
+        let refuse = REFUSE_UNEVEN_SCALE.with(|t| t.get());
         let workers = rayon::current_num_threads().clamp(1, roots.len());
         for _ in 0..workers {
             let (tx, next, cancel) = (tx.clone(), next.clone(), cancel.clone());
@@ -1134,6 +1162,7 @@ impl Prepass {
                 let prev_fold = FOLD_SHEET_METAL.with(|f| f.replace(fold));
                 let prev_chord = DISPLAY_CHORD_TOL.with(|t| t.replace(chord));
                 let prev_preview = DISPLAY_PREVIEW.with(|t| t.replace(preview));
+                let prev_refuse = REFUSE_UNEVEN_SCALE.with(|t| t.replace(refuse));
                 while !cancel.load(Ordering::Relaxed) {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&root) = roots.get(i) else { break };
@@ -1148,6 +1177,7 @@ impl Prepass {
                 FOLD_SHEET_METAL.with(|f| f.set(prev_fold));
                 DISPLAY_CHORD_TOL.with(|t| t.set(prev_chord));
                 DISPLAY_PREVIEW.with(|t| t.set(prev_preview));
+                REFUSE_UNEVEN_SCALE.with(|t| t.set(prev_refuse));
             });
         }
         Self {
@@ -1217,7 +1247,7 @@ fn evaluate_node_timed(
     let t0 = clock.map(|c| c.now_ms());
     let mut result = evaluate_op_timed(&node.op, nodes, cache, clock, timings)?;
     scope_primitive_names(node_id, &node.op, &mut result);
-    attribute_losses(node_id, &mut result);
+    attribute_losses(node_id, &mut result)?;
     if let Some(t0) = t0 {
         let eval_ms = clock.unwrap().now_ms() - t0;
         timings.insert(
@@ -1416,7 +1446,7 @@ fn evaluate_op_timed(
                     if tools.is_empty() {
                         return Ok(Some(base));
                     }
-                    return Ok(Some(cut_chain(base, &tools)));
+                    return cut_chain(base, &tools).map(Some);
                 }
                 return Ok(None);
             }
@@ -1443,6 +1473,14 @@ fn evaluate_op_timed(
             // to avoid cloning the BRep once per transform node.
             let (composed, inner_child) = collect_transform_chain(op, nodes);
             let c = eval_child(inner_child, cache)?;
+            if let (true, Some(s)) = (REFUSE_UNEVEN_SCALE.with(|r| r.get()), &c) {
+                if let Some(why) = s.uneven_scale(&composed) {
+                    return Err(EvalError::UnevenScale {
+                        part: chain_name(op, nodes),
+                        why,
+                    });
+                }
+            }
             Ok(c.map(|s| s.apply_transform(&composed)))
         }
 
@@ -2398,6 +2436,28 @@ fn collect_transform_chain(
     }
 }
 
+/// What to call the part a transform chain scales: the nearest name at or
+/// below `op`, else the node under the chain.
+fn chain_name(op: &CsgOp, nodes: &HashMap<NodeId, vcad_ir::Node>) -> String {
+    let mut op = op;
+    loop {
+        let (CsgOp::Translate { child, .. }
+        | CsgOp::Rotate { child, .. }
+        | CsgOp::Scale { child, .. }) = op
+        else {
+            return "part".to_string();
+        };
+        match nodes.get(child) {
+            Some(n) if n.name.is_some() => {
+                return format!("'{}'", n.name.as_deref().unwrap_or_default())
+            }
+            Some(n) if is_transform_op(&n.op) => op = &n.op,
+            Some(n) => return format!("node {child} ({})", op_name(&n.op)),
+            None => return format!("node {child}"),
+        }
+    }
+}
+
 fn is_transform_op(op: &CsgOp) -> bool {
     matches!(
         op,
@@ -2770,10 +2830,13 @@ fn load_mesh_import(path: &str, urdf_scale: Option<&vcad_ir::Vec3>) -> Option<Lo
         // overwrite earlier for shared vertices — flat-ish shading, same
         // trade-off as the physics STL loader.
         for &vi in &tri.vertices {
-            normals[vi * 3] = tri.normal[0] as f64;
-            normals[vi * 3 + 1] = tri.normal[1] as f64;
-            normals[vi * 3 + 2] = tri.normal[2] as f64;
+            normals[vi * 3] = tri.normal[0] as f64 * sx.signum();
+            normals[vi * 3 + 1] = tri.normal[1] as f64 * sy.signum();
+            normals[vi * 3 + 2] = tri.normal[2] as f64 * sz.signum();
         }
+    }
+    if sx * sy * sz < 0.0 {
+        crate::placement::turn_triangles_over(&mut indices);
     }
 
     Some((positions, indices, Some(normals)))
@@ -2870,9 +2933,14 @@ fn transform_imported_mesh(data: &ImportedMeshData) -> EvaluatedMesh {
         out
     });
 
+    let mut indices = data.indices.clone();
+    if t.matrix.upper_left_3x3().determinant() < 0.0 {
+        crate::placement::turn_triangles_over(&mut indices);
+    }
+
     EvaluatedMesh {
         positions,
-        indices: data.indices.clone(),
+        indices,
         normals,
         face_kinds: None,
         face_ids: None,
@@ -3360,8 +3428,14 @@ fn union_tree(operands: &[Solid], deadline: Instant) -> Option<Solid> {
     level.pop()
 }
 
-fn cut_chain(base: Solid, tools: &[Solid]) -> Solid {
+///
+/// One that is a true B-rep but has a wide gap in its surface is discarded
+/// as well: a tool that just touches another can make the one-go cut lose a
+/// face. If the tools cut one at a time leave such a gap too, there is no
+/// result to trust, and the part fails with [`EvalError::OpenCut`].
+fn cut_chain(base: Solid, tools: &[Solid]) -> Result<Solid, EvalError> {
     let deadline = Instant::now() + batch_budget();
+    let mut batched_gap = None;
 
     if let Some(merged) = union_all(tools, deadline) {
         // The union came in under budget; spending what is left on the one
@@ -3369,7 +3443,12 @@ fn cut_chain(base: Solid, tools: &[Solid]) -> Solid {
         if Instant::now() < deadline {
             let batched = base.difference(&merged);
             if batched.fidelity() == SolidFidelity::Analytic {
-                return batched;
+                // A base that is open itself (an imported surface, say) has
+                // its gap from there, not from this cut.
+                batched_gap = batched.wide_crack().filter(|_| base.wide_crack().is_none());
+                if batched_gap.is_none() {
+                    return Ok(batched);
+                }
             }
         }
     }
@@ -3378,7 +3457,26 @@ fn cut_chain(base: Solid, tools: &[Solid]) -> Solid {
     for t in tools {
         acc = acc.difference(t);
     }
-    acc
+    // Only a batched cut that had a gap calls for this check: what the plain
+    // chain makes of other parts is unchanged.
+    if let Some(gap) = batched_gap {
+        if std::env::var_os("VCAD_BOOLEAN_WARN").is_some() {
+            eprintln!("vcad boolean: combined cut dropped, {gap:.3} mm gap; cut tool by tool");
+        }
+        return closed_or_error(acc, gap);
+    }
+    Ok(acc)
+}
+
+/// The part cut tool by tool, unless it has a wide gap as well, like the
+/// `batched_gap` the combined cut had.
+fn closed_or_error(by_tool: Solid, batched_gap: f64) -> Result<Solid, EvalError> {
+    match by_tool.wide_crack() {
+        Some(gap) => Err(EvalError::OpenCut {
+            gap: gap.min(batched_gap),
+        }),
+        None => Ok(by_tool),
+    }
 }
 
 /// Wall-clock budget for the batched attempt on one difference chain.
@@ -3453,10 +3551,18 @@ fn union_all(tools: &[Solid], deadline: Instant) -> Option<Solid> {
 /// caused them. Without this, a STEP-export warning can only say
 /// "`difference` fell back to the mesh boolean" with no way to find which
 /// difference in a 30-node pipe it was.
-fn attribute_losses(node_id: NodeId, result: &mut Option<Solid>) {
-    if let Some(solid) = result {
-        solid.attribute_to(node_id.to_string());
+///
+/// A cut that is proven missing is no loss to go on with but an error.
+fn attribute_losses(node_id: NodeId, result: &mut Option<Solid>) -> Result<(), EvalError> {
+    let Some(solid) = result else { return Ok(()) };
+    solid.attribute_to(node_id.to_string());
+    if solid
+        .wrong_geometry_events()
+        .any(|e| e.kind == LossKind::LostCut)
+    {
+        return Err(EvalError::LostCut);
     }
+    Ok(())
 }
 
 /// IR pick-time edge snapshot → the kernel's naming hint.
@@ -4281,6 +4387,53 @@ mod tests {
     use super::*;
     use vcad_ir::ecad::PadType;
     use vcad_ir::Vec2;
+
+    /// A sound combined cut is kept as it is, not cut again tool by tool.
+    #[test]
+    fn a_sound_combined_cut_stays() {
+        let base = Solid::cube(60.0, 40.0, 10.0);
+        let hole = |x: f64| Solid::cylinder(5.0, 14.0, 0).translate(x, 20.0, -2.0);
+        // Two holes that overlap, one on its own.
+        let tools = [hole(15.0), hole(21.0), hole(45.0)];
+        let mesh = |s: &Solid| {
+            let m = s.to_mesh(0);
+            (m.vertices, m.indices)
+        };
+
+        let in_one = base.difference(&union_all(&tools, Instant::now() + batch_budget()).unwrap());
+        assert_eq!(in_one.fidelity(), SolidFidelity::Analytic);
+        assert_eq!(in_one.wide_crack(), None);
+        let by_tool = tools.iter().fold(base.clone(), |a, t| a.difference(t));
+        assert!(mesh(&in_one) != mesh(&by_tool), "can't tell the two apart");
+
+        let cut = cut_chain(base, &tools).unwrap();
+        assert!(mesh(&cut) == mesh(&in_one), "cut again without need");
+    }
+
+    /// A gap also in the part cut tool by tool: an error with the narrower
+    /// width, not a part.
+    #[test]
+    fn a_gap_in_both_cuts_is_an_error() {
+        let whole = Solid::cube(10.0, 20.0, 30.0);
+        assert!(closed_or_error(whole.clone(), 3.0).is_ok());
+
+        let mut brep = whole.brep().unwrap().clone();
+        let shell = brep.topology.solids[brep.solid_id].outer_shell;
+        brep.topology.shells[shell].faces.remove(0);
+        let open = Solid::from_brep(brep);
+        let width = open.wide_crack().unwrap();
+        assert!(width > 3.0, "{width}");
+        for (batched, narrower) in [(3.0, 3.0), (99.0, width)] {
+            let Err(e) = closed_or_error(open.clone(), batched) else {
+                panic!("an open part was kept");
+            };
+            assert!(
+                matches!(e, EvalError::OpenCut { gap } if gap == narrower),
+                "{e}"
+            );
+            assert!(e.to_string().starts_with("cut failed: "), "{e}");
+        }
+    }
 
     fn pad(number: &str, x: f64, y: f64, w: f64, h: f64) -> Pad {
         Pad {

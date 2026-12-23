@@ -1,9 +1,8 @@
 // Live WASM kernel background — a story told in real geometry.
 //
 // The reel follows a part's life: stock → rough cut → drill → pattern →
-// finish → lighten → join → bend (sheet metal) → down to the atoms — and,
-// sometimes, the payoff: the green verified frame. First cycle plays in
-// story order; after that the bag is shuffled and the reward is variable.
+// finish → lighten → join → bend (sheet metal) → down to the atoms.
+// First cycle plays in story order; after that the bag is shuffled.
 //
 // Every frame is honest: solids come from kernel booleans, the bracket from
 // evaluateSheetMetalChain, the molecule from atoms_parse_xyz. Wireframes show
@@ -181,22 +180,6 @@ export async function startHeroEngine(canvas, caption) {
         return { bodies: [{ mol, at: [0.55, 0.5], size: 0.4 }], anno: "C₇H₈ · 15 atoms" };
       },
     },
-    {
-      op: "verified",
-      ms: 5000, spinMul: 1,
-      rare: true, // the payoff frame — shows up when it shows up
-      green: true,
-      build(t) {
-        const plate = Solid.cube(140, 90, 18);
-        const hole = Solid.cylinder(21, 40, 28).translate(70, 45, -10);
-        const part = plate.difference(hole);
-        plate.free(); hole.free();
-        return {
-          bodies: [{ solid: part, at: [0.5, 0.55], size: 0.42 }],
-          anno: "✓ dfm · 0 violations · receipt 9f3a…c2",
-        };
-      },
-    },
   ];
 
   /* ================= molecule helpers ================= */
@@ -285,13 +268,13 @@ export async function startHeroEngine(canvas, caption) {
 
   /* ================= scene state ================= */
 
-  let frameData = null; // { bodies: [drawable], anno, annoBody, green }
+  let frameData = null; // { bodies: [drawable], anno, annoBody }
   let sceneIdx = 0;
   let cycle = 0;
   let playlist = [];
   let playPos = 0;
 
-  // deterministic shuffle-bag; the verified frame is the variable reward
+  // deterministic shuffle-bag
   function mulberry(seed) {
     return () => {
       seed |= 0; seed = (seed + 0x6d2b79f5) | 0;
@@ -301,7 +284,7 @@ export async function startHeroEngine(canvas, caption) {
     };
   }
   function buildPlaylist() {
-    const base = scenes.map((s, i) => i).filter((i) => !scenes[i].rare && !scenes[i].disabled);
+    const base = scenes.map((s, i) => i).filter((i) => !scenes[i].disabled);
     const rnd = mulberry(cycle * 2654435761 + 1);
     if (cycle > 0) {
       for (let i = base.length - 1; i > 0; i--) {
@@ -309,8 +292,6 @@ export async function startHeroEngine(canvas, caption) {
         [base[i], base[j]] = [base[j], base[i]];
       }
     }
-    const rare = scenes.findIndex((s) => s.rare && !s.disabled);
-    if (rare >= 0 && rnd() < 0.4) base.splice(Math.floor(rnd() * base.length) + 1, 0, rare);
     playlist = base.length ? base : [0];
     playPos = 0;
     sceneIdx = playlist[0];
@@ -349,7 +330,7 @@ export async function startHeroEngine(canvas, caption) {
         b.solid?.free();
         return out;
       });
-      frameData = { bodies, anno: built.anno, annoBody: built.annoBody ?? 0, green: !!scene.green, hue: scene.hue };
+      frameData = { bodies, anno: built.anno, annoBody: built.annoBody ?? 0, hue: scene.hue };
     } catch (e) {
       scene.disabled = true;
       console.warn(`reel scene "${scene.op}" disabled:`, e);
@@ -378,7 +359,7 @@ export async function startHeroEngine(canvas, caption) {
     if (!frameData || alpha <= 0) return;
     const cs = Math.cos(spin), sn = Math.sin(spin);
     const vx = ST * sn, vy = ST * cs, vz = CT;
-    const lineColor = frameData.green ? "62, 207, 142" : (frameData.hue || "158, 165, 175");
+    const lineColor = frameData.hue || "158, 165, 175";
 
     frameData.bodies.forEach((body, bi) => {
       const s = (Math.min(w, h) * (body.size ?? 0.4)) / body.extent;
@@ -434,8 +415,7 @@ export async function startHeroEngine(canvas, caption) {
       }
 
       if (bi === frameData.annoBody) {
-        const annoColor = frameData.green ? "62, 207, 142" : "242, 92, 31";
-        ctx.fillStyle = `rgba(${annoColor}, ${0.75 * alpha})`;
+        ctx.fillStyle = `rgba(242, 92, 31, ${0.75 * alpha})`;
         ctx.font = `${10 * dpr}px "JetBrains Mono", monospace`;
         ctx.fillText(frameData.anno, ax + (body.extent * s) / 2 + 12 * dpr, ay - (body.extent * s) / 4);
       }

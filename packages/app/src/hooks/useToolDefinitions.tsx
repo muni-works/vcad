@@ -678,11 +678,17 @@ export function useToolDefinitions(): {
         onClick: () => {
           if (!scene) return;
           analytics.exportStarted("stl");
-          const blob = exportStlBlob(scene);
-          downloadBlob(blob, "model.stl");
-          analytics.documentExported("stl");
-          analytics.exportCompleted("stl");
-          useNotificationStore.getState().addToast("Exported model.stl", "success");
+          try {
+            const blob = exportStlBlob(scene, useDocumentStore.getState().document);
+            downloadBlob(blob, "model.stl");
+            analytics.documentExported("stl");
+            analytics.exportCompleted("stl");
+            useNotificationStore.getState().addToast("Exported model.stl", "success");
+          } catch (e) {
+            useNotificationStore
+              .getState()
+              .addToast(e instanceof Error ? e.message : "STL export failed", "error");
+          }
         },
       },
       {
@@ -696,11 +702,17 @@ export function useToolDefinitions(): {
         onClick: () => {
           if (!scene) return;
           analytics.exportStarted("glb");
-          const blob = exportGltfBlob(scene);
-          downloadBlob(blob, "model.glb");
-          analytics.documentExported("glb");
-          analytics.exportCompleted("glb");
-          useNotificationStore.getState().addToast("Exported model.glb", "success");
+          try {
+            const blob = exportGltfBlob(scene, useDocumentStore.getState().document);
+            downloadBlob(blob, "model.glb");
+            analytics.documentExported("glb");
+            analytics.exportCompleted("glb");
+            useNotificationStore.getState().addToast("Exported model.glb", "success");
+          } catch (e) {
+            useNotificationStore
+              .getState()
+              .addToast(e instanceof Error ? e.message : "GLB export failed", "error");
+          }
         },
       },
       {
@@ -715,7 +727,7 @@ export function useToolDefinitions(): {
           if (!scene) return;
           analytics.exportStarted("step");
           try {
-            const blob = exportStepBlob(scene);
+            const blob = exportStepBlob(scene, useDocumentStore.getState().document);
             downloadBlob(blob, "model.step");
             analytics.documentExported("step");
             analytics.exportCompleted("step");

@@ -22,9 +22,9 @@ stress vs J×B), with the cross-route gap carried as machine-readable
 provenance on a fail-closed design receipt; (3) **validation as a
 ladder of exact anchors, published closed forms, and an independent
 implementation**, with failure modes converted into regression tests.
-Applied to a fabricated 70 mm PCB axial-flux motor, the solver confirms
+Applied to a 70 mm PCB axial-flux motor design, the solver confirms
 the design pipeline's reluctance-network air-gap flux to 1.5%, predicts
-a torque constant 15–20% below the shipped first-order estimate, and
+a torque constant 15–20% below the design's first-order estimate, and
 attributes the gap quantitatively to the spiral tooth coils'
 under-spanning of the pole (effective winding factor 0.598 vs the 0.866
 slot factor the formula assumed) — a design lever invisible to the
@@ -101,9 +101,9 @@ Wheeler-is-a-current-sheet, cell-based material sampling after the
 float-tie symmetry break, probe conditioning off the dipole zero cone,
 near-zero-QoI gradient comparisons, NaN-poisoned convergence.
 
-## 3. Case study: the fabricated 70 mm PCB axial-flux motor
+## 3. Case study: a 70 mm PCB axial-flux motor design
 
-The as-built stator of `examples/pcb-motor` (9 slots / 6 poles, 10-turn
+The stator designed in `examples/pcb-motor` (9 slots / 6 poles, 10-turn
 spiral tooth coils with radial conductors spread 2.6–7.2 mm off the
 tooth axis, Y30 ferrite Ø15×3 discs, 1.0 mm gap, 2.7 mm steel irons),
 unrolled at the 22.5 mm pitch radius on a periodic 560×81 grid:
@@ -113,9 +113,9 @@ unrolled at the 22.5 mm pitch radius on a periodic 560×81 grid:
   field solution to 1.5%.
 - Torque exactly linear in current; Maxwell-stress line vs J×B routes
   agree to 1.6% at every drive.
-- **Kt = 3.13 mN·m/A** vs the shipped first-order estimate 3.70 (at
+- **Kt = 3.13 mN·m/A** vs the design's first-order estimate 3.70 (at
   fringing-derated flux) and 5.31 (at solved flux).
-- The gap is *explained*, not just observed: the as-built spiral coil's
+- The gap is *explained*, not just observed: the designed spiral coil's
   current-weighted span is ~75°e, giving an effective winding factor
   `∫sin(πs/P)ds` = **0.598**, not the 0.866 full-tooth slot factor the
   formula assumes. Substituting it brackets the field solve

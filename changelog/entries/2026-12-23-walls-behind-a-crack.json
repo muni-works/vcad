@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-23-walls-behind-a-crack",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Hairline cracks no longer cost a part its surface",
+  "summary": "Clean-up after a cut could take real surface for a wall inside the part if a crack lay beside it, and closed the hole with extra material, e.g. a web across a keyway.",
+  "features": ["boolean", "export"],
+  "mcpTools": ["export_cad", "inspect_cad"]
+}

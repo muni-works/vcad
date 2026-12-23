@@ -8,6 +8,7 @@ import {
   type BomRow,
   type DrawingSheetSpec,
 } from "@vcad/core";
+import { refuseMissingParts } from "@vcad/engine";
 import type { DrawingSectionLine, DrawingTitleBlock } from "@vcad/ir";
 import { useDrawingStore, type ViewDirection } from "@/stores/drawing-store";
 import { downloadBlob } from "./download";
@@ -321,6 +322,12 @@ export function buildDrawingSheetSpec(): DrawingSheetSpec | null {
 export function exportDrawingPdf(): string | null {
   const engine = useEngineStore.getState().engine;
   if (!engine) return "Engine not ready";
+  const scene = useEngineStore.getState().scene;
+  try {
+    if (scene) refuseMissingParts(scene, useDocumentStore.getState().document);
+  } catch (err) {
+    return (err as Error).message;
+  }
   const spec = buildDrawingSheetSpec();
   if (!spec) return "Nothing to export";
   let bytes: Uint8Array | null;

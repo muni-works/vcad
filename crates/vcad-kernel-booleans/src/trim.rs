@@ -1071,6 +1071,12 @@ pub fn trim_curve_to_face(
                 t_min,
                 t_max,
                 n_samples,
+                &narrow_crossings(
+                    line,
+                    face_id,
+                    brep,
+                    (t_max - t_min) / n_samples.max(2) as f64,
+                ),
                 face_id,
                 brep,
             );
@@ -1089,6 +1095,7 @@ pub fn trim_curve_to_face(
                 0.0,
                 2.0 * PI,
                 n_samples,
+                &[],
                 face_id,
                 brep,
             );
@@ -1297,14 +1304,65 @@ fn refine_crossing(
     t_in
 }
 
+/// Parameters of `line` in the middle of every stretch between two of a
+/// planar face's edges that is shorter than `step`.
+///
+/// Evenly spaced samples can step right over such a stretch: the 1 mm of
+/// material where a line crosses a thin ring 98 mm across lies between two of
+/// 64 samples or not depending on the angle, and a cut that is not seen leaves
+/// the ring's flat face whole. Longer stretches always hold a sample.
+fn narrow_crossings(
+    line: &vcad_kernel_geom::Line3d,
+    face_id: FaceId,
+    brep: &BRepSolid,
+    step: f64,
+) -> Vec<f64> {
+    let topo = &brep.topology;
+    let face = &topo.faces[face_id];
+    let Some(plane) = brep.geometry.surfaces[face.surface_index]
+        .as_any()
+        .downcast_ref::<vcad_kernel_geom::Plane>()
+    else {
+        return Vec::new();
+    };
+    let across = plane.normal_dir.into_inner().cross(line.direction);
+    let len2 = line.direction.norm_squared();
+    let mut hits: Vec<f64> = Vec::new();
+    for &lp in std::iter::once(&face.outer_loop).chain(&face.inner_loops) {
+        // (parameter along the line, side of the line) of each corner.
+        let corners: Vec<(f64, f64)> = topo
+            .loop_half_edges(lp)
+            .map(|he| {
+                let d = topo.vertices[topo.half_edges[he].origin].point - line.origin;
+                (d.dot(line.direction) / len2, d.dot(across))
+            })
+            .collect();
+        for (i, &(ta, sa)) in corners.iter().enumerate() {
+            let (tb, sb) = corners[(i + 1) % corners.len()];
+            if (sa > 0.0) != (sb > 0.0) {
+                hits.push(ta + (tb - ta) * sa / (sa - sb));
+            }
+        }
+    }
+    hits.sort_by(f64::total_cmp);
+    // Below this a stretch is a corner grazed, not material crossed.
+    let least = 1e-4 / len2.sqrt();
+    hits.windows(2)
+        .filter(|w| w[1] - w[0] > least && w[1] - w[0] <= step)
+        .map(|w| 0.5 * (w[0] + w[1]))
+        .collect()
+}
+
 /// Generic helper: sample a curve, test each sample point against a face,
 /// and return parameter ranges where the curve is inside the face.
-/// Uses binary search to refine boundary crossings for accuracy.
+/// Uses binary search to refine boundary crossings for accuracy. `extra`
+/// parameters are tested besides the evenly spaced ones.
 fn sample_and_trim(
     eval: impl Fn(f64) -> Point3,
     t_min: f64,
     t_max: f64,
     n_samples: usize,
+    extra: &[f64],
     face_id: FaceId,
     brep: &BRepSolid,
 ) -> Vec<TrimmedSegment> {
@@ -1313,12 +1371,14 @@ fn sample_and_trim(
 
     // First pass: find sample transitions
     let mut samples: Vec<(f64, bool)> = Vec::with_capacity(n + 1);
-    for i in 0..=n {
-        let t = t_min + (t_max - t_min) * i as f64 / n as f64;
+    let even = (0..=n).map(|i| t_min + (t_max - t_min) * i as f64 / n as f64);
+    let extra = extra.iter().copied().filter(|t| *t > t_min && *t < t_max);
+    for t in even.chain(extra) {
         let p = eval(t);
         let inside = point_in_face(brep, face_id, &p);
         samples.push((t, inside));
     }
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     // Find transitions and refine them
     let mut in_segment = false;

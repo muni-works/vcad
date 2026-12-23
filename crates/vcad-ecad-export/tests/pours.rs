@@ -2,86 +2,16 @@
 //! contour of a region is filled on its own, and clear polarity removes what was
 //! written before it (Gerber layer format 2024.05, 4.10 and 4.10.4.6). The copper
 //! that is left has to be exactly the copper `fill_zones` poured, plus the
-//! tracks, vias, pads and teardrops. All boards here are made up.
+//! tracks, vias and pads. All boards here are made up.
 
 use serde_json::{json, Value};
 use vcad_ecad_export::gerber::{generate_gerbers, write_gerber_layer};
-use vcad_ecad_pcb::{fill_zones, generate_teardrops};
+use vcad_ecad_pcb::fill_zones;
 use vcad_ir::ecad::{Pcb, PcbLayer, Via};
 use vcad_ir::Vec2;
 
-fn inside(ring: &[Vec2], p: Vec2) -> bool {
-    let mut c = false;
-    for (i, a) in ring.iter().enumerate() {
-        let b = ring[(i + 1) % ring.len()];
-        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
-            c = !c;
-        }
-    }
-    c
-}
-
-fn near(a: Vec2, b: Vec2, p: Vec2, r: f64) -> bool {
-    let (d, q) = (
-        Vec2::new(b.x - a.x, b.y - a.y),
-        Vec2::new(p.x - a.x, p.y - a.y),
-    );
-    let len = d.x * d.x + d.y * d.y;
-    let t = if len > 0.0 {
-        ((q.x * d.x + q.y * d.y) / len).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (q.x - t * d.x).hypot(q.y - t * d.y) <= r
-}
-
-enum Shape {
-    Contour(Vec<Vec2>),
-    Stroke(Vec2, Vec2, f64),
-}
-
-/// What the file paints, in order: dark or clear, and the shape. Knows round
-/// pens only.
-fn read(text: &str) -> Vec<(bool, Shape)> {
-    let (mut out, mut region) = (Vec::new(), None::<Vec<Vec<Vec2>>>);
-    let (mut dark, mut pen, mut at) = (true, 0.0, Vec2::new(0.0, 0.0));
-    let mut pens = std::collections::HashMap::new();
-    for line in text.lines() {
-        let xy = |s: &str| {
-            let (x, y) = s[1..].split_once('Y').unwrap();
-            Vec2::new(
-                x.parse::<f64>().unwrap() / 1e6,
-                y.parse::<f64>().unwrap() / 1e6,
-            )
-        };
-        if let Some(d) = line.strip_prefix("%ADD") {
-            let (code, size) = d.split_once("C,").expect("round pens only");
-            let size: f64 = size.trim_end_matches("*%").parse().unwrap();
-            pens.insert(code.to_string(), size / 2.0);
-        } else if line.starts_with("%LP") {
-            dark = line == "%LPD*%";
-        } else if line == "G36*" {
-            region = Some(Vec::new());
-        } else if line == "G37*" {
-            let contours = region.take().unwrap();
-            out.extend(contours.into_iter().map(|c| (dark, Shape::Contour(c))));
-        } else if let Some(code) = line.strip_prefix('D') {
-            pen = pens[code.trim_end_matches('*')];
-        } else if line.starts_with('X') {
-            let to = xy(&line[..line.len() - 4]);
-            match (&line[line.len() - 4..], &mut region) {
-                ("D02*", Some(r)) => r.push(vec![to]),
-                ("D01*", Some(r)) => r.last_mut().unwrap().push(to),
-                ("D02*", None) => {}
-                ("D01*", None) => out.push((dark, Shape::Stroke(at, to, pen))),
-                ("D03*", None) => out.push((dark, Shape::Stroke(to, to, pen))),
-                other => panic!("{other:?}"),
-            }
-            at = to;
-        }
-    }
-    out
-}
+mod reader;
+use reader::{inside, near, read, Shape};
 
 fn copper(ops: &[(bool, Shape)], p: Vec2) -> bool {
     ops.iter()
@@ -107,12 +37,11 @@ fn painted(pcb: &Pcb, layer: PcbLayer) -> Vec<(bool, Shape)> {
 /// a neighbour 2 µm away gives the other answer there.
 fn assert_copper_matches(pcb: &Pcb, name: &str) {
     let ops = front(pcb);
-    let (fills, tears) = (fill_zones(pcb), generate_teardrops(pcb));
+    let fills = fill_zones(pcb);
     let want = |p: Vec2| {
         fills
             .iter()
             .any(|f| f.polygons.iter().filter(|r| inside(r, p)).count() % 2 == 1)
-            || tears.iter().any(|t| inside(&t.polygon, p))
             || pcb
                 .traces
                 .iter()
@@ -259,7 +188,7 @@ fn an_island_in_a_pours_own_gap_survives() {
 
 /// Other nets' copper stands in the pour's gaps, so it has to be written last.
 #[test]
-fn custom_pads_and_teardrops_in_a_pour_survive() {
+fn custom_pads_in_a_pour_survive() {
     let mut pcb = board(
         vec![zone("A", square(1.0, 39.0), json!([]))],
         vec![via("B", 28.0, 10.0)],
@@ -276,10 +205,6 @@ fn custom_pads_and_teardrops_in_a_pour_survive() {
         }]
     }]))
     .unwrap();
-    assert!(
-        generate_teardrops(&pcb).len() >= 2,
-        "teardrops at both ends"
-    );
     assert_copper_matches(&pcb, "custom pad");
     let ops = front(&pcb);
     assert!(copper(&ops, Vec2::new(10.0, 12.5)), "tip of the pad");

@@ -15,6 +15,7 @@ import {
   type TriangleMesh,
 } from "@vcad/engine";
 import type { Document } from "@vcad/ir";
+import { withPartsOnce } from "../export/scene-units.js";
 import { isoperimetricViolation } from "./integrity.js";
 import { applyJointState, jointStateSchemaProp, type PoseInfo } from "./pose.js";
 import { resolveDocInput } from "./session-core.js";
@@ -142,7 +143,8 @@ export function computeMeshProperties(mesh: TriangleMesh): {
 /** Evaluate a document and aggregate its geometry properties. Shared by
  *  `inspect_cad` and `predict_print` (which snapshots the same numbers as
  *  pre-print measurables). */
-export function computeInspection(ir: Document, engine: Engine): InspectResult {
+export function computeInspection(doc: Document, engine: Engine): InspectResult {
+  const ir = withPartsOnce(doc);
   // Evaluate the document
   const scene = engine.evaluate(ir);
 

@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-23-built-in-footprints-fit",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Built-in footprints fit the real parts",
+  "summary": "Mirrored, turned or scrambled built-in pads are repaired, common packages follow their package drawings, and a KiCad export stops for parts that would not fit.",
+  "features": ["ecad", "footprints", "kicad"],
+  "mcpTools": ["place_components", "get_footprint", "export_kicad"]
+}

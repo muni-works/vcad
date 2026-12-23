@@ -78,14 +78,15 @@ export function useAppCommands({
         useNotificationStore.getState().addToast("Nothing to export", "info");
         return;
       }
+      const doc = useDocumentStore.getState().document;
       analytics.exportStarted(format);
       try {
         const blob =
           format === "stl"
-            ? exportStlBlob(scene)
+            ? exportStlBlob(scene, doc)
             : format === "glb"
-              ? exportGltfBlob(scene)
-              : exportStepBlob(scene);
+              ? exportGltfBlob(scene, doc)
+              : exportStepBlob(scene, doc);
         downloadBlob(blob, `model.${format}`);
         analytics.exportCompleted(format);
       } catch (err) {

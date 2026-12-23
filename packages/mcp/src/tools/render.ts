@@ -26,6 +26,7 @@ import {
   getLastTriangles,
 } from "./session.js";
 import { validatePcb, pcbValidationError } from "./pcb-validate.js";
+import { boardForPicture } from "./board-y.js";
 import { DECIMATE_GRIDS, decimateMesh } from "./preview.js";
 import { instanceSolids } from "./document-solids.js";
 import type { GlbMesh } from "../export/glb.js";
@@ -952,8 +953,8 @@ export async function renderPcb(
 ): Promise<RenderViewResult> {
   const documentId = String(args.document_id ?? "");
   const doc = getSession(documentId);
-  const pcb = docPcb(doc);
-  if (!pcb) {
+  const stored = docPcb(doc);
+  if (!stored) {
     return {
       content: [
         {
@@ -968,10 +969,11 @@ export async function renderPcb(
     };
   }
 
-  const validity = validatePcb(pcb);
+  const validity = validatePcb(stored);
   if (!validity.valid) {
     return pcbValidationError("render_pcb", validity, documentId) as unknown as RenderViewResult;
   }
+  const { pcb, note: board_note } = await boardForPicture(stored);
 
   const layers =
     Array.isArray(args.layers) && args.layers.length > 0
@@ -1067,6 +1069,7 @@ export async function renderPcb(
           type: "text",
           text: JSON.stringify({
             document_id: documentId,
+            ...(board_note ? { board_note } : {}),
             layers,
             width_px: widthPx,
             theme,
@@ -1090,6 +1093,7 @@ export async function renderPcb(
         type: "text",
         text: JSON.stringify({
           document_id: documentId,
+          ...(board_note ? { board_note } : {}),
           layers,
           format: "svg",
           note,
@@ -1195,8 +1199,8 @@ export async function renderRatsnest(
 ): Promise<RenderViewResult> {
   const documentId = String(args.document_id ?? "");
   const doc = getSession(documentId);
-  const pcb = docPcb(doc);
-  if (!pcb) {
+  const stored = docPcb(doc);
+  if (!stored) {
     return {
       content: [
         {
@@ -1211,10 +1215,11 @@ export async function renderRatsnest(
     };
   }
 
-  const validity = validatePcb(pcb);
+  const validity = validatePcb(stored);
   if (!validity.valid) {
     return pcbValidationError("render_ratsnest", validity, documentId) as unknown as RenderViewResult;
   }
+  const { pcb, note: board_note } = await boardForPicture(stored);
 
   const layers =
     Array.isArray(args.layers) && args.layers.length > 0
@@ -1278,6 +1283,7 @@ export async function renderRatsnest(
 
   const meta = {
     document_id: documentId,
+    ...(board_note ? { board_note } : {}),
     layers,
     width_px: widthPx,
     airwires: lines.length,
@@ -1359,8 +1365,8 @@ export async function renderStackup(
 ): Promise<RenderViewResult> {
   const documentId = String(args.document_id ?? "");
   const doc = getSession(documentId);
-  const pcb = docPcb(doc);
-  if (!pcb) {
+  const stored = docPcb(doc);
+  if (!stored) {
     return {
       content: [
         {
@@ -1375,10 +1381,11 @@ export async function renderStackup(
     };
   }
 
-  const validity = validatePcb(pcb);
+  const validity = validatePcb(stored);
   if (!validity.valid) {
     return pcbValidationError("render_stackup", validity, documentId) as unknown as RenderViewResult;
   }
+  const { pcb, note: board_note } = await boardForPicture(stored);
 
   const widthRaw = Number(args.width_px ?? 700);
   const widthPx = Math.min(
@@ -1466,6 +1473,7 @@ export async function renderStackup(
     type: "text",
     text: JSON.stringify({
       document_id: documentId,
+      ...(board_note ? { board_note } : {}),
       width_px: widthPx,
       format: "png",
       layers: index,

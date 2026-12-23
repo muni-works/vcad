@@ -5,7 +5,6 @@ use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_tessellate::{tessellate_brep, TriangleMesh};
 
 use crate::bbox;
-use crate::cyl_cyl;
 use crate::pipeline::{brep_boolean, non_overlapping_boolean};
 use crate::ssi::SsiError;
 use crate::validate::{validate_boolean_result, ValidityError};
@@ -24,6 +23,9 @@ pub enum BooleanError {
     /// The mesh-CSG fallback produced a solid with negative or non-finite
     /// volume. Returned instead of a plausible-looking wrong solid.
     InvalidResult(ValidityError),
+    /// The exact cut and the mesh cut both came back without the cut: the
+    /// target untouched, or nothing left of it, although the two overlap.
+    LostCut,
 }
 
 impl std::fmt::Display for BooleanError {
@@ -33,6 +35,10 @@ impl std::fmt::Display for BooleanError {
             BooleanError::InvalidResult(e) => {
                 write!(f, "boolean operation produced an invalid solid: {e}")
             }
+            BooleanError::LostCut => write!(
+                f,
+                "the tool overlaps the part, but neither the exact nor the mesh cut removed it"
+            ),
         }
     }
 }
@@ -41,7 +47,7 @@ impl std::error::Error for BooleanError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             BooleanError::Ssi(e) => Some(e),
-            BooleanError::InvalidResult(_) => None,
+            BooleanError::InvalidResult(_) | BooleanError::LostCut => None,
         }
     }
 }
@@ -141,11 +147,6 @@ impl Fidelity {
 /// restructuring a design to avoid the loss needs to know which fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DegradeReason {
-    /// Two perpendicular, intersecting, equal-radius cylinders (the
-    /// Steinmetz cross-shaft). The cylindrical-face splitter cannot
-    /// decompose the figure-8 SSI boundary, so a specialised mesh path
-    /// emits the result directly.
-    SteinmetzCylinders,
     /// An operand was *already* triangle soup (a prior fallback, chained).
     /// The B-rep pipeline is skipped entirely — it gains nothing from
     /// anonymous triangles and its face-pair stages scale quadratically.
@@ -187,7 +188,6 @@ impl DegradeReason {
     /// Stable identifier, for reports and serialization.
     pub fn as_str(self) -> &'static str {
         match self {
-            DegradeReason::SteinmetzCylinders => "steinmetz-cylinders",
             DegradeReason::SoupOperand => "soup-operand",
             DegradeReason::FacetedOperand => "faceted-operand",
             DegradeReason::InvertedVolume => "inverted-volume",
@@ -203,9 +203,6 @@ impl DegradeReason {
 impl std::fmt::Display for DegradeReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = match self {
-            DegradeReason::SteinmetzCylinders => {
-                "perpendicular equal-radius cylinders (Steinmetz) take the specialised mesh path"
-            }
             DegradeReason::SoupOperand => {
                 "an operand was already triangle soup from an earlier fallback"
             }
@@ -407,20 +404,6 @@ fn boolean_op_reported_untimed(
         return Ok((result, report));
     }
 
-    // Specialized fast path: two simple cylinders with perpendicular,
-    // intersecting, equal-radius axes (the cross-shaft / Steinmetz
-    // geometry). The general BRep pipeline can't render this case
-    // correctly because cylinder × cylinder analytic SSI returns a
-    // figure-8 boundary that the cylindrical-face splitter can't
-    // decompose into faces the existing tessellator handles. Emit a
-    // tessellated mesh whose discretization respects the Steinmetz
-    // boundary directly.
-    if let Some(result) = cyl_cyl::cylinder_cylinder_mesh_boolean(solid_a, solid_b, op) {
-        let report =
-            BooleanReport::degraded(op, DegradeReason::SteinmetzCylinders).with_result(&result);
-        return Ok((result, report));
-    }
-
     // Triangle-soup operands (a prior mesh-fallback result, chained): the
     // BRep pipeline gains nothing from thousands of anonymous planar
     // triangle faces and its face-pair stages blow up quadratically — a
@@ -486,7 +469,9 @@ fn boolean_op_reported_untimed(
     // Union pays for them too: its volume bound (`union_volume_out_of_bounds`)
     // is the one sound post-hoc check a union has, and the failure it catches
     // is silent — a grossly wrong solid that still reports `Analytic`.
+    let equal_bars = crate::unrepresentable::equal_bars_cross(solid_a, solid_b);
     let operands = (flagged
+        || equal_bars
         || sphere_unrepresentable
         || inverted
         || wide_cracks
@@ -544,7 +529,9 @@ fn boolean_op_reported_untimed(
     // at the moment they were produced rather than in a print.
     if !broken && op == BooleanOp::Difference {
         if let Some((mesh_a, mesh_b)) = &operands {
-            if crate::validate::difference_removed_nothing(&result_mesh, mesh_a, mesh_b) {
+            if crate::validate::difference_removed_nothing(&result_mesh, mesh_a, mesh_b)
+                || crate::validate::difference_lost_the_cut(&result_mesh, mesh_a, mesh_b, segments)
+            {
                 crate::recut_log::difference_recut();
                 broken = true;
                 broken_reason = Some(DegradeReason::DifferenceRemovedNothing);
@@ -604,7 +591,24 @@ fn boolean_op_reported_untimed(
             // trusted even though it kept its surfaces.
             return Ok(keep(result));
         };
-        let alt = mesh_fallback(mesh_a, mesh_b, op, &quadrics, true)?;
+        let alt = mesh_fallback(mesh_a, mesh_b, op, &quadrics, true);
+        // Callers make the uncut target of an error. Where that is proven to
+        // miss the cut, whether the mesh cut failed or lost it as well, say so
+        // with an error of its own. `VCAD_FORCE_LOST_CUT` is the test hook:
+        // a real case would be a kernel bug, and gone once it is repaired.
+        if op == BooleanOp::Difference {
+            let lost =
+                |mesh| crate::validate::difference_lost_the_cut(mesh, mesh_a, mesh_b, segments);
+            let forced = std::env::var_os("VCAD_FORCE_LOST_CUT").is_some();
+            let none_left = match &alt {
+                Ok(alt) if !forced => lost(&alt.to_mesh(segments)),
+                _ => lost(mesh_a),
+            };
+            if none_left {
+                return Err(BooleanError::LostCut);
+            }
+        }
+        let alt = alt?;
         let reason = broken_reason.unwrap_or(DegradeReason::VolumeDisagreement);
         let mut report = BooleanReport::degraded(op, reason).with_result(&alt);
         report.flagged_unrepresentable = flagged || sphere_unrepresentable;
@@ -688,6 +692,10 @@ fn boolean_op_reported_untimed(
     let doubled_difference = op == BooleanOp::Difference
         && result_open_edges >= 4
         && result_structure.overused_edges >= 3;
+    // Two equal round bars crossing at right angles come out exact, but where
+    // their outlines meet a hairline can stay open. Such a pair is offered to
+    // the swap as soon as it isn't closed.
+    let open_bars = equal_bars && result_open_edges > 0;
     if std::env::var_os("VCAD_BOOLEAN_WARN").is_some() {
         eprintln!(
             "vcad boolean: {op:?} swap gate: flagged={flagged} sphere={sphere_unrepresentable} \
@@ -753,7 +761,8 @@ fn boolean_op_reported_untimed(
         || inverted
         || wide_cracks
         || missed_cut
-        || doubled_difference)
+        || doubled_difference
+        || open_bars)
     {
         return Ok(keep(result));
     }
@@ -770,7 +779,9 @@ fn boolean_op_reported_untimed(
         report.missed_cut = missed_cut;
         (result, report)
     };
-    let Ok(alt) = mesh_fallback(mesh_a, mesh_b, op, &quadrics, true) else {
+    // Two plain bars are closed meshes that cross cleanly: the conforming cut
+    // closes them where the refined one can leave a few edges open.
+    let Ok(alt) = mesh_fallback(mesh_a, mesh_b, op, &quadrics, !open_bars) else {
         return Ok(keep(result));
     };
     let alt_mesh = alt.to_mesh(segments);
@@ -862,6 +873,13 @@ pub fn repair_export_mesh(brep: &BRepSolid, mesh: &mut TriangleMesh) {
 /// multi-tool reproducer) measure 2.9–4.0 mm. The threshold sits an
 /// order of magnitude clear of both neighbours.
 const WIDE_CRACK_GAP: f64 = 0.5;
+
+/// Width of the crack in this mesh, if it is a genuine gap (over 0.5 mm)
+/// and not a hairline seam. Measure the mesh as tessellated: a repair for
+/// export closes a gap whether or not material is missing there.
+pub fn wide_crack(mesh: &TriangleMesh) -> Option<f64> {
+    Some(max_open_edge_gap(mesh)).filter(|gap| *gap > WIDE_CRACK_GAP)
+}
 
 /// The typical gap between an open edge and the rest of the open-edge set.
 ///
@@ -973,11 +991,12 @@ const MIN_CRACK_RAILS: usize = 4;
 /// Fraction of tool∩subject sample points still inside a difference's
 /// result above which the cut is judged partially skipped.
 ///
-/// Sample points sit on a grid over the TOOL's bounding box, so a missed
-/// feature is a large share of them (one dropped slot of a three-slot
-/// pattern is a third of the removed region), while hairline boundary
-/// noise on a correct result touches only grid points grazing the
-/// surface.
+/// Sample points sit on a grid over the box the tool and the subject share,
+/// so a missed feature is a large share of them (one dropped slot of a
+/// three-slot pattern is a third of the removed region), while hairline
+/// boundary noise on a correct result touches only grid points grazing the
+/// surface. Over the tool's whole box, a tool that only grazes the subject
+/// put too few points into the overlap to be judged at all.
 const MISSED_CUT_FRACTION: f64 = 0.10;
 
 /// Does `result` (of `subject − tool`) still contain material deep inside
@@ -987,16 +1006,19 @@ fn difference_left_tool_material(
     mesh_a: &TriangleMesh,
     mesh_b: &TriangleMesh,
 ) -> bool {
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    for v in mesh_b.vertices.chunks(3) {
-        for k in 0..3 {
-            lo[k] = lo[k].min(v[k] as f64);
-            hi[k] = hi[k].max(v[k] as f64);
+    let bounds = |m: &TriangleMesh, k: usize| {
+        (m.vertices.iter().skip(k).step_by(3))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                (lo.min(f64::from(v)), hi.max(f64::from(v)))
+            })
+    };
+    let (mut lo, mut hi) = ([0.0; 3], [0.0; 3]);
+    for k in 0..3 {
+        let (a, b) = (bounds(mesh_a, k), bounds(mesh_b, k));
+        (lo[k], hi[k]) = (a.0.max(b.0), a.1.min(b.1));
+        if lo[k] >= hi[k] {
+            return false; // the boxes don't overlap, or a mesh is empty
         }
-    }
-    if lo.iter().any(|v| !v.is_finite()) || hi.iter().any(|v| !v.is_finite()) {
-        return false;
     }
     let idx_a = crate::mesh::MeshRayIndex::new(mesh_a);
     let idx_b = crate::mesh::MeshRayIndex::new(mesh_b);
@@ -1316,7 +1338,7 @@ impl QuadricCtx {
                     None
                 }
             };
-            if let Some(p) = self.project_point(&v, planar.first(), mean_n.as_ref()) {
+            if let Some(p) = self.project_point(&v, planar.first(), mean_n.as_ref(), &inc[vi]) {
                 moved += 1;
                 chunk[0] = p.x as f32;
                 chunk[1] = p.y as f32;
@@ -1366,6 +1388,7 @@ impl QuadricCtx {
         v: &Point3,
         plane_n: Option<&Vec3>,
         mean_n: Option<&Vec3>,
+        facet_normals: &[Vec3],
     ) -> Option<Point3> {
         // A single planar constraint from the caller: the vertex lies on a
         // planar feature through v with this normal, and must stay in it.
@@ -1501,10 +1524,39 @@ impl QuadricCtx {
             if dist < 1e-9 || !on_planes.is_empty() {
                 return None; // plane-constrained cylinder: skip
             }
+            if dist > r || !Self::on_cylinder_wall(&d, &axis, r, facet_normals) {
+                return None; // corner of another wall near the endless carrier
+            }
             let p = *v - radial + radial * (r / dist);
             return Some(p).filter(|p| (*p - *v).norm() < Self::INPLANE_BAND);
         }
         None
+    }
+
+    /// Does one of the facets around a vertex belong to the wall of this
+    /// cylinder? `d` is the vertex relative to a point on the axis.
+    ///
+    /// The carrier is stored without its ends, so "close to the cylinder"
+    /// is not enough: the corner of any other wall that passes near the
+    /// extension of a hole would be dragged onto it (up to 0.7 mm). A wall
+    /// facet is recognizable: it runs parallel to the axis and is a chord of
+    /// the circle, so its plane passes the axis closer than `r`, by at most
+    /// the chord's sag. A flat wall tangent to the cylinder passes at `r`.
+    fn on_cylinder_wall(d: &Vec3, axis: &Vec3, r: f64, facet_normals: &[Vec3]) -> bool {
+        /// Relative sag of the coarsest wall, 32 segments, with a margin.
+        const WALL_SAG: f64 = 0.0055;
+        /// Mesh cuts leave thin wall facets slightly tilted: allowed lean
+        /// against the axis, and the sag such a facet can show.
+        const MAX_LEAN: f64 = 0.1;
+        const MAX_FACET_SAG: f64 = 0.013;
+        /// Below this the facet is tangent, not a chord.
+        const MIN_SAG: f64 = 1e-4;
+        let dist = (*d - *axis * d.dot(*axis)).norm();
+        dist >= r * (1.0 - WALL_SAG)
+            && facet_normals.iter().any(|n| {
+                let sag = 1.0 - d.dot(*n).abs() / r;
+                n.dot(*axis).abs() < MAX_LEAN && (MIN_SAG..MAX_FACET_SAG).contains(&sag)
+            })
     }
 
     /// Intersection circle of a sphere and a cylinder whose axis passes
@@ -1533,5 +1585,76 @@ impl QuadricCtx {
         }
         let t_seam = if t >= 0.0 { h } else { -h };
         Some(*sc + *axis * t_seam + radial * (cr / rl))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Closed box from `lo` to `hi`.
+    fn block(lo: [f32; 3], hi: [f32; 3]) -> TriangleMesh {
+        let mut m = TriangleMesh::new();
+        for i in 0..8 {
+            (m.vertices).extend((0..3).map(|k| if i >> k & 1 == 0 { lo[k] } else { hi[k] }));
+        }
+        m.indices = vec![
+            0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, //
+            2, 6, 7, 2, 7, 3, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5,
+        ];
+        m
+    }
+
+    /// A tool 200 mm long that shaves 0.05 mm off a block 10 mm wide.
+    #[test]
+    fn leftover_material_is_seen_when_the_tool_only_grazes() {
+        let part = block([0.0; 3], [10.0; 3]);
+        let tool = block([9.95, -100.0, -1.0], [30.0, 100.0, 11.0]);
+        let shaved = block([0.0; 3], [9.95, 10.0, 10.0]);
+        assert!(difference_left_tool_material(&part, &part, &tool));
+        assert!(!difference_left_tool_material(&shaved, &part, &tool));
+    }
+
+    #[test]
+    fn a_tool_beside_the_part_leaves_nothing_behind() {
+        let part = block([0.0; 3], [10.0; 3]);
+        let tool = block([10.0, 0.0, 0.0], [20.0, 10.0, 10.0]);
+        assert!(!difference_left_tool_material(&part, &part, &tool));
+    }
+
+    /// Wall r 20 around Z. Corners are given as (radius, angle in degrees),
+    /// facets by the angle of their normal and their lean against the axis.
+    fn on_wall(radius: f64, corner_deg: f64, facet_deg: f64, lean: f64) -> bool {
+        let (c, f) = (corner_deg.to_radians(), facet_deg.to_radians());
+        let d = Vec3::new(radius * c.cos(), radius * c.sin(), 7.0);
+        let flat = (1.0 - lean * lean).sqrt();
+        let n = Vec3::new(flat * f.cos(), flat * f.sin(), lean);
+        QuadricCtx::on_cylinder_wall(&d, &Vec3::new(0.0, 0.0, 1.0), 20.0, &[n])
+    }
+
+    #[test]
+    fn own_corners_of_a_cylinder_wall_are_recognized() {
+        // 32 segments: the facet's normal is half a segment from its corner.
+        let half = 180.0 / 32.0;
+        assert!(on_wall(20.0, 0.0, half, 0.0));
+        // Cut in the middle of the chord: as far inside as a corner can be.
+        assert!(on_wall(20.0 * half.to_radians().cos(), half, half, 0.0));
+        // Thin facet left by a mesh cut, leaning a little (sag still seen).
+        assert!(on_wall(19.95, 0.0, 2.0, 0.005));
+    }
+
+    #[test]
+    fn corners_of_flat_walls_near_a_cylinder_are_not_its_own() {
+        // Flat wall tangent to the cylinder, corner beside the tangent line.
+        let corner = Vec3::new(20.0, 3.0, 0.0);
+        let r = corner.norm();
+        assert!(!on_wall(r, 3f64.atan2(20.0).to_degrees(), 0.0, 0.0));
+        // Flat wall across the cylinder, 0.5 mm inside.
+        assert!(!on_wall(19.5, 0.0, 0.0, 0.0));
+        // Face square to the axis, and a corner without any usable facet.
+        assert!(!on_wall(20.0, 0.0, 0.0, 1.0));
+        let d = Vec3::new(20.0, 0.0, 0.0);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        assert!(!QuadricCtx::on_cylinder_wall(&d, &axis, 20.0, &[]));
     }
 }

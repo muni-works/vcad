@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-22-kicad-export-no-overwrite",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "KiCad export no longer overwrites your files",
+  "summary": "export_kicad replaced KiCad files of the same name in the output folder without asking. It now writes nothing and names them, unless overwrite: true is passed.",
+  "features": ["pcb", "kicad", "export"],
+  "mcpTools": ["export_kicad"]
+}

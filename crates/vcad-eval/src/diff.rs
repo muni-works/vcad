@@ -34,7 +34,7 @@ use vcad_kernel_diff::{
 use vcad_kernel_tessellate::frozen::capture_plan;
 use vcad_kernel_tessellate::TessellationParams;
 
-use crate::evaluate::evaluate_document_incremental;
+use crate::checked::evaluate_document_incremental;
 use crate::incremental::IncrementalCache;
 use crate::{EvalError, EvalOptions, EvaluatedMesh};
 
@@ -142,6 +142,7 @@ impl<'a> ProbeEvaluator<'a> {
         }
         let scene =
             evaluate_document_incremental(&d, &self.options, &mut self.incremental.borrow_mut())?;
+        crate::checked::refuse_uneven_scale(&d, &scene).map_err(crate::EvalError::InvalidParam)?;
         let (solids, bboxes) = scene
             .parts
             .iter()

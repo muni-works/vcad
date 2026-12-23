@@ -11,6 +11,7 @@
 
 import { transformMesh } from "@vcad/engine";
 import type { EvaluatedScene, TriangleMesh } from "@vcad/engine";
+import type { Document, Instance } from "@vcad/ir";
 
 /** World placement of an instance's part-local mesh (Euler XYZ degrees). */
 export interface UnitTransform {
@@ -31,6 +32,31 @@ export interface ExportUnit {
   transform?: UnitTransform;
   /** Geometry-dedup key (partDefId) so repeated instances share one glTF mesh. */
   meshKey?: string;
+}
+
+/**
+ * The document with each part once. A placed part whose definition is a scene
+ * root as well would come twice: where the assembly puts it, and again where
+ * it was modelled. The placed one stays, as in the Mac app. A copy that lies
+ * elsewhere on purpose is a node of its own, so it isn't touched.
+ *
+ * A placed part without a material of its own takes the root's, or its mass
+ * would go with the root.
+ */
+export function withPartsOnce(doc: Document): Document {
+  const defOf = (i: Instance) => doc.partDefs?.[i.partDefId];
+  const placed = new Set(doc.instances?.map((i) => defOf(i)?.root));
+  const twice = new Map(doc.roots.filter((r) => placed.has(r.root)).map((r) => [r.root, r.material]));
+  if (twice.size === 0) return doc;
+  return {
+    ...doc,
+    roots: doc.roots.filter((r) => !placed.has(r.root)),
+    instances: doc.instances?.map((i) => {
+      const def = defOf(i);
+      const material = i.material ?? def?.defaultMaterial ?? (def && twice.get(def.root));
+      return material ? { ...i, material } : i;
+    }),
+  };
 }
 
 /**

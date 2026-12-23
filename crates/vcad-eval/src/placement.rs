@@ -52,6 +52,9 @@ fn place_mesh(mesh: &mut crate::EvaluatedMesh, t: &vcad_ir::Transform3D) {
         p[1] = (v[1] + tr.y) as f32;
         p[2] = (v[2] + tr.z) as f32;
     }
+    if s.x * s.y * s.z < 0.0 {
+        turn_triangles_over(&mut mesh.indices);
+    }
     if let Some(normals) = mesh.normals.as_mut() {
         // Inverse-transpose of R·S is R·S⁻¹; renormalise afterwards.
         for n in normals.as_chunks_mut::<3>().0 {
@@ -61,6 +64,13 @@ fn place_mesh(mesh: &mut crate::EvaluatedMesh, t: &vcad_ir::Transform3D) {
             n[1] = (v[1] / len) as f32;
             n[2] = (v[2] / len) as f32;
         }
+    }
+}
+
+/// A mirroring transform turns every triangle over; this turns them back.
+pub(crate) fn turn_triangles_over(indices: &mut [u32]) {
+    for tri in indices.as_chunks_mut::<3>().0 {
+        tri.swap(1, 2);
     }
 }
 

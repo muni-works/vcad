@@ -129,9 +129,14 @@ fn circle_diameter(shape: &Option<serde_json::Value>) -> Option<f64> {
     o.get("diameter")?.as_f64()
 }
 
+/// Smallest unplated hole taken for a screw hole, in mm. An M1.6 screw needs
+/// 1.7; the holes for a connector's guide pegs are smaller.
+const MIN_SCREW_HOLE: f64 = 1.5;
+
 /// Mounting holes the board declares, in board-local coords. Sourced from
 /// MountingHole footprints (their origin) and from any NPTH pad (its drilled
-/// position). Diameter comes from the drill spec, else the pad/footprint size.
+/// position) of at least [`MIN_SCREW_HOLE`]. Diameter comes from the drill
+/// spec, else the pad/footprint size.
 pub fn mounting_holes_from_pcb(pcb: &PcbLite) -> Vec<MountingHole> {
     let mut holes = Vec::new();
     for fp in &pcb.footprints {
@@ -173,6 +178,9 @@ pub fn mounting_holes_from_pcb(pcb: &PcbLite) -> Vec<MountingHole> {
                 dia = d;
             } else if let Some(d) = circle_diameter(&pad.shape) {
                 dia = d;
+            }
+            if dia < MIN_SCREW_HOLE {
+                continue;
             }
             holes.push(MountingHole {
                 x: round2(w.x),
@@ -346,6 +354,24 @@ mod tests {
         assert_eq!(holes[0].reference.as_deref(), Some("H1"));
         assert!((holes[0].diameter - 3.2).abs() < 0.05);
         assert!((holes[0].x - 2.75).abs() < 1e-9);
+    }
+
+    /// A connector's guide pegs sit in unplated holes too, but no screw does.
+    #[test]
+    fn guide_pegs_are_not_mounting_holes() {
+        let holes = |drill: f64| {
+            let pcb: PcbLite = serde_json::from_value(serde_json::json!({
+                "footprints": [{ "ref": "J1", "footprintName": "USB_C", "pads": [{
+                    "number": "", "padType": "NPTH", "position": { "x": 0, "y": 0 },
+                    "shape": { "type": "Circle", "diameter": drill },
+                    "drill": { "diameter": drill }
+                }] }]
+            }))
+            .unwrap();
+            mounting_holes_from_pcb(&pcb).len()
+        };
+        assert_eq!(holes(0.65), 0);
+        assert_eq!(holes(1.7), 1);
     }
 
     #[test]

@@ -29,7 +29,6 @@ pub mod router;
 pub mod session;
 pub mod spatial;
 pub mod srj;
-pub mod teardrop;
 pub mod via_sizing;
 
 pub use copper_pour::{fill_zones, FilledZone};
@@ -46,7 +45,6 @@ pub use pour_synth::{
 pub use router::grid::GridRouter;
 pub use session::{Blocker, ProbeResult, RouteSession, SpanId};
 pub use spatial::{CopperElement, CopperGeom, SpatialIndex};
-pub use teardrop::{generate_teardrops, Teardrop};
 
 /// Errors returned by PCB operations.
 #[derive(Debug, thiserror::Error)]

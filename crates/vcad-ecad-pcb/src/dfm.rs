@@ -31,6 +31,7 @@ use vcad_ir::ecad::{FootprintGraphic, Pad, PadShape, PadType, Pcb, PcbLayer};
 use vcad_ir::Vec2;
 
 use crate::drc::NetTieGroups;
+use crate::geometry::PadHole;
 use crate::spatial::{copper_elements, pad_geom, CopperElement, CopperGeom};
 
 /// Distance comparison epsilon (mm). Matches the DRC engine's tolerance.
@@ -512,30 +513,6 @@ fn pad_outer_radius(shape: &PadShape) -> f64 {
     }
 }
 
-/// Minimum cross-section of a pad (for annular ring on THT pads).
-fn pad_min_dimension(pad: &Pad) -> f64 {
-    match &pad.shape {
-        PadShape::Circle { diameter } => *diameter,
-        PadShape::Rect { width, height }
-        | PadShape::Oval { width, height }
-        | PadShape::RoundRect { width, height, .. } => width.min(*height),
-        PadShape::Custom { vertices } => {
-            if vertices.is_empty() {
-                return 0.0;
-            }
-            let (mut min_x, mut max_x, mut min_y, mut max_y) =
-                (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-            for v in vertices {
-                min_x = min_x.min(v.x);
-                max_x = max_x.max(v.x);
-                min_y = min_y.min(v.y);
-                max_y = max_y.max(v.y);
-            }
-            (max_x - min_x).min(max_y - min_y)
-        }
-    }
-}
-
 /// Absolute board-frame center of a pad on its footprint.
 fn pad_center(fp: &vcad_ir::ecad::Footprint, pad: &Pad) -> Vec2 {
     crate::geometry::pad_world_position(fp, pad)
@@ -717,16 +694,15 @@ fn check_min_drill(pcb: &Pcb, rule: &Rule) -> PcbDfmRuleResult {
         for pad in &fp.pads {
             if let Some(drill) = &pad.drill {
                 applicable = true;
-                worst = worst.min(drill.diameter);
-                if drill.diameter < limit - EPS {
+                let (w, h) = crate::geometry::hole_sides(drill);
+                let size = w.min(h);
+                worst = worst.min(size);
+                if size < limit - EPS {
                     violations += 1;
                     push_loc(
                         &mut locs,
                         pad_center(fp, pad),
-                        format!(
-                            "{} pad {} drill {:.3}mm",
-                            fp.reference, pad.number, drill.diameter
-                        ),
+                        format!("{} pad {} drill {size:.3}mm", fp.reference, pad.number),
                     );
                 }
             }
@@ -776,7 +752,7 @@ fn check_annular_ring(pcb: &Pcb, rule: &Rule) -> PcbDfmRuleResult {
             }
             if let Some(drill) = &pad.drill {
                 applicable = true;
-                let ring = (pad_min_dimension(pad) - drill.diameter) / 2.0;
+                let ring = crate::geometry::pad_ring(pad, drill);
                 worst = worst.min(ring);
                 if ring < limit - EPS {
                     violations += 1;
@@ -919,16 +895,13 @@ fn check_copper_to_edge(pcb: &Pcb, rule: &Rule) -> PcbDfmRuleResult {
 
 fn check_hole_to_hole(pcb: &Pcb, rule: &Rule) -> PcbDfmRuleResult {
     let limit = rule.num("min_mm", 0.0);
-    // (center, radius) for every drilled hole.
-    let mut holes: Vec<(Vec2, f64)> = Vec::new();
+    let mut holes: Vec<PadHole> = Vec::new();
     for via in &pcb.vias {
-        holes.push((via.position, via.drill / 2.0));
+        holes.push(PadHole::round(via.position, via.drill / 2.0));
     }
     for fp in &pcb.footprints {
         for pad in &fp.pads {
-            if let Some(drill) = &pad.drill {
-                holes.push((pad_center(fp, pad), drill.diameter / 2.0));
-            }
+            holes.extend(PadHole::of(fp, pad));
         }
     }
 
@@ -939,16 +912,13 @@ fn check_hole_to_hole(pcb: &Pcb, rule: &Rule) -> PcbDfmRuleResult {
 
     for i in 0..holes.len() {
         for j in (i + 1)..holes.len() {
-            let center_dist = ((holes[i].0.x - holes[j].0.x).powi(2)
-                + (holes[i].0.y - holes[j].0.y).powi(2))
-            .sqrt();
-            let edge_dist = center_dist - holes[i].1 - holes[j].1;
+            let edge_dist = holes[i].gap(&holes[j]);
             worst = worst.min(edge_dist);
             if edge_dist < limit - EPS {
                 violations += 1;
                 push_loc(
                     &mut locs,
-                    midpoint(holes[i].0, holes[j].0),
+                    midpoint(holes[i].center, holes[j].center),
                     format!("hole gap {edge_dist:.3}mm"),
                 );
             }

@@ -1683,11 +1683,18 @@ impl Solid {
     }
 
     /// Scale the solid by (x, y, z).
+    ///
+    /// Throws when that would give a round face the wrong shape (a sphere
+    /// scaled by different amounts in different directions).
     #[wasm_bindgen(js_name = scale)]
-    pub fn scale(&self, x: f64, y: f64, z: f64) -> Solid {
-        Solid {
-            inner: self.inner.scale(x, y, z),
+    pub fn scale(&self, x: f64, y: f64, z: f64) -> Result<Solid, JsError> {
+        let t = vcad_kernel_math::Transform::scale(x, y, z);
+        if let Some(why) = self.inner.uneven_scale(&t) {
+            return Err(JsError::new(&format!("can't be scaled like this: {why}")));
         }
+        Ok(Solid {
+            inner: self.inner.apply_transform(&t),
+        })
     }
 
     // =========================================================================
@@ -1908,6 +1915,16 @@ impl Solid {
         }
     }
 
+    /// The mesh at `segments` sides per circle. Without a number, the solid's
+    /// own choice: 32, or more if one of its primitives was made with more.
+    fn finished_mesh(
+        &self,
+        segments: Option<u32>,
+    ) -> vcad_kernel::vcad_kernel_tessellate::TriangleMesh {
+        let sides = segments.unwrap_or_else(|| self.inner.mesh_segments(32));
+        self.inner.to_mesh(sides)
+    }
+
     /// Get the triangle mesh representation.
     ///
     /// Returns a JS object with `positions` (Float32Array) and `indices` (Uint32Array).
@@ -1919,7 +1936,7 @@ impl Solid {
     /// same attribute layout without recomputing anything.
     #[wasm_bindgen(js_name = getMesh)]
     pub fn get_mesh(&self, segments: Option<u32>) -> JsValue {
-        let mut mesh = self.inner.to_mesh(segments.unwrap_or(32));
+        let mut mesh = self.finished_mesh(segments);
         vcad_kernel_tessellate::render_bake_default(&mut mesh);
         let num_verts = mesh.vertices.len() / 3;
 
@@ -2104,7 +2121,7 @@ impl Solid {
     /// there's a hole in the mesh.
     #[wasm_bindgen(js_name = boundaryEdges)]
     pub fn boundary_edges(&self, segments: Option<u32>) -> Vec<f32> {
-        let mesh = self.inner.to_mesh(segments.unwrap_or(32));
+        let mesh = self.finished_mesh(segments);
         let positions = mesh.boundary_edge_positions();
         let mut out = Vec::with_capacity(positions.len() * 6);
         for [a, b] in positions {
@@ -2142,7 +2159,7 @@ impl Solid {
         let hatch: Option<HatchPattern> = hatch_json.and_then(|h| serde_json::from_str(&h).ok());
 
         // Get mesh
-        let mesh = self.inner.to_mesh(segments.unwrap_or(32));
+        let mesh = self.finished_mesh(segments);
 
         // Generate section view
         let view = section_mesh(&mesh, &plane, hatch.as_ref());
@@ -2169,7 +2186,7 @@ impl Solid {
             HatchPattern::new(spacing, hatch_angle.unwrap_or(std::f64::consts::FRAC_PI_4))
         });
 
-        let mesh = self.inner.to_mesh(segments.unwrap_or(32));
+        let mesh = self.finished_mesh(segments);
         let view = section_mesh(&mesh, &plane, hatch.as_ref());
 
         serde_wasm_bindgen::to_value(&view).unwrap_or(JsValue::NULL)
@@ -2187,7 +2204,7 @@ impl Solid {
     pub fn project_view(&self, view_direction: &str, segments: Option<u32>) -> JsValue {
         use vcad_kernel_drafting::{project_mesh, ViewDirection};
 
-        let mesh = self.inner.to_mesh(segments.unwrap_or(32));
+        let mesh = self.finished_mesh(segments);
 
         let view_dir = match view_direction.to_lowercase().as_str() {
             "front" => ViewDirection::Front,
@@ -4959,7 +4976,7 @@ fn evaluate_node(doc: &vcad_ir::Document, node_id: vcad_ir::NodeId) -> Result<So
 
         vcad_ir::CsgOp::Scale { child, factor } => {
             let c = evaluate_node(doc, *child)?;
-            Ok(c.scale(factor.x, factor.y, factor.z))
+            c.scale(factor.x, factor.y, factor.z)
         }
 
         vcad_ir::CsgOp::Mirror {
@@ -5568,7 +5585,7 @@ mod slicer_wasm {
         settings: &SlicerSettings,
         segments: Option<u32>,
     ) -> Result<SliceResult, JsError> {
-        let mesh = solid.inner.to_mesh(segments.unwrap_or(32));
+        let mesh = solid.finished_mesh(segments);
         let slice_settings: SliceSettings = settings.clone().into();
         let result =
             vcad_slicer::slice(&mesh, &slice_settings).map_err(|e| JsError::new(&e.to_string()))?;
@@ -7002,11 +7019,14 @@ mod ecad_wasm {
             .collect();
         files.sort_by(|a, b| a.name.cmp(&b.name));
 
+        // A through-hole pad without a hole counts too, so that the drill writer
+        // sees it instead of the file being left out.
         let has_holes = !pcb.vias.is_empty()
             || pcb
                 .footprints
                 .iter()
-                .any(|fp| fp.pads.iter().any(|p| p.drill.is_some()));
+                .flat_map(|fp| &fp.pads)
+                .any(|p| p.drill.is_some() || p.pad_type != vcad_ir::ecad::PadType::SMD);
         if has_holes {
             for (name, content) in vcad_ecad_export::excellon::generate_drill_files(&pcb)
                 .map_err(|e| JsError::new(&e.to_string()))?
@@ -7045,6 +7065,26 @@ mod ecad_wasm {
         let pcb = vcad_ecad_symbols::parse_kicad_pcb(content)
             .map_err(|e| JsError::new(&e.to_string()))?;
         serde_wasm_bindgen::to_value(&pcb).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Parse a KiCad `.kicad_pcb` file, with what the import couldn't keep.
+    ///
+    /// # Arguments
+    /// * `content` - The `.kicad_pcb` file content as a string
+    ///
+    /// # Returns
+    /// `{ pcb, warnings }` as JsValue, or error. `parseKicadPcb` drops the warnings.
+    #[wasm_bindgen(js_name = parseKicadPcbWithWarnings)]
+    pub fn parse_kicad_pcb_with_warnings(content: &str) -> Result<JsValue, JsError> {
+        #[derive(serde::Serialize)]
+        struct Imported {
+            pcb: Pcb,
+            warnings: Vec<String>,
+        }
+        let (pcb, warnings) = vcad_ecad_symbols::parse_kicad_pcb_with_warnings(content)
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        serde_wasm_bindgen::to_value(&Imported { pcb, warnings })
+            .map_err(|e| JsError::new(&e.to_string()))
     }
 
     /// Parse an Eagle `.brd` (XML, Eagle 6+) board into a `Pcb`.
@@ -7118,6 +7158,8 @@ mod ecad_wasm {
     #[wasm_bindgen(js_name = exportKicadPcb)]
     pub fn export_kicad_pcb(pcb_json: &str) -> Result<String, JsError> {
         let pcb: Pcb = serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        pcb.check_holes()
+            .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(vcad_ecad_symbols::write_kicad_pcb(&pcb))
     }
 
@@ -7157,6 +7199,8 @@ mod ecad_wasm {
         let sheet: SchematicSheet =
             serde_json::from_str(sheet_json).map_err(|e| JsError::new(&e.to_string()))?;
         let pcb: Pcb = serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        pcb.check_holes()
+            .map_err(|e| JsError::new(&e.to_string()))?;
         let files = vcad_ecad_symbols::write_kicad_project(&sheet, &pcb, name);
         serde_wasm_bindgen::to_value(&files).map_err(|e| JsError::new(&e.to_string()))
     }
@@ -7217,6 +7261,76 @@ mod ecad_wasm {
     pub fn ecad_resolve_footprint(name: &str, pin_count: u32) -> Result<JsValue, JsError> {
         let resolution = vcad_ecad_symbols::footprint::resolve_footprint(name, pin_count);
         serde_wasm_bindgen::to_value(&resolution).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Turn a whole board between y up and y down: every y becomes
+    /// `about - y` (`vcad_ir::board_frame::flip_board_y`).
+    ///
+    /// # Returns
+    /// The turned `Pcb` as JSON.
+    #[wasm_bindgen(js_name = ecadFlipBoardY)]
+    pub fn ecad_flip_board_y(pcb_json: &str, about: f64) -> Result<String, JsError> {
+        let mut pcb: Pcb =
+            serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        vcad_ir::board_frame::flip_board_y(&mut pcb, about);
+        serde_json::to_string(&pcb).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Check the built-in footprints on a board stored with `y` ("up" or
+    /// "down") against the real parts
+    /// (`vcad_ecad_symbols::footprint_check::footprint_faults`).
+    ///
+    /// # Returns
+    /// JSON array of `{ ref, footprint, message, blocks }`; empty when all fit.
+    #[wasm_bindgen(js_name = ecadFootprintFaults)]
+    pub fn ecad_footprint_faults(pcb_json: &str, y: &str) -> Result<String, JsError> {
+        use vcad_ir::board_frame::BoardY;
+        let pcb: Pcb = serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let y = match y {
+            "up" => BoardY::Up,
+            "down" => BoardY::Down,
+            other => {
+                return Err(JsError::new(&format!(
+                    "y must be up or down, not {other:?}"
+                )))
+            }
+        };
+        let faults = vcad_ecad_symbols::footprint_check::footprint_faults(&pcb, y);
+        serde_json::to_string(&faults).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Move a placed part: position, rotation and side
+    /// (`vcad_ecad_symbols::side::place_part`). A part that changes sides is
+    /// mirrored and changes layers as in KiCad.
+    ///
+    /// # Arguments
+    /// * `pcb_json` - JSON-serialized `Pcb` struct
+    /// * `reference` - Reference designator of the part
+    /// * `move_json` - `{ position?: {x, y}, rotation?, front? }`
+    ///
+    /// # Returns
+    /// `{ footprint, keepouts, change }`, `change` being `none`, `flipped` or
+    /// `repaired`.
+    #[wasm_bindgen(js_name = ecadPlacePart)]
+    pub fn ecad_place_part(
+        pcb_json: &str,
+        reference: &str,
+        move_json: &str,
+    ) -> Result<JsValue, JsError> {
+        use serde::Serialize;
+        use vcad_ecad_symbols::side::{place_part, Move};
+        let mut pcb: Pcb =
+            serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let to: Move = serde_json::from_str(move_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let change = place_part(&mut pcb, reference, to).map_err(|e| JsError::new(&e))?;
+        let footprint = pcb.footprints.iter().find(|f| f.reference == reference);
+        serde_json::json!({
+            "footprint": footprint,
+            "keepouts": pcb.keepouts,
+            "change": change,
+        })
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(|e| JsError::new(&e.to_string()))
     }
 
     /// Compute ratsnest lines for unrouted net connections.
@@ -7472,8 +7586,8 @@ pub(crate) fn evaluate_parsed(
     };
 
     let mut scene = match incremental {
-        Some(cache) => vcad_eval::evaluate::evaluate_document_incremental(doc, &options, cache),
-        None => vcad_eval::evaluate_document(doc, &options),
+        Some(cache) => vcad_eval::checked::evaluate_document_incremental(doc, &options, cache),
+        None => vcad_eval::checked::evaluate_document(doc, &options),
     }
     .map_err(|e| JsError::new(&format!("Evaluation error: {}", e)))?;
 
@@ -7523,7 +7637,7 @@ pub fn document_to_step_buffer(doc_json: &str) -> Result<Vec<u8>, JsError> {
     let doc: vcad_ir::Document = serde_json::from_str(doc_json)
         .map_err(|e| JsError::new(&format!("Failed to parse document: {}", e)))?;
 
-    let roots = vcad_eval::evaluate_root_solids(&doc)
+    let roots = vcad_eval::checked::evaluate_root_solids(&doc)
         .map_err(|e| JsError::new(&format!("Evaluation error: {}", e)))?;
     if roots.is_empty() {
         return Err(JsError::new(
@@ -7592,7 +7706,7 @@ pub fn inspect_document_faces(doc_json: &str) -> Result<String, JsError> {
     let doc: vcad_ir::Document = serde_json::from_str(doc_json)
         .map_err(|e| JsError::new(&format!("Failed to parse document: {}", e)))?;
 
-    let roots = vcad_eval::evaluate_root_solids(&doc)
+    let roots = vcad_eval::checked::evaluate_root_solids(&doc)
         .map_err(|e| JsError::new(&format!("Evaluation error: {}", e)))?;
 
     let parts: Vec<serde_json::Value> = roots

@@ -26,7 +26,8 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use vcad_eval::{evaluate_document, EvalOptions, EvaluatedScene};
+use vcad_eval::checked::evaluate_document;
+use vcad_eval::{EvalOptions, EvaluatedScene};
 use vcad_ir::materials::{resolve_material, MaterialError, ResolvedMaterial};
 use vcad_ir::Document;
 use vcad_kernel_fea::modal::{modal_analysis, ModalResult, ModalSpec};
@@ -243,7 +244,9 @@ pub fn evaluate(doc: &Document) -> Result<EvaluatedScene, SoundError> {
         skip_clash_detection: true,
         ..Default::default()
     };
-    evaluate_document(doc, &opts).map_err(|e| SoundError::Eval(e.to_string()))
+    let scene = evaluate_document(doc, &opts).map_err(|e| SoundError::Eval(e.to_string()))?;
+    vcad_eval::checked::refuse_uneven_scale(doc, &scene).map_err(SoundError::Eval)?;
+    Ok(scene)
 }
 
 fn tri_mesh(positions: &[f32], indices: &[u32]) -> TriangleMesh {

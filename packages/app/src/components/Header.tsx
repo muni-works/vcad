@@ -408,14 +408,15 @@ export function Header({ onAboutOpen, onProductOpen, onSave, onOpen, children }:
       useNotificationStore.getState().addToast("Nothing to export", "info");
       return;
     }
+    const doc = useDocumentStore.getState().document;
     analytics.exportStarted(format);
     try {
       const blob = await runJob(
         { verb: `Exporting ${format.toUpperCase()}` },
         () =>
-          format === "stl" ? exportStlBlob(scene)
-          : format === "glb" ? exportGltfBlob(scene)
-          : exportStepBlob(scene),
+          format === "stl" ? exportStlBlob(scene, doc)
+          : format === "glb" ? exportGltfBlob(scene, doc)
+          : exportStepBlob(scene, doc),
       );
       downloadBlob(blob, `model.${format}`);
       analytics.exportCompleted(format);

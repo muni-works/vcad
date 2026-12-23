@@ -330,8 +330,9 @@
   [Prism 6.0 [/ across-flats 1.7320508075688772] height]]]
 
 ; Same primitives with an explicit segment count. The count is a FIDELITY
-; HINT: it sets how finely booleans and seams approximate the circle (the
-; kernel takes the larger count of the two operands), and it is NOT a face
+; HINT: it sets how finely booleans, seams and the exported mesh approximate
+; the circle (at least 32 sides in the mesh; a boolean
+; takes the larger count of its two operands). It is NOT a face
 ; count — the surface stays a true analytic circle whatever you pass.
 ;
 ; So `[cylinder-n r h 6]` is a CYLINDER, not a hexagonal prism. For real

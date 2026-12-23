@@ -310,21 +310,24 @@ pub struct Placement {
     pub back: bool,
 }
 
-/// A footprint's local point as it lies on the back side.
+/// A footprint's local point as it lies on the back side. `0.0 - y` keeps
+/// zero at zero instead of minus zero, here and below.
 fn mirrored(p: Vec2) -> Vec2 {
-    Vec2::new(p.x, -p.y)
+    Vec2::new(p.x, 0.0 - p.y)
 }
 
-/// Flip a placed footprint to the back side the way KiCad does: every front
-/// layer becomes its back twin and the inner ones mirror through the
+/// Flip a placed footprint to the other side the way KiCad does: every front
+/// layer swaps with its back twin and the inner ones mirror through the
 /// `copper_layers` stack, local coordinates mirror in y (`y -> -y`) and pad
 /// angles negate, while position and rotation stay. World geometry then
 /// matches KiCad's `FOOTPRINT::Flip(_, FLIP_LEFT_RIGHT)` at the same angle.
-pub fn flip_to_back(fp: &mut Footprint, copper_layers: usize) {
+/// Flipping twice gives the original part, as long as every layer it uses is on
+/// the board. To put a part on a given side, use [`crate::side::place_part`].
+pub fn flip_side(fp: &mut Footprint, copper_layers: usize) {
     let m = mirrored;
     for pad in &mut fp.pads {
         pad.position = m(pad.position);
-        pad.rotation = -pad.rotation;
+        pad.rotation = 0.0 - pad.rotation;
         if let PadShape::Custom { vertices } = &mut pad.shape {
             vertices.iter_mut().for_each(|v| *v = m(*v));
         }
@@ -360,7 +363,7 @@ pub fn flip_to_back(fp: &mut Footprint, copper_layers: usize) {
                 ..
             } => {
                 *position = m(*position);
-                *rotation = -*rotation;
+                *rotation = 0.0 - *rotation;
                 *layer = layer.flipped(copper_layers);
             }
             FootprintGraphic::Arc {
@@ -371,7 +374,7 @@ pub fn flip_to_back(fp: &mut Footprint, copper_layers: usize) {
                 ..
             } => {
                 *center = m(*center);
-                (*start_angle, *end_angle) = (-*end_angle, -*start_angle);
+                (*start_angle, *end_angle) = (0.0 - *end_angle, 0.0 - *start_angle);
                 *layer = layer.flipped(copper_layers);
             }
             FootprintGraphic::Rect {
@@ -391,10 +394,14 @@ pub fn flip_to_back(fp: &mut Footprint, copper_layers: usize) {
         }
     }
     if let Some(l) = fp.properties.get("ref_layer").cloned() {
-        fp.properties
-            .insert("ref_layer".into(), l.replacen("F.", "B.", 1));
+        let other = match (l.strip_prefix("F."), l.strip_prefix("B.")) {
+            (Some(r), _) => format!("B.{r}"),
+            (_, Some(r)) => format!("F.{r}"),
+            _ => l,
+        };
+        fp.properties.insert("ref_layer".into(), other);
     }
-    fp.front = false;
+    fp.front = !fp.front;
 }
 
 /// Board shape and process.
@@ -496,7 +503,7 @@ pub fn board_from_sheet(
             &copper,
         );
         if pl.back {
-            flip_to_back(&mut fp, copper.len());
+            flip_side(&mut fp, copper.len());
         }
         for pad in &mut fp.pads {
             pad.net = pin_net
@@ -759,6 +766,7 @@ pub(crate) fn footprint_keepouts(src: &str, fp: &Footprint, copper: &[PcbLayer])
             no_vias: rule("vias"),
             no_pour: rule("copperpour"),
             no_components: rule("footprints"),
+            part: (!fp.reference.is_empty()).then(|| fp.reference.clone()),
         });
     }
     out
@@ -1003,7 +1011,7 @@ mod tests {
         let cu = copper_layers(4).unwrap();
         let front = place_footprint(&def, "x", "U1", "", Vec2::new(0.0, 0.0), 90.0, &cu);
         let mut back = front.clone();
-        flip_to_back(&mut back, cu.len());
+        flip_side(&mut back, cu.len());
         assert!(!back.front);
         for (a, b) in front.pads.iter().zip(&back.pads) {
             assert_eq!(a.position.x, b.position.x);
@@ -1021,7 +1029,7 @@ mod tests {
         let def = &lib.footprints[0];
         let front = place_footprint(def, "x", "U1", "", Vec2::new(0.0, 0.0), 0.0, &cu);
         let mut back = front.clone();
-        flip_to_back(&mut back, cu.len());
+        flip_side(&mut back, cu.len());
         let outline = |f: &Footprint| match &f.pads[0].shape {
             PadShape::Custom { vertices } => vertices.clone(),
             s => panic!("{s:?}"),

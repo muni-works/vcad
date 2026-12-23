@@ -4,8 +4,10 @@
 //! buffers. Rotation order is **Rz·Ry·Rx** (X applied first): the instance
 //! `Transform3D` convention (`vcad_eval::kinematics`, the app's three.js
 //! "ZYX" euler order). Scale is applied before rotation; normals get the
-//! rotation only (no scale, no renormalization) — bit-for-bit the contract
-//! of the web engine's `transformMesh`, which this replaces.
+//! signs of the scale and the rotation (no scale, no renormalization) —
+//! bit-for-bit the contract of the web engine's `transformMesh`, which this
+//! replaces. A mirroring placement (an odd number of negative factors) also
+//! turns every triangle over: the caller owns the indices and swaps them.
 //!
 //! A `CsgOp::Rotate` node is the other order, Rx·Ry·Rz (Z first —
 //! `Solid::rotate`, and the evaluator for imported meshes too). Callers
@@ -87,9 +89,9 @@ pub fn apply_placement_ordered(
 
     if let Some(normals) = normals {
         for n in normals.as_chunks_mut::<3>().0 {
-            let nx = n[0] as f64;
-            let ny = n[1] as f64;
-            let nz = n[2] as f64;
+            let nx = n[0] as f64 * scale[0].signum();
+            let ny = n[1] as f64 * scale[1].signum();
+            let nz = n[2] as f64 * scale[2].signum();
 
             n[0] = (m00 * nx + m01 * ny + m02 * nz) as f32;
             n[1] = (m10 * nx + m11 * ny + m12 * nz) as f32;
@@ -156,6 +158,14 @@ mod tests {
         // Rx(90°): ẑ→-ŷ. No translate, no scale on normals.
         close(&n, &[0.0, -1.0, 0.0]);
         close(&p, &[5.0, 6.0, 7.0]);
+    }
+
+    #[test]
+    fn mirrored_normals_are_the_mirror_image() {
+        let mut p = vec![0.0f32; 3];
+        let mut n = vec![0.6, 0.0, 0.8];
+        apply_placement(&mut p, Some(&mut n), Z3, Z3, [-2.0, 1.0, 1.0]);
+        close(&n, &[-0.6, 0.0, 0.8]);
     }
 
     #[test]

@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-23-polygon-pads-in-kicad-files",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Polygon pads keep their shape in KiCad files",
+  "summary": "KiCad boards from the MCP server and from loon now keep polygon pads as drawn, and import reads them back. They used to become a rectangle, in the wrong place if not centred.",
+  "features": ["ecad", "kicad", "footprints"],
+  "mcpTools": ["export_kicad", "import_kicad"]
+}

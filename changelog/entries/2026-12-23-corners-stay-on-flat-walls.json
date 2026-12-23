@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-corners-stay-on-flat-walls",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Corners of flat walls no longer pulled onto a hole",
+  "summary": "After some cuts, corners of a flat wall near a round one could move by up to 0.7 mm. The file was closed and showed no warning. Export older files with such cuts again.",
+  "features": ["boolean", "export", "volume"]
+}

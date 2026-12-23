@@ -433,7 +433,8 @@ export function embroideryPatternToMeshWithKernel(
  * binding when the loaded kernel has it, otherwise fall back to the TS
  * {@link transformMesh}. Same convention either way: scale → rotate
  * (degrees; Rz·Ry·Rx, or Rx·Ry·Rz when `rotateOrder` is "xyz") → translate
- * on positions, rotation only on normals. `findWrappedRoot` tags a placement
+ * on positions, the scale's signs and the rotation on normals; a mirroring
+ * scale turns the triangles over. `findWrappedRoot` tags a placement
  * read off a `Rotate` wrapper "xyz" so it matches `Solid.rotate`.
  */
 export function transformMeshWithKernel(
@@ -450,7 +451,7 @@ export function transformMeshWithKernel(
       );
       return {
         positions: new Float32Array(r.positions),
-        indices: mesh.indices,
+        indices: placedIndices(mesh.indices, transform.scale),
         normals: r.normals ? new Float32Array(r.normals) : undefined,
         colors: mesh.colors,
       };
@@ -462,6 +463,20 @@ export function transformMeshWithKernel(
     }
   }
   return transformMesh(mesh, transform);
+}
+
+/** A mirroring scale turns every triangle over; swap two corners back. */
+function placedIndices(
+  indices: Uint32Array,
+  scale: TransformInfo["scale"],
+): Uint32Array {
+  if (scale.x * scale.y * scale.z >= 0) return indices;
+  const out = new Uint32Array(indices);
+  for (let i = 0; i + 2 < out.length; i += 3) {
+    out[i + 1] = indices[i + 2];
+    out[i + 2] = indices[i + 1];
+  }
+  return out;
 }
 
 /**
@@ -510,11 +525,12 @@ export function transformMesh(
 
   let normals = mesh.normals;
   if (mesh.normals) {
+    const sign = (v: number) => (v < 0 ? -1 : 1);
     normals = new Float32Array(mesh.normals.length);
     for (let i = 0; i < mesh.normals.length; i += 3) {
-      const nx = mesh.normals[i];
-      const ny = mesh.normals[i + 1];
-      const nz = mesh.normals[i + 2];
+      const nx = mesh.normals[i] * sign(scale.x);
+      const ny = mesh.normals[i + 1] * sign(scale.y);
+      const nz = mesh.normals[i + 2] * sign(scale.z);
 
       normals[i] = m00 * nx + m01 * ny + m02 * nz;
       normals[i + 1] = m10 * nx + m11 * ny + m12 * nz;
@@ -522,7 +538,12 @@ export function transformMesh(
     }
   }
 
-  return { positions, indices: mesh.indices, normals, colors: mesh.colors };
+  return {
+    positions,
+    indices: placedIndices(mesh.indices, scale),
+    normals,
+    colors: mesh.colors,
+  };
 }
 
 /**

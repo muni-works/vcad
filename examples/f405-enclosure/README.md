@@ -1,9 +1,14 @@
-# F405 flight controller, co-verified inside its case
+# F405 flight controller board, fit-checked against its case
 
 The north-star demo for vcad's **cross-domain verification axis**: a 36×36 mm
-STM32F405 flight controller and the 3D-printable case it ships in, built in one
+STM32F405 flight controller board and a 3D-printable case for it, modelled in one
 process — the board on the PCB engine, the case on the BRep CAD kernel — and
 then **cross-checked against each other**.
+
+The board here is a placement, not a finished circuit: three parts and four
+mounting holes, **no tracks**. The schematic names the USB pins A6 and A7, but the
+USB-C footprint's pads are numbered 1, 2 and SH1–SH4, so none of them gets a net
+and `route_nets` has nothing to route. What this example shows is the fit check.
 
 No EDA tool (KiCad, Flux, JITX, Quilter, Altium, Cadence) can do this, because
 none of them owns a real solid-modeling kernel next to the board. vcad does, so
@@ -27,24 +32,29 @@ node examples/f405-enclosure/build.mjs
 Outputs land in [`out/`](out/):
 
 ```
-[3] Enclosure fit: PASS — 4/4 checks (board fits, components clear the lid,
-                                       holes land on standoffs, connectors align)
+[3] Enclosure fit: PASS — 4/4 checks (board fits cavity with clearance, components
+    clear the lid, mounting holes land on standoffs, connectors align to wall cutouts)
     cavity 38.5×38.5mm × 14.3mm deep · 4 standoffs · 1 wall cutout
     ✓ Board fits cavity with clearance: 1.25mm worst-case clearance (need 0.5mm)
     ✓ Components clear the lid: tallest part U1 leaves 7.6mm under the lid
     ✓ Mounting holes land on standoffs: all 4 align (worst offset 0.22mm)
     ✓ Connectors align to wall cutouts: all 1 connector lines up
+    ! Component bodies inside cavity: Past the cavity wall: J1 (1.3 mm). Confirm
+      each passes through a wall opening.
 ```
+
+The last line is for you to look at: the USB-C body reaches 1.3 mm into the wall,
+where the cutout is.
 
 ## What ships
 
 | File | Domain | Format |
 |------|--------|--------|
-| `*.gbr`, `*.drl` | board | Gerber + Excellon drill — hand to any PCB fab |
+| `*.gbr`, `*.drl` | board | Gerber + Excellon drill of the placed, unrouted board |
 | `f405-case.stl` | case | mesh — slice and 3D-print directly |
 | `f405-case.glb` | case | mesh — drop into a 3D viewer |
 | `f405-case.vcad` | case | editable vcad source (parametric) |
-| `verification.json` | both | the cross-domain verdict, line by line |
+| `verification.json` | both | the fit check's result, line by line |
 
 > STL/GLB are the print-ready mesh formats. STEP (B-rep) export of boolean
 > bodies is a kernel TODO — the booleans are evaluated to a mesh today, so the
@@ -63,14 +73,14 @@ agent calls over MCP:
 
 1. `open_document` — load the case solid (BRep CAD session).
 2. `create_schematic` → `place_components` → `set_placement` — lay out the board.
-3. `route_nets` → `run_drc` — route and check copper.
+3. `route_nets` → `run_drc` — called as in a full design; here no track results.
 4. **`check_enclosure_fit`** — the cross-domain check. It extracts the case
    cavity, standoffs, and wall cutouts straight from the solid's mesh (via a
    generalized-winding-number occupancy sample, robust to imperfect CSG meshes),
    then verifies the four axes above.
-5. `build_receipt` — a durable proof that now carries the enclosure-fit verdict
-   alongside the DRC summary: *board passes DRC **and** fits its case*.
-6. `export_gerber` + `export_cad` — fab outputs for both domains.
+5. `build_receipt` — a record that carries the enclosure-fit result alongside the
+   DRC summary.
+6. `export_gerber` + `export_cad` — files for both domains.
 
 ## The MCP tool
 

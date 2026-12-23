@@ -1,49 +1,46 @@
 import type { EvaluatedScene } from "@vcad/engine";
+import { refuseMissingParts } from "@vcad/engine";
+import type { Document } from "@vcad/ir";
 
 /**
  * Export an evaluated scene as a STEP file ArrayBuffer.
- * Uses the first part with B-rep data available.
  *
- * @throws Error if no parts have B-rep data for STEP export
+ * The kernel handle on a scene part writes that one part, so the scene must
+ * hold exactly one. If it can't be written, that is an error: another part's
+ * file must never come out in its place.
+ *
+ * @throws if the scene doesn't hold exactly one part, or it can't be written
  */
-export function exportStepBuffer(scene: EvaluatedScene): Uint8Array {
-  let lastError: Error | null = null;
-  let hasBRepParts = false;
-
-  for (const part of scene.parts) {
-    if (part.solid?.canExportStep?.()) {
-      hasBRepParts = true;
-      try {
-        return part.solid.toStepBuffer();
-      } catch (e) {
-        // Store the error and try the next part
-        lastError = e instanceof Error ? e : new Error(String(e));
-        continue;
-      }
-    }
-  }
-
-  // Provide a helpful error message based on what went wrong
-  if (hasBRepParts && lastError) {
-    // B-rep exists but topology is invalid (common after complex boolean operations)
+export function exportStepBuffer(scene: EvaluatedScene, doc: Document): Uint8Array {
+  refuseMissingParts(scene, doc);
+  const bodies = scene.parts.length + (scene.instances?.length ?? 0);
+  if (bodies > 1) {
     throw new Error(
-      `STEP export failed: ${lastError.message}. ` +
-      "Complex boolean operations can produce invalid topology. " +
-      "Try exporting to STL instead."
+      `Nothing was exported. A STEP file from here holds one part, and this model has ${bodies}. ` +
+        "Hide the others and export each part on its own.",
     );
   }
-
-  throw new Error(
-    "No parts with B-rep data available for STEP export. " +
-    "Parts that use boolean operations may lose B-rep data."
-  );
+  const solid = scene.parts[0]?.solid;
+  if (!solid?.canExportStep?.()) {
+    throw new Error(
+      "Nothing was exported. The model has no B-rep data for STEP. Export it as STL instead.",
+    );
+  }
+  try {
+    return solid.toStepBuffer();
+  } catch (e) {
+    throw new Error(
+      `Nothing was exported. STEP export failed: ${e instanceof Error ? e.message : String(e)}. ` +
+        "Try STL instead.",
+    );
+  }
 }
 
 /**
  * Export an evaluated scene as a STEP file Blob (browser only).
  */
-export function exportStepBlob(scene: EvaluatedScene): Blob {
-  const buffer = exportStepBuffer(scene);
+export function exportStepBlob(scene: EvaluatedScene, doc: Document): Blob {
+  const buffer = exportStepBuffer(scene, doc);
   // Create a copy - buffer.buffer returns entire WASM linear memory, not just the STEP data
   return new Blob([new Uint8Array(buffer)], { type: "application/step" });
 }

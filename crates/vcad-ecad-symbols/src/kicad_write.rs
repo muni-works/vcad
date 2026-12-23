@@ -23,7 +23,7 @@ use vcad_ir::ecad::{
 };
 use vcad_ir::Vec2;
 
-use crate::kicad_keepout::board_level_keepouts;
+use crate::kicad_keepout::keepouts_to_write;
 
 // ---------------------------------------------------------------------------
 // Low-level S-expression emitter
@@ -282,8 +282,13 @@ fn write_kicad_pcb_impl(pcb: &Pcb, links: Option<&SchematicLinks>, with_project:
     write_net_classes(&mut e, pcb);
 
     // Footprints
-    for fp in &pcb.footprints {
+    let keepouts = keepouts_to_write(pcb, &copper_layers(&pcb.stackup));
+    for (i, fp) in pcb.footprints.iter().enumerate() {
         write_footprint(&mut e, fp, &nets, links);
+        for (_, k) in keepouts.iter().filter(|(owner, _)| *owner == Some(i)) {
+            write_keepout(&mut e, 2, k);
+        }
+        e.line(1, ")");
     }
 
     // Board outline (Edge.Cuts)
@@ -302,8 +307,8 @@ fn write_kicad_pcb_impl(pcb: &Pcb, links: Option<&SchematicLinks>, with_project:
     for z in &pcb.zones {
         write_zone(&mut e, z, &nets);
     }
-    for k in board_level_keepouts(pcb, &copper_layers(&pcb.stackup)) {
-        write_keepout(&mut e, k);
+    for (_, k) in keepouts.iter().filter(|(owner, _)| owner.is_none()) {
+        write_keepout(&mut e, 1, k);
     }
 
     e.line(1, "(embedded_fonts no)");
@@ -598,7 +603,6 @@ fn write_footprint(
     // absolute and pads get their nets.
     if let Some(src) = fp.properties.get("kicad_mod") {
         if write_library_body(e, fp, src, nets) {
-            e.line(1, ")");
             return;
         }
     }
@@ -616,8 +620,6 @@ fn write_footprint(
         e.line(3, "(rotate (xyz 0 0 0))");
         e.line(2, ")");
     }
-
-    e.line(1, ")");
 }
 
 /// A vcad rotation (degrees; math sense in the y-down board frame, so
@@ -691,7 +693,7 @@ fn write_library_body(e: &mut Emitter, fp: &Footprint, src: &str, nets: &NetTabl
         .collect();
     // A back-side footprint keeps its library source but is written flipped,
     // as KiCad stores one: front layers become back layers, local y mirrors
-    // and local angles negate (`kicad_board::flip_to_back` does the same to
+    // and local angles negate (`kicad_board::flip_side` does the same to
     // the IR the router sees).
     let flipped: Vec<SExpr<'_>>;
     let children: &[SExpr<'_>] = if fp.front {
@@ -1071,7 +1073,25 @@ fn write_pad(e: &mut Emitter, pad: &Pad, fp: &Footprint, nets: &NetTable) {
         PadType::THT => "thru_hole",
         PadType::NPTH => "np_thru_hole",
     };
-    let (shape_str, w, h, rratio) = pad_shape_fields(&pad.shape);
+    let (mut shape_str, mut w, mut h, rratio) = pad_shape_fields(&pad.shape);
+    let mut position = pad.position;
+    // A polygon is drawn around the anchor, which may have to leave the pad's
+    // position to lie on the copper.
+    let mut polygon: Option<Vec<Vec2>> = None;
+    if let PadShape::Custom { vertices } = &pad.shape {
+        let hole = pad.drill.as_ref().map(|d| match d.oval_height {
+            Some(other) if d.oval => d.diameter.min(other),
+            _ => d.diameter,
+        });
+        if let Some((at, size)) = crate::kicad_custom_pad::anchor(vertices, hole) {
+            let (sin, cos) = pad.rotation.to_radians().sin_cos();
+            position.x += at.x * cos - at.y * sin;
+            position.y += at.x * sin + at.y * cos;
+            (shape_str, w, h) = ("custom", size, size);
+            let moved = |v: &Vec2| Vec2::new(v.x - at.x, v.y - at.y);
+            polygon = Some(vertices.iter().map(moved).collect());
+        }
+    }
 
     e.line(
         2,
@@ -1085,12 +1105,12 @@ fn write_pad(e: &mut Emitter, pad: &Pad, fp: &Footprint, nets: &NetTable) {
     let at = if abs_rot != 0.0 {
         format!(
             "(at {} {} {})",
-            num(pad.position.x),
-            num(pad.position.y),
+            num(position.x),
+            num(position.y),
             num(abs_rot)
         )
     } else {
-        format!("(at {} {})", num(pad.position.x), num(pad.position.y))
+        format!("(at {} {})", num(position.x), num(position.y))
     };
     e.line(3, &at);
     e.line(3, &format!("(size {} {})", num(w), num(h)));
@@ -1108,6 +1128,19 @@ fn write_pad(e: &mut Emitter, pad: &Pad, fp: &Footprint, nets: &NetTable) {
 
     if let PadShape::RoundRect { .. } = pad.shape {
         e.line(3, &format!("(roundrect_rratio {})", num(rratio)));
+    }
+    if let Some(polygon) = &polygon {
+        e.line(3, "(options");
+        e.line(4, "(clearance outline)");
+        e.line(4, "(anchor circle)");
+        e.line(3, ")");
+        e.line(3, "(primitives");
+        e.line(4, "(gr_poly");
+        write_pts(e, 5, polygon);
+        e.line(5, "(width 0)");
+        e.line(5, "(fill yes)");
+        e.line(4, ")");
+        e.line(3, ")");
     }
 
     if let Some(n) = &pad.net {
@@ -1132,8 +1165,7 @@ fn pad_shape_fields(shape: &PadShape) -> (&'static str, f64, f64, f64) {
             corner_ratio,
         } => ("roundrect", *width, *height, *corner_ratio),
         PadShape::Custom { vertices } => {
-            // Approximate a custom polygon by its axis-aligned bounding box —
-            // valid and visible; full primitive export is not yet supported.
+            // Only for a polygon without area; `write_pad` draws the others.
             let (mut minx, mut miny, mut maxx, mut maxy) = (
                 f64::INFINITY,
                 f64::INFINITY,
@@ -1299,34 +1331,38 @@ fn write_zone(e: &mut Emitter, z: &Zone, nets: &NetTable) {
     e.line(1, ")");
 }
 
-/// A keepout as a KiCad rule area.
-fn write_keepout(e: &mut Emitter, k: &Keepout) {
+/// A keepout as a KiCad rule area, on the board (`d` 1) or inside a footprint
+/// (`d` 2). A `.kicad_pcb` has board coordinates in both places.
+fn write_keepout(e: &mut Emitter, d: usize, k: &Keepout) {
     if k.layers.is_empty() || k.outline.len() < 3 {
         return; // it applies nowhere, in vcad as in KiCad
     }
     let uuid = e.uuid();
     let layers: Vec<String> = k.layers.iter().map(|l| q(layer_name(*l))).collect();
     let rule = |forbidden: bool| if forbidden { "not_allowed" } else { "allowed" };
-    e.line(1, "(zone");
-    e.line(2, "(net 0)");
-    e.line(2, "(net_name \"\")");
-    e.line(2, &format!("(layers {})", layers.join(" ")));
-    e.line(2, &format!("(uuid {})", q(&uuid)));
-    e.line(2, "(hatch edge 0.508)");
-    e.line(2, "(connect_pads (clearance 0))");
-    e.line(2, "(min_thickness 0.25)");
-    e.line(2, "(keepout");
-    e.line(3, &format!("(tracks {})", rule(k.no_tracks)));
-    e.line(3, &format!("(vias {})", rule(k.no_vias)));
-    e.line(3, "(pads allowed)");
-    e.line(3, &format!("(copperpour {})", rule(k.no_pour)));
-    e.line(3, &format!("(footprints {})", rule(k.no_components)));
-    e.line(2, ")");
-    e.line(2, "(fill (thermal_gap 0.508) (thermal_bridge_width 0.508))");
-    e.line(2, "(polygon");
-    write_pts(e, 3, &k.outline);
-    e.line(2, ")");
-    e.line(1, ")");
+    e.line(d, "(zone");
+    e.line(d + 1, "(net 0)");
+    e.line(d + 1, "(net_name \"\")");
+    e.line(d + 1, &format!("(layers {})", layers.join(" ")));
+    e.line(d + 1, &format!("(uuid {})", q(&uuid)));
+    e.line(d + 1, "(hatch edge 0.508)");
+    e.line(d + 1, "(connect_pads (clearance 0))");
+    e.line(d + 1, "(min_thickness 0.25)");
+    e.line(d + 1, "(keepout");
+    e.line(d + 2, &format!("(tracks {})", rule(k.no_tracks)));
+    e.line(d + 2, &format!("(vias {})", rule(k.no_vias)));
+    e.line(d + 2, "(pads allowed)");
+    e.line(d + 2, &format!("(copperpour {})", rule(k.no_pour)));
+    e.line(d + 2, &format!("(footprints {})", rule(k.no_components)));
+    e.line(d + 1, ")");
+    e.line(
+        d + 1,
+        "(fill (thermal_gap 0.508) (thermal_bridge_width 0.508))",
+    );
+    e.line(d + 1, "(polygon");
+    write_pts(e, d + 2, &k.outline);
+    e.line(d + 1, ")");
+    e.line(d, ")");
 }
 
 // ---- arc helper ----

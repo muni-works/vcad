@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-22-clearance-names-placement",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Clearance checks no longer measure a placed part's loose copy",
+  "summary": "A check that named a part placed in an assembly measured it where it was modelled, and could pass a real collision. It now stops and lists the placements. Saved checks like that read not proven.",
+  "features": ["clearance", "assembly", "receipt", "animation"],
+  "mcpTools": ["check_clearance", "build_receipt", "verify_receipt"]
+}

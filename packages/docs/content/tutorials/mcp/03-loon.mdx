@@ -87,7 +87,7 @@ Four operations create the basic solids. All dimensions are in millimeters, usin
 
 [translate 10 0 0 child] ; move by (dx, dy, dz)
 [rotate 0 0 45 child]    ; Euler angles in degrees
-[scale 2 1 1 child]      ; scale factors
+[scale 2 2 2 child]      ; scale factors (different ones only for flat-sided parts)
 
 [mirror 0 0 0 1 0 0 child] ; reflect across a plane (origin point, normal)
 [mirror-x child]           ; sugar: mirror through the origin, negating x

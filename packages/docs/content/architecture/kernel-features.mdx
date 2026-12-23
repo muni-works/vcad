@@ -98,6 +98,12 @@ A circular pattern turns one hole into a bolt circle in a single operation:
 
 ![Flange with a six-hole bolt circle](/assets/kernel/patterns.jpg)
 
+### Scaling round shapes
+
+`[scale x y z s]` with three equal factors works on every shape. With different factors it works where the result is still a shape the kernel can store: flat-sided parts, free-form (NURBS) surfaces, meshes, and a cylinder stretched along its own axis. A ball, cone, ring, or a cylinder squashed across its axis would become an ellipsoid or an oval, which the kernel cannot make yet, so the part is refused with an error that names it. The rest of the document still opens, and an export that would contain the part writes nothing. Mirroring is not affected.
+
+What counts is the combined transform on each round face, so two scales that cancel out are fine, and a scale across a tilted cylinder is not. The limit is 0.0001 mm of shape error. In Rust, call the evaluators in `vcad_eval::checked` to get this; the plain ones do not refuse.
+
 ### Mirror and Symmetry
 
 `Mirror` reflects a solid across an arbitrary plane — `[mirror ox oy oz nx ny nz s]` — but the overwhelmingly common case is a principal plane through the origin, so the stdlib provides `[mirror-x s]`, `[mirror-y s]`, and `[mirror-z s]`, each negating exactly one coordinate. Never hand-mirror geometry by negating coordinates in a parametric function: the sign rules for extruded plates and rotated cylinders are subtle (a plate extruded along −Y needs its offset flipped *and* its thickness added back), and a mistake is silent.
@@ -112,6 +118,8 @@ Symmetric patterns go one step further and union a solid with its own mirror ima
 ```
 
 ![A deck on four mirrored legs, generated from a single leg by quad-pattern](/assets/kernel/mirror-symmetry.jpg)
+
+A mirrored solid is the one you would have got by modelling the other hand: each face keeps facing out, so it can be cut, joined, mirrored again and exported like any other. The same goes for a negative `scale` factor and for an assembly instance placed with one.
 
 The invariant worth asserting on any mirrored assembly: the centre of mass must lie on the mirror plane. `crates/vcad-eval/tests/mirror_symmetry.rs` checks exactly that, and it catches every mirroring sign error in one measurement.
 

@@ -54,7 +54,8 @@ use super::{
     canonical_axis, d3, dot, find_part, line_angle, off_axis, p3, resolve_env, surface_of,
     SimExtractError, Tolerance, V3,
 };
-use crate::{evaluate_document, EvaluatedScene};
+use crate::checked::evaluate_document;
+use crate::EvaluatedScene;
 
 /// Which fit feature between the two groups the stack is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

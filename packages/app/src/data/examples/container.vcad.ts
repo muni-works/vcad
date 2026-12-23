@@ -1,6 +1,7 @@
 import type { Example } from "./index";
 import type { Document } from "@vcad/ir";
 import type { PartInfo } from "@vcad/core";
+import { ellipseProfile } from "./ellipse";
 
 // Container box - demonstrates Shell operation to create hollow geometry
 // A simple storage container with 3mm walls and a handle on top
@@ -9,8 +10,7 @@ import type { PartInfo } from "@vcad/core";
 // LEARNING POINTS:
 // - Shell operation: hollows a solid leaving walls of specified thickness
 // - Multi-part assembly: container body + handle components
-// - Difference operation to create ring (cylinder - smaller cylinder)
-// - Non-uniform scale to create elliptical cross-section
+// - Sketch with an inner loop, extruded: an oval ring without a boolean
 const document: Document = {
   version: "0.1",
   nodes: {
@@ -44,12 +44,21 @@ const document: Document = {
     "17": { id: 17, name: "Right Support", op: { type: "Translate", child: 16, offset: { x: 12, y: 0, z: 25 } } },
 
     // === DECORATIVE RIM ===
-    // Ring created by subtracting smaller cylinder from larger
-    "18": { id: 18, name: "Rim Outer Cylinder", op: { type: "Cylinder", radius: 22, height: 2, segments: 32 } },
-    "19": { id: 19, name: "Rim Inner Cylinder", op: { type: "Cylinder", radius: 19, height: 2.5, segments: 32 } },
-    "20": { id: 20, name: "Rim Ring (Difference)", op: { type: "Difference", left: 18, right: 19 } },
-    // Non-uniform scale creates elliptical shape to match container
-    "21": { id: 21, name: "Rim Scale (elliptical)", op: { type: "Scale", child: 20, factor: { x: 0.91, y: 0.68, z: 1 } } },
+    // Oval ring to match the container: an ellipse with an elliptical hole
+    "18": {
+      id: 18,
+      name: "Rim Outline (oval ring)",
+      op: {
+        type: "Sketch2D",
+        origin: { x: 0, y: 0, z: 0 },
+        x_dir: { x: 1, y: 0, z: 0 },
+        y_dir: { x: 0, y: 1, z: 0 },
+        segments: ellipseProfile(20.02, 14.96, 96),
+        holes: [ellipseProfile(17.29, 12.92, 96)],
+      },
+    },
+    "20": { id: 20, name: "Rim Extrude", op: { type: "Extrude", sketch: 18, direction: { x: 0, y: 0, z: 2 } } },
+    "21": { id: 21, name: "Rim Scale", op: { type: "Scale", child: 20, factor: { x: 1, y: 1, z: 1 } } },
     "22": { id: 22, name: "Rim Rotate", op: { type: "Rotate", child: 21, angles: { x: 0, y: 0, z: 0 } } },
     "23": { id: 23, name: "Rim", op: { type: "Translate", child: 22, offset: { x: 0, y: 0, z: 24 } } },
   },

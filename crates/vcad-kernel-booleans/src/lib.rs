@@ -18,7 +18,6 @@ mod api;
 pub mod bbox;
 pub mod classify;
 mod cyl_band;
-pub mod cyl_cyl;
 mod freeze;
 pub mod merge;
 pub mod mesh;
@@ -37,8 +36,8 @@ mod validate;
 
 // Re-export public API
 pub use api::{
-    boolean_op, boolean_op_reported, repair_export_mesh, BooleanError, BooleanOp, BooleanReport,
-    BooleanResult, DegradeReason, Fidelity,
+    boolean_op, boolean_op_reported, repair_export_mesh, wide_crack, BooleanError, BooleanOp,
+    BooleanReport, BooleanResult, DegradeReason, Fidelity,
 };
 pub use merge::{merge_coplanar_faces, merged_if_no_worse, MergeReport};
 pub use mesh::csg::{manifold_csg, mesh_union_all};

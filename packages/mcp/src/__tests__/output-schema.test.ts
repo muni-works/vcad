@@ -125,6 +125,7 @@ function addMountingHoles(pcb: Pcb) {
       value: "M3",
       footprintName: "MountingHole_3.2mm_M3",
       position: { x: h.x, y: h.y },
+      properties: { padSource: "inline" },
       pads: [
         {
           number: "1",
@@ -147,7 +148,7 @@ async function buildBoard(): Promise<string> {
         {
           ref: "U1",
           value: "STM32F405",
-          footprint: "QFP-48",
+          footprint: "Package_QFP:LQFP-48_7x7mm_P0.5mm",
           x: 18,
           y: 18,
           pins: [
@@ -159,7 +160,7 @@ async function buildBoard(): Promise<string> {
         {
           ref: "J1",
           value: "USB-C",
-          footprint: "USB_C_Receptacle",
+          footprint: "USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal",
           x: 30,
           y: 18,
           pins: [

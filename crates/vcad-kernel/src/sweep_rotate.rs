@@ -56,7 +56,7 @@ impl Solid {
         }
         let axis = axis.normalize();
         let segments = resolve_segments(self.segments);
-        let mut base = self.to_mesh(segments);
+        let mut base = self.operand_mesh(segments);
         if clearance > 0.0 {
             dilate(&mut base, clearance);
         }

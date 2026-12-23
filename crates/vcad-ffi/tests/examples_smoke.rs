@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use vcad_app::DocumentApi;
 use vcad_crdt::ReplicaId;
-use vcad_eval::{evaluate_document_with_sheet_metal, EvalOptions};
+use vcad_eval::checked::evaluate_document_with_sheet_metal;
+use vcad_eval::EvalOptions;
 use vcad_ir::Document;
 
 /// Examples (repo-relative) whose evaluation takes tens of minutes in the

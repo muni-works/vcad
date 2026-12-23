@@ -5,9 +5,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use vcad_ir::ecad::{Footprint, FootprintGraphic, Pad, PadShape, PadType, Pcb, PcbLayer};
+use vcad_ir::ecad::{Footprint, FootprintGraphic, Pad, PadType, Pcb, PcbLayer};
 use vcad_ir::Vec2;
 
+use crate::geometry::PadHole;
 #[cfg(feature = "gpu")]
 use crate::spatial::CopperElement;
 use crate::spatial::{
@@ -1078,9 +1079,12 @@ fn check_min_drill(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Vec<D
         let generated = fp_is_generated(footprint);
         for pad in &footprint.pads {
             if let Some(drill) = &pad.drill {
-                if drill.diameter < min_drill - 1e-6 {
+                // The narrow side: that is the tool a slot is milled with.
+                let (w, h) = crate::geometry::hole_sides(drill);
+                let size = w.min(h);
+                if size < min_drill - 1e-6 {
                     let abs_pos = crate::geometry::pad_world_position(footprint, pad);
-                    if !in_scope(region, |r| r.hits_point(abs_pos, drill.diameter / 2.0)) {
+                    if !in_scope(region, |r| r.hits_point(abs_pos, w.max(h) / 2.0)) {
                         continue;
                     }
                     violations.push(DrcViolation {
@@ -1089,9 +1093,9 @@ fn check_min_drill(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Vec<D
                         position: abs_pos,
                         message: format!(
                             "Pad {} drill {:.3}mm below minimum {:.3}mm on {}",
-                            pad.number, drill.diameter, min_drill, footprint.reference
+                            pad.number, size, min_drill, footprint.reference
                         ),
-                        actual: drill.diameter,
+                        actual: size,
                         required: min_drill,
                         provenance: DrcProvenance::IntraFootprint,
                         generated,
@@ -1269,8 +1273,7 @@ fn check_hole_to_hole(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Ve
 
     /// Where a drilled hole came from — drives the violation's provenance.
     struct Hole {
-        pos: Vec2,
-        radius: f64,
+        shape: PadHole,
         /// `Some(footprint)` for a pad hole (with its generated flag); `None`
         /// for a via (routing).
         fp: Option<(usize, bool)>,
@@ -1280,8 +1283,7 @@ fn check_hole_to_hole(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Ve
 
     for via in &pcb.vias {
         holes.push(Hole {
-            pos: via.position,
-            radius: via.drill / 2.0,
+            shape: PadHole::round(via.position, via.drill / 2.0),
             fp: None,
         });
     }
@@ -1289,11 +1291,9 @@ fn check_hole_to_hole(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Ve
     for (fi, footprint) in pcb.footprints.iter().enumerate() {
         let generated = fp_is_generated(footprint);
         for pad in &footprint.pads {
-            if let Some(drill) = &pad.drill {
-                let abs_pos = crate::geometry::pad_world_position(footprint, pad);
+            if let Some(shape) = PadHole::of(footprint, pad) {
                 holes.push(Hole {
-                    pos: abs_pos,
-                    radius: drill.diameter / 2.0,
+                    shape,
                     fp: Some((fi, generated)),
                 });
             }
@@ -1303,7 +1303,7 @@ fn check_hole_to_hole(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Ve
     // Scoped runs: a hole pair is a subject when either hole is in the region.
     let in_region: Vec<bool> = holes
         .iter()
-        .map(|h| in_scope(region, |r| r.hits_point(h.pos, h.radius)))
+        .map(|h| in_scope(region, |r| r.hits_point(h.shape.center, h.shape.reach())))
         .collect();
 
     // Stacked microvias on a board that allows them are one laser stack, not
@@ -1322,15 +1322,12 @@ fn check_hole_to_hole(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Ve
             if stacks.contains(&(i, j)) {
                 continue;
             }
-            let dx = holes[i].pos.x - holes[j].pos.x;
-            let dy = holes[i].pos.y - holes[j].pos.y;
-            let center_dist = (dx * dx + dy * dy).sqrt();
-            let edge_dist = center_dist - holes[i].radius - holes[j].radius;
+            let edge_dist = holes[i].shape.gap(&holes[j].shape);
 
             if edge_dist < min_spacing - 1e-6 {
                 let mid = Vec2::new(
-                    (holes[i].pos.x + holes[j].pos.x) / 2.0,
-                    (holes[i].pos.y + holes[j].pos.y) / 2.0,
+                    (holes[i].shape.center.x + holes[j].shape.center.x) / 2.0,
+                    (holes[i].shape.center.y + holes[j].shape.center.y) / 2.0,
                 );
                 // A via on either side makes it a routing conflict; two pad
                 // holes of one footprint are intra, of two footprints inter.
@@ -1454,11 +1451,11 @@ fn check_annular_ring(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Ve
                 continue;
             }
             if let Some(drill) = &pad.drill {
-                let pad_min_dim = pad_min_dimension(pad);
-                let ring = (pad_min_dim - drill.diameter) / 2.0;
+                let ring = crate::geometry::pad_ring(pad, drill);
                 if ring < min_ring - 1e-6 {
                     let abs_pos = crate::geometry::pad_world_position(footprint, pad);
-                    if !in_scope(region, |r| r.hits_point(abs_pos, pad_min_dim / 2.0)) {
+                    let reach = crate::geometry::pad_radius(&pad.shape);
+                    if !in_scope(region, |r| r.hits_point(abs_pos, reach)) {
                         continue;
                     }
                     violations.push(DrcViolation {
@@ -1603,7 +1600,11 @@ fn check_keepout(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Vec<Drc
         // Like KiCad's, it bars parts only from the side it is on: F.Cu for
         // front parts, B.Cu for back parts, neither for an inner layer.
         if keepout.no_components {
-            for fp in &pcb.footprints {
+            let owner = pcb.keepout_owner(keepout);
+            for (i, fp) in pcb.footprints.iter().enumerate() {
+                if owner == Some(i) {
+                    continue;
+                }
                 let side = if fp.front {
                     PcbLayer::FCu
                 } else {
@@ -1618,10 +1619,11 @@ fn check_keepout(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Vec<Drc
                 }) {
                     continue;
                 }
-                // A keepout lying wholly inside this part's own courtyard is the
-                // part's own (a Tag-Connect's leg area): it bars other parts.
+                // No known owner: a keepout lying wholly inside this part's own
+                // courtyard is the part's own (a Tag-Connect's leg area).
                 let (own_min, own_max) = courtyard_bounds(fp);
-                if !keepout.outline.is_empty()
+                if owner.is_none()
+                    && !keepout.outline.is_empty()
                     && keepout.outline.iter().all(|v| {
                         v.x >= own_min.x - 0.01
                             && v.x <= own_max.x + 0.01
@@ -1679,33 +1681,6 @@ fn polygon_centroid(poly: &[Vec2]) -> Vec2 {
     let sx: f64 = poly.iter().map(|p| p.x).sum();
     let sy: f64 = poly.iter().map(|p| p.y).sum();
     Vec2::new(sx / n, sy / n)
-}
-
-/// Get the minimum dimension of a pad (for annular ring calculation).
-fn pad_min_dimension(pad: &Pad) -> f64 {
-    match &pad.shape {
-        PadShape::Circle { diameter } => *diameter,
-        PadShape::Rect { width, height }
-        | PadShape::Oval { width, height }
-        | PadShape::RoundRect { width, height, .. } => width.min(*height),
-        PadShape::Custom { vertices } => {
-            // Approximate as bounding box minimum dimension
-            if vertices.is_empty() {
-                return 0.0;
-            }
-            let mut min_x = f64::MAX;
-            let mut max_x = f64::MIN;
-            let mut min_y = f64::MAX;
-            let mut max_y = f64::MIN;
-            for v in vertices {
-                min_x = min_x.min(v.x);
-                max_x = max_x.max(v.x);
-                min_y = min_y.min(v.y);
-                max_y = max_y.max(v.y);
-            }
-            (max_x - min_x).min(max_y - min_y)
-        }
-    }
 }
 
 // ============================================================================
@@ -5285,6 +5260,7 @@ mod tests {
             no_vias: false,
             no_pour: false,
             no_components: false,
+            part: None,
         });
         // Trace passing straight through the keepout.
         pcb.traces.push(trace((40.0, 50.0), (60.0, 50.0), "1"));
@@ -5317,6 +5293,7 @@ mod tests {
                 no_vias: false,
                 no_pour: false,
                 no_components: true,
+                part: None,
             });
             check_drc(&pcb)
                 .iter()
@@ -5346,6 +5323,7 @@ mod tests {
             no_vias: true,
             no_components: true,
             no_pour: false,
+            part: None,
         });
         // Trace well away from the keepout.
         pcb.traces.push(trace((10.0, 20.0), (30.0, 20.0), "1"));
@@ -5378,6 +5356,7 @@ mod tests {
             no_vias: true,
             no_pour: false,
             no_components: false,
+            part: None,
         });
         pcb.vias.push(Via {
             via_type: None,
@@ -5848,6 +5827,136 @@ mod tests {
             model_3d: None,
             properties,
         }
+    }
+
+    /// A part with one plated slot, turned as a part and as a pad.
+    fn slot_fp(at: Vec2, shape: PadShape, hole: (f64, f64), turn: (f64, f64)) -> Footprint {
+        let mut fp = tht_fp("J1", at, hole.0, "GND", false);
+        fp.rotation = turn.0;
+        let pad = &mut fp.pads[0];
+        pad.shape = shape;
+        pad.rotation = turn.1;
+        pad.drill = Some(vcad_ir::ecad::DrillSpec {
+            diameter: hole.0,
+            oval: true,
+            oval_height: Some(hole.1),
+        });
+        fp
+    }
+
+    fn found(pcb: &Pcb, rule: DrcRuleType) -> Vec<f64> {
+        check_drc(pcb)
+            .into_iter()
+            .filter(|v| v.rule == rule)
+            .map(|v| v.actual)
+            .collect()
+    }
+
+    /// A slot's ring is measured on both sides, whichever way it lies.
+    #[test]
+    fn annular_ring_of_a_slot_uses_both_sides() {
+        let rings = |shape: PadShape, hole: (f64, f64)| {
+            let mut pcb = clean_pcb();
+            pcb.footprints
+                .push(slot_fp(Vec2::new(25.0, 25.0), shape, hole, (30.0, 60.0)));
+            found(&pcb, DrcRuleType::AnnularRing)
+        };
+        let oval = |width: f64, height: f64| PadShape::Oval { width, height };
+        // 0.2 or 0.3 mm all around: enough for the 0.15 mm rule.
+        assert!(rings(oval(2.4, 1.0), (1.8, 0.6)).is_empty());
+        assert!(rings(oval(1.0, 2.4), (0.6, 1.8)).is_empty());
+        // Too little at the ends, then too little along the sides.
+        for (pad, hole) in [
+            ((2.0, 1.0), (1.8, 0.6)),
+            ((1.0, 2.0), (0.6, 1.8)),
+            ((2.4, 0.8), (1.8, 0.6)),
+            ((0.8, 2.4), (0.6, 1.8)),
+        ] {
+            let got = rings(oval(pad.0, pad.1), hole);
+            assert!(
+                got.len() == 1 && (got[0] - 0.1).abs() < 1e-9,
+                "{pad:?}: {got:?}"
+            );
+        }
+        // Slot across the pad: it breaks out at both ends.
+        let across = rings(oval(1.0, 2.4), (1.8, 0.6));
+        assert!(across.len() == 1 && across[0] < 0.0, "{across:?}");
+        // A polygon pad reaching further to one side: 0.1 mm on the other.
+        let side = |left: f64| PadShape::Custom {
+            vertices: vec![
+                Vec2::new(-left, -0.6),
+                Vec2::new(3.0, -0.6),
+                Vec2::new(3.0, 0.6),
+                Vec2::new(-left, 0.6),
+            ],
+        };
+        assert!(rings(side(1.2), (1.8, 0.6)).is_empty());
+        let near = rings(side(1.0), (1.8, 0.6));
+        assert!(near.len() == 1 && (near[0] - 0.1).abs() < 1e-9, "{near:?}");
+    }
+
+    /// Hole spacing follows the slot's real shape on a turned part: a via
+    /// beside its long side is fine, one just past its end is not.
+    #[test]
+    fn hole_to_hole_follows_a_turned_slot() {
+        let min = clean_pcb().rules.hole_to_hole;
+        let gaps = |hole: (f64, f64), at: Vec2| {
+            let mut pcb = clean_pcb();
+            let shape = PadShape::Oval {
+                width: hole.0 + 0.6,
+                height: hole.1 + 0.6,
+            };
+            pcb.footprints
+                .push(slot_fp(Vec2::new(25.0, 25.0), shape, hole, (60.0, 30.0)));
+            pcb.vias.push(Via {
+                via_type: None,
+                position: Vec2::new(25.0 + at.x, 25.0 + at.y),
+                diameter: 0.8,
+                drill: 0.4,
+                start_layer: PcbLayer::FCu,
+                end_layer: PcbLayer::BCu,
+                net: "GND".to_string(),
+                source: None,
+            });
+            found(&pcb, DrcRuleType::HoleToHole)
+        };
+        // Turned by 90 degrees in all, so the wide slot stands up.
+        let (end, side) = (0.9 + 0.2 + min, 0.3 + 0.2 + min);
+        for (hole, along) in [((1.8, 0.6), true), ((0.6, 1.8), false)] {
+            let at = |far: f64, across: bool| match along ^ across {
+                true => Vec2::new(0.0, far),
+                false => Vec2::new(far, 0.0),
+            };
+            assert!(gaps(hole, at(end + 0.01, false)).is_empty(), "{hole:?} end");
+            assert!(
+                gaps(hole, at(side + 0.01, true)).is_empty(),
+                "{hole:?} side"
+            );
+            let close = gaps(hole, at(end - 0.05, false));
+            assert!(
+                close.len() == 1 && (close[0] - (min - 0.05)).abs() < 1e-9,
+                "{hole:?}: {close:?}"
+            );
+            assert_eq!(gaps(hole, at(side - 0.05, true)).len(), 1, "{hole:?} side");
+        }
+    }
+
+    /// The tool for a slot is as wide as its narrow side.
+    #[test]
+    fn min_drill_of_a_slot_is_its_narrow_side() {
+        let sizes = |hole: (f64, f64)| {
+            let mut pcb = clean_pcb();
+            let shape = PadShape::Rect {
+                width: 3.0,
+                height: 3.0,
+            };
+            pcb.footprints
+                .push(slot_fp(Vec2::new(25.0, 25.0), shape, hole, (0.0, 0.0)));
+            found(&pcb, DrcRuleType::MinDrill)
+        };
+        assert!(sizes((1.8, 0.3)).is_empty());
+        assert_eq!(sizes((1.8, 0.1)), [0.1]);
+        assert_eq!(sizes((0.1, 1.8)), [0.1]);
     }
 
     /// Neck-down: copper below the class width passes only at >= the class
@@ -6784,6 +6893,7 @@ mod tests {
                 no_vias: false,
                 no_pour,
                 no_components: false,
+                part: None,
             });
             check_drc(&pcb)
                 .into_iter()

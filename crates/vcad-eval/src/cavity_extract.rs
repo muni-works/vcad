@@ -66,7 +66,8 @@ use vcad_kernel_acoustics::spec::{CavitySpec, EndSpec, ObstacleSpec, ParamValue,
 use vcad_kernel_geom::{CylinderSurface, Plane, Surface};
 use vcad_kernel_topo::FaceId;
 
-use crate::{evaluate_document, EvalError, EvalOptions, EvaluatedMesh, EvaluatedScene};
+use crate::checked::evaluate_document;
+use crate::{EvalError, EvalOptions, EvaluatedMesh, EvaluatedScene};
 
 type V3 = [f64; 3];
 

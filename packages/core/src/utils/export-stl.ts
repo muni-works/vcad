@@ -1,5 +1,6 @@
 import type { EvaluatedScene } from "@vcad/engine";
-import { getKernelWasmSync } from "@vcad/engine";
+import { getKernelWasmSync, refuseMissingParts } from "@vcad/engine";
+import type { Document } from "@vcad/ir";
 
 /**
  * Export an evaluated scene as a binary STL ArrayBuffer.
@@ -8,8 +9,11 @@ import { getKernelWasmSync } from "@vcad/engine";
  * `buildStlBytes`) — the single source of truth for STL serialization.
  * All parts are merged into one triangle soup. Requires the kernel WASM
  * module to be initialized (always true once a scene has been evaluated).
+ *
+ * @throws if a part of the model failed to build: the file would leave it out.
  */
-export function exportStlBuffer(scene: EvaluatedScene): ArrayBuffer {
+export function exportStlBuffer(scene: EvaluatedScene, doc: Document): ArrayBuffer {
+  refuseMissingParts(scene, doc);
   const mod = getKernelWasmSync();
   if (!mod) {
     throw new Error(
@@ -60,7 +64,7 @@ export function exportStlBuffer(scene: EvaluatedScene): ArrayBuffer {
 /**
  * Export an evaluated scene as a binary STL Blob (browser only).
  */
-export function exportStlBlob(scene: EvaluatedScene): Blob {
-  const buffer = exportStlBuffer(scene);
+export function exportStlBlob(scene: EvaluatedScene, doc: Document): Blob {
+  const buffer = exportStlBuffer(scene, doc);
   return new Blob([buffer], { type: "application/octet-stream" });
 }

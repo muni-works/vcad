@@ -50,8 +50,9 @@ use vcad_ir::{Document, Expr};
 use vcad_kernel_adjoint::{Route, Sensitivity, SensitivityTable, TrustLimit, TrustRadius};
 use vcad_kernel_tessellate::TessellationParams;
 
+use crate::checked::evaluate_document;
 use crate::diff::{document_parameter_gradient, DocDiffError};
-use crate::{evaluate_document, EvalOptions};
+use crate::{EvalError, EvalOptions};
 
 /// A quantity of interest computable from a document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +285,8 @@ pub fn topology_signature(
         on_root_ready: None,
     };
     let scene = evaluate_document(&d, &options).map_err(DocDiffError::from)?;
+    crate::checked::refuse_uneven_scale(&d, &scene)
+        .map_err(|e| DocDiffError::from(EvalError::InvalidParam(e)))?;
     Ok(scene
         .parts
         .iter()
@@ -372,6 +375,8 @@ fn bboxes(
         on_root_ready: None,
     };
     let scene = evaluate_document(&d, &options).map_err(DocDiffError::from)?;
+    crate::checked::refuse_uneven_scale(&d, &scene)
+        .map_err(|e| DocDiffError::from(EvalError::InvalidParam(e)))?;
 
     let mut per_part = Vec::new();
     let mut umin = [f64::INFINITY; 3];

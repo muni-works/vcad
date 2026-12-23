@@ -687,6 +687,33 @@ fn app_window_exports_3mf_natively_and_failures_explain_themselves() {
     assert!(msg.contains("127"), "{glb}");
 }
 
+/// An unevenly scaled ball stops the native exports, even next to a good
+/// part, and `inspect_cad` says why its volume is missing.
+#[test]
+fn native_exports_refuse_an_unevenly_scaled_ball() {
+    let fake = Arc::new(FakeApp::default());
+    let src = "[root [cube 5 5 5] \"steel\"]\n[root [scale 1 1 2 [sphere 10]] \"steel\"]";
+    let doc = vcad_loon::eval_vcad(src, None).unwrap();
+    let front = fake.open(doc, Some("Ball")).unwrap();
+    let h = H::new(Server::new(
+        Arc::new(AppStore::with_bridge(fake.clone())),
+        ServerConfig::default(),
+    ));
+    let out = tempfile::tempdir().unwrap();
+    for name in ["ball.stl", "ball.3mf"] {
+        let path = out.path().join(name);
+        let r = h.call(
+            "export_cad",
+            json!({"document_id": front.0, "filename": path.to_str().unwrap()}),
+        );
+        assert!(r.to_string().contains("can't be scaled like this"), "{r}");
+        assert!(!path.exists(), "{name}");
+    }
+    let r = h.ok("inspect_cad", json!({"document_id": front.0}));
+    let failures = r["structuredContent"]["failures"].to_string();
+    assert!(failures.contains("can't be scaled like this"), "{r}");
+}
+
 // ── Solver tools reach the app's panel ───────────────────────────────
 
 #[test]

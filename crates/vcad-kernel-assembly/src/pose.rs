@@ -233,7 +233,7 @@ pub fn pose_document(doc: &Document) -> Result<PosedAssembly, PoseError> {
         }
     }
 
-    let scene = vcad_eval::evaluate_document(doc, &vcad_eval::EvalOptions::default())
+    let scene = vcad_eval::checked::evaluate_document(doc, &vcad_eval::EvalOptions::default())
         .map_err(|e| PoseError::Eval(format!("{e:?}")))?;
     if let Some(failure) = scene.failures.first() {
         return Err(PoseError::Eval(format!(

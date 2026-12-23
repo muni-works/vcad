@@ -52,7 +52,8 @@ use super::{
     canonical_axis, d3, dot, find_part, kind_name, line_angle, not_repr, off_axis, p3, resolve_env,
     scale, sub, surface_of, SimExtractError, Tolerance, V3,
 };
-use crate::{evaluate_document, EvaluatedScene};
+use crate::checked::evaluate_document;
+use crate::EvaluatedScene;
 
 /// Largest node count the advised grid may reach (the MCP tier's cap).
 pub const MAX_GRID_NODES: usize = 4_000_000;

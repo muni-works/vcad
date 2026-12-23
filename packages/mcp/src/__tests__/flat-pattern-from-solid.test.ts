@@ -257,4 +257,81 @@ describe("flat_pattern_from_solid", () => {
     await client.close();
     await server.close();
   });
+
+  describe("a plate placed in an assembly", () => {
+    /** A plate with one corner cut off (no mirror symmetry), a loose crank, and the plate's placements. */
+    function assembly(roots: number[], places: Array<{ x: number; mirror?: boolean; scale?: number }>): Document {
+      const doc = plateDocument();
+      const at = (x: number, y: number, z: number) => ({ x, y, z });
+      Object.assign(doc.nodes, {
+        "5": { id: 5, name: "corner", op: { type: "Cube", size: at(20, 10, 5) } },
+        "6": { id: 6, name: "plate", op: { type: "Difference", left: 1, right: 5 } },
+      });
+      doc.roots = roots.map((root) => ({ root, visible: true })) as Document["roots"];
+      doc.partDefs = { plate: { id: "plate", root: 6 } } as unknown as Document["partDefs"];
+      doc.instances = places.map(({ x, mirror, scale = 1 }, i) => ({
+        id: `plate-${i + 1}`,
+        partDefId: "plate",
+        transform: { translation: at(x, 0, 0), rotation: at(0, 90, 0), scale: at(mirror ? -scale : scale, scale, scale) },
+      })) as unknown as Document["instances"];
+      return doc;
+    }
+
+    async function flatten(doc: Document, part_id?: string) {
+      const { client, server } = await connect(engine);
+      const result = (await client.callTool({
+        name: "flat_pattern_from_solid",
+        arguments: { document_id: registerSession(doc), ...(part_id ? { part_id } : {}) },
+      })) as ToolCallResult;
+      await client.close();
+      await server.close();
+      const patterns = (bodyOf(result).patterns ?? []) as Array<{
+        quantity: number;
+        parts: Array<{ part_id: string }>;
+        flat: { area_mm2: number };
+      }>;
+      return {
+        error: result.isError ? result.content[0]!.text : undefined,
+        got: patterns.map((p) => [p.quantity, Math.round(p.flat.area_mm2), p.parts.map((x) => x.part_id).join()]),
+      };
+    }
+
+    const three = [{ x: 0 }, { x: 200 }, { x: 400 }];
+    const all = [3, 4800, "plate-1,plate-2,plate-3"];
+
+    it("counts once per placement, whether or not it is a scene root too", async () => {
+      expect((await flatten(assembly([], three))).got).toEqual([all]);
+      expect((await flatten(assembly([6], three))).got).toEqual([all]);
+    });
+
+    it("counts loose parts beside it", async () => {
+      const { got } = await flatten(assembly([6, 3], three));
+      expect(got).toHaveLength(2);
+      expect(got).toContainEqual(all);
+      expect(got.map((g) => g[0]).sort()).toEqual([1, 3]);
+    });
+
+    it("counts a part that nothing places once", async () => {
+      expect((await flatten(assembly([6], []))).got.map((g) => g[0])).toEqual([1]);
+    });
+
+    it("keeps a mirrored and a scaled placement apart", async () => {
+      const { got } = await flatten(assembly([6], [{ x: 0 }, { x: 200, mirror: true }, { x: 400, scale: 2 }, { x: 600 }]));
+      expect(got).toEqual([
+        [2, 4800, "plate-1,plate-4"],
+        [1, 4800, "plate-2"],
+        [1, 19200, "plate-3"],
+      ]);
+    });
+
+    it("takes the part for all its placements and an instance id for one", async () => {
+      for (const id of ["6", "plate"]) {
+        expect((await flatten(assembly([6], three), id)).got).toEqual([all]);
+        expect((await flatten(assembly([], three), id)).got).toEqual([all]);
+      }
+      expect((await flatten(assembly([6], three), "0:6")).got).toEqual([all]);
+      expect((await flatten(assembly([6], three), "plate-2")).got).toEqual([[1, 4800, "plate-2"]]);
+      expect((await flatten(assembly([6], three), "nope")).error).toContain("plate-1");
+    });
+  });
 });

@@ -24,8 +24,9 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use vcad_eval::checked::evaluate_document;
 use vcad_eval::diff::{document_parameter_qoi_gradient, PartQoiGradient};
-use vcad_eval::{evaluate_document, EvalOptions};
+use vcad_eval::EvalOptions;
 use vcad_ir::{Document, Expr};
 use vcad_kernel::vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_diff::{evaluate_with_sensitivity, synthesize_seeding};
@@ -532,6 +533,7 @@ fn objective_value(doc: &Document, r: &OptimizeRequest, theta: &[f64]) -> Result
             let d = with_params(doc, &r.params, theta)?;
             let scene =
                 evaluate_document(&d, &EvalOptions::default()).map_err(|e| e.to_string())?;
+            vcad_eval::checked::refuse_uneven_scale(&d, &scene)?;
             let mut v = 0.0;
             for (i, part) in scene
                 .parts
@@ -577,6 +579,7 @@ fn solids(doc: &Document, parameter: &str, value: f64) -> Result<Vec<BRepSolid>,
         ..EvalOptions::default()
     };
     let scene = evaluate_document(&d, &opts).map_err(|e| e.to_string())?;
+    vcad_eval::checked::refuse_uneven_scale(&d, &scene)?;
     Ok(scene
         .parts
         .iter()

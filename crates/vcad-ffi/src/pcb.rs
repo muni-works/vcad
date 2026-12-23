@@ -507,6 +507,7 @@ pub extern "C" fn vcad_pcb_length_match(
 
 fn part_features(doc: &vcad_ir::Document, part: usize) -> Result<encl::EnclosureFeatures, String> {
     let scene = evaluate(doc)?;
+    crate::analysis::part_built(doc, &scene, part)?;
     let p = scene
         .parts
         .get(part)
@@ -1149,7 +1150,6 @@ pub extern "C" fn vcad_pcb_fill_zones(pcb_json: *const c_char) -> *mut c_char {
         let pcb = parse_pcb(pcb_json)?;
         Ok(json!({
             "zones": vcad_ecad_pcb::copper_pour::fill_zones(&pcb),
-            "teardrops": vcad_ecad_pcb::generate_teardrops(&pcb),
         }))
     })
 }

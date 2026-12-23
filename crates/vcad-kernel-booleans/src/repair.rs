@@ -29,6 +29,12 @@ fn repair_topology_impl(topo: &mut Topology, tolerance: f64, coarse: bool) {
     cleanup_loop_spikes(topo, tolerance);
     collapse_degenerate_half_edges(topo, tolerance);
     split_edges_at_interior_vertices(topo, tolerance);
+    // An outline that runs along a line and part of the way back only shows
+    // as a spike once the longer leg is split at the point it turns back to.
+    // Left in, its two halves pair with each other and the edge has two more
+    // users than it should.
+    cleanup_loop_spikes(topo, tolerance);
+    collapse_degenerate_half_edges(topo, tolerance);
     pair_half_edges(topo, tolerance);
     // Coarse split-only round: split-curve discretization can leave one
     // face's seam vertex up to chord-sag off its neighbor's edge (a
@@ -569,5 +575,31 @@ mod tests {
         let twin_dest = topo.half_edge_dest(twin);
         assert_eq!(topo.half_edges[twin].origin, dest);
         assert_eq!(twin_dest, topo.half_edges[he0].origin);
+    }
+
+    #[test]
+    fn spike_with_legs_of_different_length_is_removed() {
+        // Out along the x axis to 2, back only to 1, then up: a triangle
+        // with a spike from 1 to 2.
+        let mut topo = Topology::new();
+        let hes: Vec<_> = [(0.0, 0.0), (2.0, 0.0), (1.0, 0.0), (0.0, 1.0)]
+            .iter()
+            .map(|&(x, y)| {
+                let v = topo.add_vertex(Point3::new(x, y, 0.0));
+                topo.add_half_edge(v)
+            })
+            .collect();
+        let lp = topo.add_loop(&hes);
+        topo.add_face(lp, 0, vcad_kernel_topo::Orientation::Forward);
+
+        repair_topology(&mut topo, 1e-6);
+
+        let left: Vec<_> = topo.loop_half_edges(lp).collect();
+        let far = left
+            .iter()
+            .any(|&he| topo.vertices[topo.half_edges[he].origin].point.x > 1.5);
+        assert_eq!(left.len(), 3);
+        assert!(!far, "the spike is still in the outline");
+        assert!(left.iter().all(|&he| topo.half_edges[he].twin.is_none()));
     }
 }

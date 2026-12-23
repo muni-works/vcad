@@ -490,6 +490,26 @@ impl vcad_kernel_geom::Surface for BSplineSurface {
             degree_v: self.degree_v,
         })
     }
+
+    fn transform_mirrored(&self, t: &Transform) -> Box<dyn vcad_kernel_geom::Surface> {
+        BSplineSurface {
+            control_points: transpose(&self.control_points, self.n_u),
+            n_u: self.n_v,
+            n_v: self.n_u,
+            knots_u: self.knots_v.clone(),
+            knots_v: self.knots_u.clone(),
+            degree_u: self.degree_v,
+            degree_v: self.degree_u,
+        }
+        .transform(t)
+    }
+}
+
+/// A row-major grid of control points with its rows and columns swapped.
+fn transpose<P: Clone>(points: &[P], n_u: usize) -> Vec<P> {
+    (0..n_u)
+        .flat_map(|u| points.iter().skip(u).step_by(n_u).cloned())
+        .collect()
 }
 
 // =============================================================================
@@ -995,6 +1015,19 @@ impl vcad_kernel_geom::Surface for NurbsSurface {
             degree_u: self.degree_u,
             degree_v: self.degree_v,
         })
+    }
+
+    fn transform_mirrored(&self, t: &Transform) -> Box<dyn vcad_kernel_geom::Surface> {
+        NurbsSurface {
+            control_points: transpose(&self.control_points, self.n_u),
+            n_u: self.n_v,
+            n_v: self.n_u,
+            knots_u: self.knots_v.clone(),
+            knots_v: self.knots_u.clone(),
+            degree_u: self.degree_v,
+            degree_v: self.degree_u,
+        }
+        .transform(t)
     }
 }
 

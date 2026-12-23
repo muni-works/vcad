@@ -20,7 +20,7 @@
 //! pipeline ever runs. What remains here is the one check that is sound
 //! post hoc — signed volume — plus an advisory structural report.
 
-use vcad_kernel_math::Point3;
+use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_tessellate::TriangleMesh;
 
 use crate::api::BooleanOp;
@@ -371,6 +371,144 @@ fn mesh_aabb(mesh: &TriangleMesh) -> Option<([f64; 3], [f64; 3])> {
         }
     }
     Some((min, max))
+}
+
+/// Did a Difference return the minuend untouched, or nothing at all, although
+/// the operands' surfaces prove that both are wrong?
+///
+/// [`difference_removed_nothing`] cannot judge a cut below 2% of the part,
+/// since two meshes of the same solid differ by about that much. An untouched
+/// minuend is another matter: the same triangles come back, there is no such
+/// noise. One stretch of either surface that runs inside the other solid then
+/// proves that the cut is missing. A drill through a torus fails this way,
+/// because that pair of surfaces has no exact intersection.
+///
+/// Likewise nothing may be left only if no part of the minuend's surface runs
+/// outside the subtrahend.
+///
+/// Stretches nearer to the other surface than the meshes are to the true
+/// shape don't count: a plug in a hole of its own radius overlaps it by the
+/// chord sag.
+pub(crate) fn difference_lost_the_cut(
+    result: &TriangleMesh,
+    mesh_a: &TriangleMesh,
+    mesh_b: &TriangleMesh,
+    segments: u32,
+) -> bool {
+    let empty = result.indices.is_empty();
+    let vol_a = mesh_signed_volume(mesh_a);
+    let untouched = result.indices.len() == mesh_a.indices.len()
+        && (mesh_signed_volume(result) - vol_a).abs() <= 1e-9 * vol_a.abs();
+    if !empty && !untouched {
+        return false;
+    }
+    let (Some((min_a, max_a)), Some((min_b, max_b))) = (mesh_aabb(mesh_a), mesh_aabb(mesh_b))
+    else {
+        return false;
+    };
+    let reach = |lo: [f64; 3], hi: [f64; 3]| {
+        (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt() * 0.5
+    };
+    let sag = 1.0 - (std::f64::consts::PI / f64::from(segments.max(3))).cos();
+    let skin = (1.5 * sag * reach(min_a, max_a).min(reach(min_b, max_b))).max(1e-3);
+    if empty {
+        return surface_runs(mesh_a, mesh_b, skin, false);
+    }
+    surface_runs(mesh_b, mesh_a, skin, true) || surface_runs(mesh_a, mesh_b, skin, true)
+}
+
+/// Does some stretch of `mesh`'s triangle edges run inside (or outside) the
+/// solid bounded by `other`, at least `skin` away from its surface?
+///
+/// The edges are taken apart where they pass through `other`, and the middle
+/// of each piece is tested. So a thin wall in the middle of a long edge is
+/// found, which looking at end points and mid points misses.
+fn surface_runs(mesh: &TriangleMesh, other: &TriangleMesh, skin: f64, inside: bool) -> bool {
+    let Some((lo, hi)) = mesh_aabb(other) else {
+        return false;
+    };
+    let point = |m: &TriangleMesh, i: u32| {
+        let v = &m.vertices[i as usize * 3..i as usize * 3 + 3];
+        Point3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]))
+    };
+    let tris: Vec<[Point3; 3]> = other
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|t| t.map(|i| point(other, i)))
+        .collect();
+    let index = MeshRayIndex::new(other);
+    // Along the axes and the diagonals: where faces of the two solids lie in
+    // one plane, a step along an axis can stay in that plane, where inside and
+    // outside are a matter of luck.
+    let around = |p: Point3| {
+        let steps = [-1.0, 0.0, 1.0];
+        steps.into_iter().flat_map(move |x| {
+            steps.into_iter().flat_map(move |y| {
+                steps.into_iter().map(move |z| {
+                    let d = Vec3::new(x, y, z);
+                    p + d * (skin / d.norm().max(1.0))
+                })
+            })
+        })
+    };
+    let clear = |p: Point3| around(p).all(|q| index.contains(&q) == inside);
+    let mut seen = std::collections::HashSet::new();
+    for t in mesh.indices.as_chunks::<3>().0 {
+        for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let (p, q) = (point(mesh, i), point(mesh, j));
+            let key = |v: Point3| [v.x, v.y, v.z].map(f64::to_bits);
+            let (kp, kq) = (key(p), key(q));
+            if kp == kq || !seen.insert((kp.min(kq), kp.max(kq))) {
+                continue;
+            }
+            let d = q - p;
+            let meets = (0..3).all(|k| {
+                let (a, b) = (coordinate(&p, k), coordinate(&q, k));
+                a.min(b) <= hi[k] && a.max(b) >= lo[k]
+            });
+            let mut cuts = vec![0.0, 1.0];
+            if meets {
+                cuts.extend(tris.iter().filter_map(|t| crossing(&p, &d, t)));
+            }
+            cuts.sort_by(f64::total_cmp);
+            let length = d.norm();
+            for w in cuts.windows(2) {
+                if (w[1] - w[0]) * length > skin && clear(p + d * (0.5 * (w[0] + w[1]))) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn coordinate(p: &Point3, k: usize) -> f64 {
+    [p.x, p.y, p.z][k]
+}
+
+/// Where along `p + t d`, `0 < t < 1`, the triangle is met.
+fn crossing(p: &Point3, d: &Vec3, [a, b, c]: &[Point3; 3]) -> Option<f64> {
+    for k in 0..3 {
+        let (s, e) = (coordinate(p, k), coordinate(&(*p + *d), k));
+        let v = [a, b, c].map(|v| coordinate(v, k));
+        if s.max(e) < v[0].min(v[1]).min(v[2]) || s.min(e) > v[0].max(v[1]).max(v[2]) {
+            return None;
+        }
+    }
+    let (u, v) = (*b - *a, *c - *a);
+    let h = d.cross(v);
+    let det = u.dot(h);
+    if det.abs() < 1e-14 {
+        return None;
+    }
+    let s = *p - *a;
+    let x = s.dot(h) / det;
+    let g = s.cross(u);
+    let y = d.dot(g) / det;
+    let t = v.dot(g) / det;
+    (x >= 0.0 && y >= 0.0 && x + y <= 1.0 && t > 0.0 && t < 1.0).then_some(t)
 }
 
 /// Slack on the union volume bound, as a fraction of `vol(A) + vol(B)`.

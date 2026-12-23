@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-cuts-across-fanned-faces",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Cuts across faces with many corners stay closed",
+  "summary": "Mesh cuts across a flat face with several corners in a row, or with a very long outline, could leave open edges and thousands of doubled slivers. They now come out closed.",
+  "features": ["boolean", "export"]
+}

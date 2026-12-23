@@ -13,6 +13,7 @@ import type {
   Vec2,
   PcbLayer,
   DerivedPart,
+  Footprint,
   Receipt,
   ReceiptStatus,
   Zone,
@@ -1117,12 +1118,45 @@ export async function tryExportFabFiles(pcb: Pcb): Promise<EcadProbe<FabFile[]>>
   }
 }
 
+/**
+ * `value` with every `Map` in it as a plain object. The kernel returns its hash
+ * maps as `Map`s, and JSON turns those into `{}`: the content is gone at the next
+ * kernel call or save.
+ */
+function mapsToObjects(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(mapsToObjects);
+  if (!value || typeof value !== "object") return value;
+  const entries = value instanceof Map ? [...value] : Object.entries(value);
+  return Object.fromEntries(entries.map(([k, v]) => [k, mapsToObjects(v)]));
+}
+
 /** Parse a KiCad .kicad_pcb file into a Pcb struct. */
 export async function parseKicadPcb(content: string): Promise<Pcb | null> {
   const wasm = await loadEcadWasm();
   if (!wasm) return null;
   try {
-    return wasm.parseKicadPcb(content) as Pcb;
+    return mapsToObjects(wasm.parseKicadPcb(content)) as Pcb;
+  } catch (e) {
+    console.warn("[ECAD] KiCad PCB parse failed:", e);
+    return null;
+  }
+}
+
+/** Like {@link parseKicadPcb}, with what the import couldn't keep. */
+export async function parseKicadPcbWithWarnings(
+  content: string,
+): Promise<{ pcb: Pcb; warnings: string[] } | null> {
+  const wasm = await loadEcadWasm();
+  if (!wasm) return null;
+  // Reached through a cast until the checked-in declarations are regenerated.
+  const parse = (wasm as unknown as Record<string, unknown>).parseKicadPcbWithWarnings;
+  if (typeof parse !== "function") {
+    const pcb = await parseKicadPcb(content);
+    const old = "this vcad kernel is too old to report import warnings; there may be some";
+    return pcb && { pcb, warnings: [old] };
+  }
+  try {
+    return mapsToObjects(parse(content)) as { pcb: Pcb; warnings: string[] };
   } catch (e) {
     console.warn("[ECAD] KiCad PCB parse failed:", e);
     return null;
@@ -1240,6 +1274,8 @@ export async function exportKicadPcb(pcb: Pcb): Promise<string | null> {
   try {
     return wasm.exportKicadPcb(JSON.stringify(pcb)) as string;
   } catch (e) {
+    // A refusal is about the board and names what to do. Only a crash isn't.
+    if (!(e instanceof WebAssembly.RuntimeError)) throw e;
     console.warn("[ECAD] KiCad PCB export failed:", e);
     return null;
   }
@@ -1264,7 +1300,7 @@ export async function exportKicadSch(sheet: SchematicSheet): Promise<string | nu
  * Export a linked KiCad 9 project bundle (`<name>.kicad_pro` / `.kicad_sch` /
  * `.kicad_pcb`) with footprint→symbol cross-probe paths. Returns
  * `[filename, contents]` pairs, or null if the ECAD WASM is unavailable or
- * predates the bundle export.
+ * predates the bundle export. A board that can't be exported throws the reason.
  */
 export async function exportKicadProject(
   sheet: SchematicSheet,
@@ -1284,6 +1320,8 @@ export async function exportKicadProject(
       name,
     ) as Array<[string, string]>;
   } catch (e) {
+    // A refusal is about the board and names what to do. Only a crash isn't.
+    if (!(e instanceof WebAssembly.RuntimeError)) throw e;
     console.warn("[ECAD] KiCad project export failed:", e);
     return null;
   }
@@ -1340,6 +1378,8 @@ export interface FootprintResolution {
   family: string | null;
   /** Human-readable explanation of what was generated or why it fell back. */
   note: string;
+  /** Number of the exposed middle pad, when the footprint has one. */
+  exposedPad?: string;
 }
 
 export interface SymbolDef {
@@ -1400,6 +1440,110 @@ export async function resolveFootprint(
   } catch (e) {
     console.warn("[ECAD] resolveFootprint failed:", e);
     return null;
+  }
+}
+
+/** Which way a stored board's y points, seen from the front. */
+export type BoardY = "up" | "down";
+
+/**
+ * Turn a whole board between y up and y down: every y becomes `about - y`. The
+ * board passed in is not changed. "unavailable" when the kernel is missing or
+ * too old to do this.
+ */
+export async function flipBoardY(pcb: Pcb, about: number): Promise<EcadProbe<Pcb>> {
+  const wasm = (await loadEcadWasm()) as {
+    ecadFlipBoardY?: (pcbJson: string, about: number) => string;
+  } | null;
+  if (typeof wasm?.ecadFlipBoardY !== "function") {
+    return {
+      ok: false,
+      reason: "unavailable",
+      message: "this vcad kernel is too old to turn a board between y up and y down; update vcad",
+    };
+  }
+  try {
+    return { ok: true, value: JSON.parse(wasm.ecadFlipBoardY(JSON.stringify(pcb), about)) as Pcb };
+  } catch (e) {
+    return { ok: false, reason: "error", message: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** Something to say about a part's pads. */
+export interface FootprintFault {
+  ref: string;
+  footprint: string;
+  /** A sentence: part, reason, way out. */
+  message: string;
+  /** They don't fit, nobody has compared them with the drawing yet, only a note, or checked against a sister part. */
+  kind: "wrong" | "unchecked" | "note" | "sister";
+  /** False: worth a note, but the part fits. */
+  blocks: boolean;
+}
+
+/**
+ * Check the built-in footprints on a board stored with `y`. "unavailable" when
+ * the kernel is missing or too old to do this.
+ */
+export async function footprintFaults(pcb: Pcb, y: BoardY): Promise<EcadProbe<FootprintFault[]>> {
+  const wasm = (await loadEcadWasm()) as {
+    ecadFootprintFaults?: (pcbJson: string, y: string) => string;
+  } | null;
+  if (typeof wasm?.ecadFootprintFaults !== "function") {
+    return {
+      ok: false,
+      reason: "unavailable",
+      message: "this vcad kernel is too old to check the built-in footprints; update vcad",
+    };
+  }
+  try {
+    const faults = JSON.parse(wasm.ecadFootprintFaults(JSON.stringify(pcb), y)) as FootprintFault[];
+    return { ok: true, value: faults };
+  } catch (e) {
+    return { ok: false, reason: "error", message: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** Where {@link placePart} puts a part. Omitted fields keep what it has. */
+export interface PartMove {
+  position?: Vec2;
+  rotation?: number;
+  /** true for the front, false for the back. */
+  front?: boolean;
+}
+
+export interface PlacedPart {
+  footprint: Footprint;
+  keepouts: NonNullable<Pcb["keepouts"]>;
+  /** "repaired": the part's flag and its pads were on different sides. */
+  change: "none" | "flipped" | "repaired";
+}
+
+/**
+ * Move a placed part, including to the other side: pads and drawings are
+ * mirrored and change layers as in KiCad. The board passed in is not changed.
+ * "unavailable" when the kernel is missing or too old to do this.
+ */
+export async function placePart(
+  pcb: Pcb,
+  ref: string,
+  move: PartMove,
+): Promise<EcadProbe<PlacedPart>> {
+  const wasm = await loadEcadWasm();
+  if (!wasm || typeof wasm.ecadPlacePart !== "function") {
+    return {
+      ok: false,
+      reason: "unavailable",
+      message: "this kernel build can't move a part to the other side",
+    };
+  }
+  try {
+    return {
+      ok: true,
+      value: wasm.ecadPlacePart(JSON.stringify(pcb), ref, JSON.stringify(move)) as PlacedPart,
+    };
+  } catch (e) {
+    return { ok: false, reason: "error", message: e instanceof Error ? e.message : String(e) };
   }
 }
 

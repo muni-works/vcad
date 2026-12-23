@@ -1,10 +1,19 @@
 import type { Example } from "./index";
 import type { Document } from "@vcad/ir";
 import type { PartInfo } from "@vcad/core";
+import { ellipseProfile, ellipsoidNodes } from "./ellipse";
 
 // V-Bot mascot - cute robot with chibi proportions
 // Z is UP (standard CAD convention)
 // Design: Big round head, small body, stubby limbs
+
+// The egg-shaped parts are lofts through ellipses (half axes in mm).
+const body = ellipsoidNodes(5, 69, [10, 9, 13], 48, 24);
+const leftEye = ellipsoidNodes(9, 93, [4.5, 4.5, 4.95], 32, 16);
+const rightEye = ellipsoidNodes(13, 109, [4.5, 4.5, 4.95], 32, 16);
+const leftCheek = ellipsoidNodes(33, 125, [2.16, 0.54, 1.26], 24, 12);
+const rightCheek = ellipsoidNodes(37, 137, [2.16, 0.54, 1.26], 24, 12);
+
 const document: Document = {
   version: "0.1",
   nodes: {
@@ -15,21 +24,21 @@ const document: Document = {
     "4": { id: 4, name: "Head", op: { type: "Translate", child: 3, offset: { x: 0, y: 0, z: 32 } } },
 
     // === BODY (smaller, pill-shaped) ===
-    "5": { id: 5, name: null, op: { type: "Sphere", radius: 10, segments: 24 } },
-    "6": { id: 6, name: null, op: { type: "Scale", child: 5, factor: { x: 1, y: 0.9, z: 1.3 } } },
+    ...body.nodes,
+    "6": { id: 6, name: null, op: { type: "Scale", child: 5, factor: { x: 1, y: 1, z: 1 } } },
     "7": { id: 7, name: null, op: { type: "Rotate", child: 6, angles: { x: 0, y: 0, z: 0 } } },
     "8": { id: 8, name: "Body", op: { type: "Translate", child: 7, offset: { x: 0, y: 0, z: 12 } } },
 
     // === EYES (big, cute, slightly apart) ===
     // Left eye white
-    "9": { id: 9, name: null, op: { type: "Sphere", radius: 4.5, segments: 20 } },
-    "10": { id: 10, name: null, op: { type: "Scale", child: 9, factor: { x: 1, y: 1, z: 1.1 } } },
+    ...leftEye.nodes,
+    "10": { id: 10, name: null, op: { type: "Scale", child: 9, factor: { x: 1, y: 1, z: 1 } } },
     "11": { id: 11, name: null, op: { type: "Rotate", child: 10, angles: { x: 0, y: 0, z: 0 } } },
     "12": { id: 12, name: "Left Eye", op: { type: "Translate", child: 11, offset: { x: -5, y: 11, z: 34 } } },
 
     // Right eye white
-    "13": { id: 13, name: null, op: { type: "Sphere", radius: 4.5, segments: 20 } },
-    "14": { id: 14, name: null, op: { type: "Scale", child: 13, factor: { x: 1, y: 1, z: 1.1 } } },
+    ...rightEye.nodes,
+    "14": { id: 14, name: null, op: { type: "Scale", child: 13, factor: { x: 1, y: 1, z: 1 } } },
     "15": { id: 15, name: null, op: { type: "Rotate", child: 14, angles: { x: 0, y: 0, z: 0 } } },
     "16": { id: 16, name: "Right Eye", op: { type: "Translate", child: 15, offset: { x: 5, y: 11, z: 34 } } },
 
@@ -46,13 +55,13 @@ const document: Document = {
     "24": { id: 24, name: "Right Pupil", op: { type: "Translate", child: 23, offset: { x: 5, y: 14.5, z: 35 } } },
 
     // === CHEEKS (rosy blush - small flat ovals on face) ===
-    "33": { id: 33, name: null, op: { type: "Sphere", radius: 1.8, segments: 12 } },
-    "34": { id: 34, name: null, op: { type: "Scale", child: 33, factor: { x: 1.2, y: 0.3, z: 0.7 } } },
+    ...leftCheek.nodes,
+    "34": { id: 34, name: null, op: { type: "Scale", child: 33, factor: { x: 1, y: 1, z: 1 } } },
     "35": { id: 35, name: null, op: { type: "Rotate", child: 34, angles: { x: 0, y: 0, z: 0 } } },
     "36": { id: 36, name: "Left Cheek", op: { type: "Translate", child: 35, offset: { x: -9, y: 13, z: 30 } } },
 
-    "37": { id: 37, name: null, op: { type: "Sphere", radius: 1.8, segments: 12 } },
-    "38": { id: 38, name: null, op: { type: "Scale", child: 37, factor: { x: 1.2, y: 0.3, z: 0.7 } } },
+    ...rightCheek.nodes,
+    "38": { id: 38, name: null, op: { type: "Scale", child: 37, factor: { x: 1, y: 1, z: 1 } } },
     "39": { id: 39, name: null, op: { type: "Rotate", child: 38, angles: { x: 0, y: 0, z: 0 } } },
     "40": { id: 40, name: "Right Cheek", op: { type: "Translate", child: 39, offset: { x: 9, y: 13, z: 30 } } },
 
@@ -82,14 +91,36 @@ const document: Document = {
     "55": { id: 55, name: null, op: { type: "Rotate", child: 54, angles: { x: 0, y: 0, z: 0 } } },
     "56": { id: 56, name: "Right Hand", op: { type: "Translate", child: 55, offset: { x: 13, y: 0, z: 12 } } },
 
-    // === FEET (stubby cylinders) ===
-    "57": { id: 57, name: null, op: { type: "Cylinder", radius: 4, height: 3, segments: 16 } },
-    "58": { id: 58, name: null, op: { type: "Scale", child: 57, factor: { x: 1, y: 1.2, z: 1 } } },
+    // === FEET (stubby ovals) ===
+    "149": {
+      id: 149,
+      name: null,
+      op: {
+        type: "Sketch2D",
+        origin: { x: 0, y: 0, z: 0 },
+        x_dir: { x: 1, y: 0, z: 0 },
+        y_dir: { x: 0, y: 1, z: 0 },
+        segments: ellipseProfile(4, 4.8, 48),
+      },
+    },
+    "57": { id: 57, name: null, op: { type: "Extrude", sketch: 149, direction: { x: 0, y: 0, z: 3 } } },
+    "58": { id: 58, name: null, op: { type: "Scale", child: 57, factor: { x: 1, y: 1, z: 1 } } },
     "59": { id: 59, name: null, op: { type: "Rotate", child: 58, angles: { x: 0, y: 0, z: 0 } } },
     "60": { id: 60, name: "Left Foot", op: { type: "Translate", child: 59, offset: { x: -5, y: 0, z: 0 } } },
 
-    "61": { id: 61, name: null, op: { type: "Cylinder", radius: 4, height: 3, segments: 16 } },
-    "62": { id: 62, name: null, op: { type: "Scale", child: 61, factor: { x: 1, y: 1.2, z: 1 } } },
+    "150": {
+      id: 150,
+      name: null,
+      op: {
+        type: "Sketch2D",
+        origin: { x: 0, y: 0, z: 0 },
+        x_dir: { x: 1, y: 0, z: 0 },
+        y_dir: { x: 0, y: 1, z: 0 },
+        segments: ellipseProfile(4, 4.8, 48),
+      },
+    },
+    "61": { id: 61, name: null, op: { type: "Extrude", sketch: 150, direction: { x: 0, y: 0, z: 3 } } },
+    "62": { id: 62, name: null, op: { type: "Scale", child: 61, factor: { x: 1, y: 1, z: 1 } } },
     "63": { id: 63, name: null, op: { type: "Rotate", child: 62, angles: { x: 0, y: 0, z: 0 } } },
     "64": { id: 64, name: "Right Foot", op: { type: "Translate", child: 63, offset: { x: 5, y: 0, z: 0 } } },
 
@@ -184,19 +215,19 @@ const document: Document = {
 
 const parts: PartInfo[] = [
   { id: "part-1", name: "Head", kind: "sphere", primitiveNodeId: 1, scaleNodeId: 2, rotateNodeId: 3, translateNodeId: 4 },
-  { id: "part-2", name: "Body", kind: "sphere", primitiveNodeId: 5, scaleNodeId: 6, rotateNodeId: 7, translateNodeId: 8 },
-  { id: "part-3", name: "Left Eye", kind: "sphere", primitiveNodeId: 9, scaleNodeId: 10, rotateNodeId: 11, translateNodeId: 12 },
-  { id: "part-4", name: "Right Eye", kind: "sphere", primitiveNodeId: 13, scaleNodeId: 14, rotateNodeId: 15, translateNodeId: 16 },
+  { id: "part-2", name: "Body", kind: "loft", sketchNodeIds: body.sketchIds, loftNodeId: 5, scaleNodeId: 6, rotateNodeId: 7, translateNodeId: 8 },
+  { id: "part-3", name: "Left Eye", kind: "loft", sketchNodeIds: leftEye.sketchIds, loftNodeId: 9, scaleNodeId: 10, rotateNodeId: 11, translateNodeId: 12 },
+  { id: "part-4", name: "Right Eye", kind: "loft", sketchNodeIds: rightEye.sketchIds, loftNodeId: 13, scaleNodeId: 14, rotateNodeId: 15, translateNodeId: 16 },
   { id: "part-5", name: "Left Pupil", kind: "sphere", primitiveNodeId: 17, scaleNodeId: 18, rotateNodeId: 19, translateNodeId: 20 },
   { id: "part-6", name: "Right Pupil", kind: "sphere", primitiveNodeId: 21, scaleNodeId: 22, rotateNodeId: 23, translateNodeId: 24 },
-  { id: "part-7", name: "Left Cheek", kind: "sphere", primitiveNodeId: 33, scaleNodeId: 34, rotateNodeId: 35, translateNodeId: 36 },
-  { id: "part-8", name: "Right Cheek", kind: "sphere", primitiveNodeId: 37, scaleNodeId: 38, rotateNodeId: 39, translateNodeId: 40 },
+  { id: "part-7", name: "Left Cheek", kind: "loft", sketchNodeIds: leftCheek.sketchIds, loftNodeId: 33, scaleNodeId: 34, rotateNodeId: 35, translateNodeId: 36 },
+  { id: "part-8", name: "Right Cheek", kind: "loft", sketchNodeIds: rightCheek.sketchIds, loftNodeId: 37, scaleNodeId: 38, rotateNodeId: 39, translateNodeId: 40 },
   { id: "part-9", name: "Antenna Stem", kind: "cylinder", primitiveNodeId: 41, scaleNodeId: 42, rotateNodeId: 43, translateNodeId: 44 },
   { id: "part-10", name: "Antenna Tip", kind: "sphere", primitiveNodeId: 45, scaleNodeId: 46, rotateNodeId: 47, translateNodeId: 48 },
   { id: "part-11", name: "Left Hand", kind: "sphere", primitiveNodeId: 49, scaleNodeId: 50, rotateNodeId: 51, translateNodeId: 52 },
   { id: "part-12", name: "Right Hand", kind: "sphere", primitiveNodeId: 53, scaleNodeId: 54, rotateNodeId: 55, translateNodeId: 56 },
-  { id: "part-13", name: "Left Foot", kind: "cylinder", primitiveNodeId: 57, scaleNodeId: 58, rotateNodeId: 59, translateNodeId: 60 },
-  { id: "part-14", name: "Right Foot", kind: "cylinder", primitiveNodeId: 61, scaleNodeId: 62, rotateNodeId: 63, translateNodeId: 64 },
+  { id: "part-13", name: "Left Foot", kind: "extrude", sketchNodeId: 149, extrudeNodeId: 57, scaleNodeId: 58, rotateNodeId: 59, translateNodeId: 60 },
+  { id: "part-14", name: "Right Foot", kind: "extrude", sketchNodeId: 150, extrudeNodeId: 61, scaleNodeId: 62, rotateNodeId: 63, translateNodeId: 64 },
   { id: "part-15", name: "Belly Button", kind: "sphere", primitiveNodeId: 65, scaleNodeId: 66, rotateNodeId: 67, translateNodeId: 68 },
 ];
 
@@ -207,7 +238,7 @@ export const mascotExample: Example = {
     document,
     parts,
     consumedParts: {},
-    nextNodeId: 69,
+    nextNodeId: 151,
     nextPartNum: 16,
   },
 };

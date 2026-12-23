@@ -185,7 +185,7 @@ pub fn load(spec_path: &Path, factor: f64) -> Result<Vec<PosedPart>, String> {
         let xf = crate::transform3d_to_kernel(&inst.transform3d(factor));
         for solid in &geometry[&inst.part] {
             posed.push(PosedPart {
-                solid: solid.apply_transform(&xf),
+                solid: solid.place(&xf),
                 name: Some(inst.name.clone()),
             });
         }

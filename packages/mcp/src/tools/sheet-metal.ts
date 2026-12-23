@@ -33,14 +33,15 @@ import { behavior, type ToolDef } from "./tool-def.js";
 
 function renderedOf(engine: Engine, doc: Document): SheetMetalRendered {
   const scene = engine.evaluate(doc);
-  for (const part of scene.parts) {
-    if (part.sheetMetal) return part.sheetMetal as SheetMetalRendered;
-  }
   // Surface the real evaluation failure (e.g. a custom radius rejected by a
-  // fixed-tooling shop profile) instead of a generic "no sheet-metal part".
+  // fixed-tooling shop profile) before looking for a part: the first one found
+  // would be the part after the one that failed.
   const failure = scene.failures?.[0];
   if (failure) {
     throw new Error(failure.error);
+  }
+  for (const part of scene.parts) {
+    if (part.sheetMetal) return part.sheetMetal as SheetMetalRendered;
   }
   throw new Error(
     "document has no sheet-metal part (evaluation produced no sheetMetal bundle)",
@@ -430,25 +431,21 @@ export function sheetMetalNest(
     const qty = Math.max(1, Math.floor(Number(p.quantity ?? 1)));
     if (p.document_id) {
       const doc = getSession(String(p.document_id));
-      const scene = engine.evaluate(doc);
-      let footprint: SheetMetalPartFootprint | null = null;
-      for (const part of scene.parts) {
-        if (part.sheetMetal) {
-          const r = part.sheetMetal as SheetMetalRendered;
-          const [minX, minY, maxX, maxY] = r.flatPattern.bbox;
-          footprint = {
-            name: p.name ?? p.document_id,
-            width_mm: Math.abs(maxX - minX),
-            height_mm: Math.abs(maxY - minY),
-            quantity: qty,
-          };
-          break;
-        }
+      let r: SheetMetalRendered;
+      try {
+        r = renderedOf(engine, doc);
+      } catch (e) {
+        throw new Error(
+          `parts[${i}]: document_id "${p.document_id}": ${e instanceof Error ? e.message : String(e)}`,
+        );
       }
-      if (!footprint) {
-        throw new Error(`parts[${i}]: document_id "${p.document_id}" has no sheet-metal part`);
-      }
-      return footprint;
+      const [minX, minY, maxX, maxY] = r.flatPattern.bbox;
+      return {
+        name: p.name ?? p.document_id,
+        width_mm: Math.abs(maxX - minX),
+        height_mm: Math.abs(maxY - minY),
+        quantity: qty,
+      };
     }
     if (typeof p.width_mm !== "number" || typeof p.height_mm !== "number") {
       throw new Error(

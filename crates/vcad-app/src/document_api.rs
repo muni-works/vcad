@@ -676,7 +676,7 @@ impl DocumentApi {
         let part = state.parts.iter().find(|p| p.id() == stable_id)?;
         let mut cache = HashMap::new();
         Some(
-            vcad_eval::evaluate::evaluate_node(
+            vcad_eval::checked::evaluate_node(
                 part.root_node_id(),
                 &state.document.nodes,
                 &mut cache,

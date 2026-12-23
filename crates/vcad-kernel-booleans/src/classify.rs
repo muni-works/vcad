@@ -93,6 +93,81 @@ fn nearest_point_on_segment_2d(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: 
     (x1 + t * dx, y1 + t * dy)
 }
 
+/// Even-odd test of a point against a simple polygon.
+fn in_polygon_2d(x: f64, y: f64, polygon: &[(f64, f64)]) -> bool {
+    let n = polygon.len();
+    (0..n)
+        .filter(|&i| {
+            let (a, b) = (polygon[i], polygon[(i + 1) % n]);
+            (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0)
+        })
+        .count()
+        % 2
+        == 1
+}
+
+/// A point inside a simple polygon of any shape, well clear of its edges:
+/// from the middle of each edge, halfway to whatever lies straight across.
+fn interior_point_2d(polygon: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let n = polygon.len();
+    let edge = |i: usize| (polygon[i], polygon[(i + 1) % n]);
+    let area: f64 = (0..n)
+        .map(|i| {
+            let (a, b) = edge(i);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    let mut best: Option<(f64, (f64, f64))> = None;
+    for i in 0..n {
+        let (a, b) = edge(i);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = dx.hypot(dy);
+        if len < 1e-12 {
+            continue;
+        }
+        let (mx, my) = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let (nx, ny) = (-dy / len * area.signum(), dx / len * area.signum());
+        let across = (0..n)
+            .filter(|&k| k != i)
+            .filter_map(|k| {
+                let (c, d) = edge(k);
+                let (ex, ey) = (d.0 - c.0, d.1 - c.1);
+                let det = nx * ey - ny * ex;
+                if det.abs() < 1e-12 {
+                    return None;
+                }
+                let t = ((c.0 - mx) * ey - (c.1 - my) * ex) / det;
+                let s = ((c.0 - mx) * ny - (c.1 - my) * nx) / det;
+                (t > 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&s)).then_some(t)
+            })
+            .fold(f64::INFINITY, f64::min);
+        if !across.is_finite() {
+            continue;
+        }
+        let (x, y) = (mx + nx * 0.5 * across, my + ny * 0.5 * across);
+        let clear = (0..n)
+            .map(|k| {
+                let (c, d) = edge(k);
+                point_to_segment_dist_2d(x, y, c.0, c.1, d.0, d.1)
+            })
+            .fold(f64::INFINITY, f64::min);
+        if in_polygon_2d(x, y, polygon) && best.is_none_or(|(c, _)| clear > c) {
+            best = Some((clear, (x, y)));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// The normal of a planar outline, from all its corners: the first three can
+/// lie in line.
+fn outline_normal(vertices: &[Point3]) -> Vec3 {
+    let origin = vertices[0];
+    vertices
+        .windows(2)
+        .map(|w| (w[0] - origin).cross(w[1] - origin))
+        .fold(Vec3::zeros(), |sum, n| sum + n)
+}
+
 /// Compute a sample point in the interior of a face.
 ///
 /// Returns a 3D point that lies on the face's surface, inside its boundary
@@ -263,10 +338,8 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
             // Build 2D coordinate system from the plane
             let v0 = vertices[0];
             let v1 = vertices[1];
-            let v2 = vertices[2];
             let e1 = v1 - v0;
-            let e2 = v2 - v0;
-            let normal = e1.cross(e2);
+            let normal = outline_normal(&vertices);
             let normal_len = normal.norm();
 
             if normal_len > 1e-12 {
@@ -471,10 +544,8 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
         // Build 2D coordinate system from the plane
         let v0 = vertices[0];
         let v1 = vertices[1];
-        let v2 = vertices[2];
         let e1 = v1 - v0;
-        let e2 = v2 - v0;
-        let normal = e1.cross(e2);
+        let normal = outline_normal(&vertices);
         let normal_len = normal.norm();
 
         if normal_len > 1e-12 {
@@ -499,7 +570,7 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
             // Try candidate points: edge midpoints moved slightly toward centroid
             // This ensures the sample is inside the face, not on its boundary
             // Pick the one farthest from all polygon edges
-            let mut best_point: Option<Point3> = None;
+            let mut best_point: Option<(Point3, (f64, f64))> = None;
             let mut best_dist = 0.0f64;
 
             for i in 0..vertices.len() {
@@ -536,11 +607,20 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
                     best_dist = min_dist;
                     // Convert back to 3D
                     let candidate_3d = v0 + candidate_2d.0 * u_axis + candidate_2d.1 * v_axis;
-                    best_point = Some(candidate_3d);
+                    best_point = Some((candidate_3d, candidate_2d));
                 }
             }
 
-            if let Some(pt) = best_point {
+            // Farthest from every edge can still be outside: a crescent's
+            // candidates all lean towards the middle of its circle.
+            if let Some((_, (x, y))) =
+                best_point.filter(|(_, (x, y))| !in_polygon_2d(*x, *y, &verts_2d))
+            {
+                let (x, y) = interior_point_2d(&verts_2d).unwrap_or((x, y));
+                best_point = Some((v0 + x * u_axis + y * v_axis, (x, y)));
+            }
+
+            if let Some((pt, _)) = best_point {
                 // Snap small values
                 let snap = |v: f64| if v.abs() < 1e-9 { 0.0 } else { v };
                 return Point3::new(snap(pt.x), snap(pt.y), snap(pt.z));

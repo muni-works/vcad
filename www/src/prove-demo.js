@@ -1,6 +1,5 @@
 // /prove — break the part. A real kernel part with one slider; the check
-// catches you thinning the wall past the DFM rule, and export stays blocked
-// until you fix it. The wireframe and the true mass come from the kernel.
+// catches you thinning the wall past the DFM rule. The wireframe and the true mass come from the kernel.
 
 import { loadKernel, extractEdges, meshBounds, drawWireframe } from "./wireframe.js";
 import { attachGate } from "./kernel-loader.js";
@@ -30,12 +29,11 @@ function init() {
       : `<p><span>mass · 6061-t6</span><span style="color:var(--t2)">${massG.toFixed(1)} g</span></p>`;
     checksEl.innerHTML =
       `<p><span>min_wall ≥ ${MIN_WALL} mm · cnc-3axis</span><span class="${okWall ? "pass" : "fail"}">${okWall ? "✓" : "✗ " + w.toFixed(1)}</span></p>` +
-      `<p><span>clearance ≥ 2.0 mm</span><span class="pass">✓</span></p>` +
       massRow;
     verdictEl.style.color = okWall ? "var(--green)" : "var(--orange)";
     verdictEl.textContent = okWall
-      ? "✓ provable · export unlocked"
-      : `export blocked · fix: thicken wall to ${MIN_WALL} →`;
+      ? "✓ wall is thick enough"
+      : `too thin · fix: thicken wall to ${MIN_WALL} →`;
     draw(okWall);
   }
 

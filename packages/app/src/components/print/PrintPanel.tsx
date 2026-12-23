@@ -7,7 +7,8 @@ import { Export } from "@phosphor-icons/react/dist/ssr/Export";
 import { Spinner } from "@phosphor-icons/react/dist/ssr/Spinner";
 import { useSlicerStore, formatDuration, type SliceResult } from "@/stores/slicer-store";
 import { usePrinterStore, type PrinterStatus as PrinterStatusData } from "@/stores/printer-store";
-import { useEngineStore } from "@vcad/core";
+import { useDocumentStore, useEngineStore } from "@vcad/core";
+import { refuseMissingParts, type EvaluatedScene } from "@vcad/engine";
 import { useNotificationStore } from "@/stores/notification-store";
 import { SlicerSettings } from "./SlicerSettings";
 import { PrinterSelect } from "./PrinterSelect";
@@ -26,8 +27,10 @@ import {
 
 type Tab = "settings" | "preview" | "printer";
 
-/** Collect all mesh data from scene parts into flat vertex/index arrays. */
-function collectMeshData(scene: { parts: Array<{ mesh: { positions: Float32Array; indices: Uint32Array } }> }) {
+/** Collect all mesh data from scene parts into flat vertex/index arrays.
+ * Throws if a part of the model failed to build: the print would lack it. */
+function collectMeshData(scene: EvaluatedScene) {
+  refuseMissingParts(scene, useDocumentStore.getState().document);
   const allVertices: number[] = [];
   const allIndices: number[] = [];
 
@@ -182,7 +185,7 @@ export function PrintPanel() {
       addToast("3MF exported", "success");
     } catch (err) {
       console.error("3MF export failed:", err);
-      addToast("3MF export failed", "error");
+      addToast(err instanceof Error ? err.message : "3MF export failed", "error");
     }
   }, [scene, slicerSettings, printTemp, bedTemp, addToast]);
 

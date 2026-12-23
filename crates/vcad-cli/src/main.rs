@@ -1481,6 +1481,7 @@ fn export_file(
             .pcb
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("{} has no board (EcadBoard)", input.display()))?;
+        refuse_mcp_board(input, pcb)?;
         fs::write(
             output,
             stamp_board(&vcad_ecad_symbols::write_kicad_pcb_for_project(pcb)),
@@ -1864,6 +1865,7 @@ fn route_file(
         .pcb
         .clone()
         .ok_or_else(|| anyhow::anyhow!("{} has no board (EcadBoard)", input.display()))?;
+    refuse_mcp_board(input, &pcb)?;
     // the copper the source itself lays is never deleted, moved, shortened or
     // resized below: the clean-up reports what it objects to instead
     vcad_ecad_pcb::input_copper::mark_input(&mut pcb);
@@ -2069,6 +2071,7 @@ fn route_file(
                 no_vias: true,
                 no_pour: false,
                 no_components: false,
+                part: None,
             });
         }
     }
@@ -3027,18 +3030,29 @@ fn run_dfm_ruleset(
 /// check runs in all six axis-down candidates and reports which ones are
 /// support-free. It only warns; supports are sometimes the plan.
 fn warn_floating_floors(vertices: &[f32], indices: &[u32]) {
-    // The support scan below is O(floors × triangles) per orientation. Past
-    // this size it costs minutes (a 108-plate sheet-metal robot: ~780k
+    if let Some(message) = floating_floor_message(vertices, indices) {
+        eprintln!("{message}");
+    }
+}
+
+/// What [`warn_floating_floors`] prints, or `None` for a part that is
+/// support-free every way up.
+fn floating_floor_message(vertices: &[f32], indices: &[u32]) -> Option<String> {
+    // The support scan below is O(floors × triangles) per orientation. On a
+    // big mesh it costs minutes (a 108-plate sheet-metal robot: ~780k
     // triangles, ~10 min) for a 3D-printing hint that rarely applies to a
     // mesh that large. Say so and skip, rather than stall the export.
     const MAX_TRIANGLES: usize = 200_000;
+    // The triangle count alone does not bound the wait: 75k triangles, many
+    // of them flat, took half a minute. So count the pairs to compare first.
+    // The count is quick, and the order of the triangles does not change it.
+    const MAX_PAIRS: usize = 2_000_000_000;
     let tri_count = indices.len() / 3;
     if tri_count > MAX_TRIANGLES {
-        eprintln!(
+        return Some(format!(
             "note[floating_floor]: print-orientation check skipped ({tri_count} triangles > \
              {MAX_TRIANGLES}); check the part you intend to print on its own"
-        );
-        return;
+        ));
     }
     // (label, index of the "up" coordinate, sign) — "down" = -sign axis.
     const ORIENTS: [(&str, usize, f64); 6] = [
@@ -3051,20 +3065,29 @@ fn warn_floating_floors(vertices: &[f32], indices: &[u32]) {
     ];
     // Below this, hanging floors are bridge-scale slivers, not shelves.
     const MIN_AREA_MM2: f64 = 3.0;
+    let scans = ORIENTS.map(|(_, up, sign)| floor_candidates(vertices, indices, up, sign));
+    let pairs: usize = scans.iter().map(|(t, floors)| t.len() * floors.len()).sum();
+    if pairs > MAX_PAIRS {
+        return Some(format!(
+            "note[floating_floor]: print-orientation check skipped (it would take too long: \
+             {tri_count} triangles, many of them flat); if you intend to print this part, \
+             check in your slicer where it needs supports"
+        ));
+    }
     let mut clean: Vec<&str> = Vec::new();
     let mut counts: Vec<(&str, f64)> = Vec::new();
-    for (label, up, sign) in ORIENTS {
-        let a = floating_floor_area(vertices, indices, up, sign);
+    for ((label, ..), (tris, floors)) in ORIENTS.into_iter().zip(&scans) {
+        let a = floating_floor_area(tris, floors);
         if a < MIN_AREA_MM2 {
             clean.push(label);
         }
         counts.push((label, a));
     }
     if clean.len() == ORIENTS.len() {
-        return; // clean every way up: nothing to say
+        return None; // clean every way up: nothing to say
     }
-    if clean.is_empty() {
-        eprintln!(
+    Some(if clean.is_empty() {
+        format!(
             "warning[floating_floor]: no support-free print orientation — \
              every axis-down choice leaves downward faces starting in \
              mid-air ({}). Re-orient a feature to a face, or plan supports.",
@@ -3073,9 +3096,9 @@ fn warn_floating_floors(vertices: &[f32], indices: &[u32]) {
                 .map(|(l, a)| format!("{l}: {a:.0} mm2"))
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
+        )
     } else {
-        eprintln!(
+        format!(
             "note[floating_floor]: support-free print orientation(s): {}. \
              Other orientations have floating floors ({}).",
             clean.join(", "),
@@ -3085,17 +3108,21 @@ fn warn_floating_floors(vertices: &[f32], indices: &[u32]) {
                 .map(|(l, a)| format!("{l}: {a:.0} mm2"))
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
-    }
+        )
+    })
 }
 
-/// Total mid-air floor AREA (mm²) with `axes[up]`·`sign` as world up.
-///
-/// Area, not count: seam tessellation leaves sub-nozzle sliver ledges
-/// (measured: a 0.18 mm annulus where a sphere hands off to a bore — 21
-/// facets, bridges trivially). A latch shelf that actually fails is
-/// hundreds of mm². The rule's threshold separates them.
-fn floating_floor_area(vertices: &[f32], indices: &[u32], up: usize, sign: f64) -> f64 {
+/// One triangle, its corners turned so that world up is +Z.
+type TurnedTriangle = ([f64; 3], [f64; 3], [f64; 3]);
+
+/// The mesh with `axes[up]`·`sign` as world up, and the centre and area (mm²)
+/// of each near-horizontal face above first-layer height.
+fn floor_candidates(
+    vertices: &[f32],
+    indices: &[u32],
+    up: usize,
+    sign: f64,
+) -> (Vec<TurnedTriangle>, Vec<([f64; 3], f64)>) {
     let v = |k: u32| {
         let i = (k as usize) * 3;
         let p = [
@@ -3113,7 +3140,7 @@ fn floating_floor_area(vertices: &[f32], indices: &[u32], up: usize, sign: f64) 
         [a, b, sign * p[up]]
     };
     let mut zmin = f64::INFINITY;
-    let mut tris: Vec<([f64; 3], [f64; 3], [f64; 3])> = Vec::new();
+    let mut tris: Vec<TurnedTriangle> = Vec::new();
     let mut floors: Vec<([f64; 3], f64)> = Vec::new();
     for t in indices.as_chunks::<3>().0 {
         let (a, b, c) = (v(t[0]), v(t[1]), v(t[2]));
@@ -3149,11 +3176,21 @@ fn floating_floor_area(vertices: &[f32], indices: &[u32], up: usize, sign: f64) 
             floors.push((mid, l * 0.5));
         }
     }
+    (tris, floors)
+}
+
+/// Total mid-air floor AREA (mm²) among the `floors` of [`floor_candidates`].
+///
+/// Area, not count: seam tessellation leaves sub-nozzle sliver ledges
+/// (measured: a 0.18 mm annulus where a sphere hands off to a bore — 21
+/// facets, bridges trivially). A latch shelf that actually fails is
+/// hundreds of mm². The rule's threshold separates them.
+fn floating_floor_area(tris: &[TurnedTriangle], floors: &[([f64; 3], f64)]) -> f64 {
     let mut hanging = 0.0f64;
-    for (mid, area) in &floors {
+    for (mid, area) in floors {
         let mut support_below = false;
         let mut solid_below = false;
-        for (a, b, c) in &tris {
+        for (a, b, c) in tris {
             let xmin = a[0].min(b[0]).min(c[0]) - 1e-6;
             let xmax = a[0].max(b[0]).max(c[0]) + 1e-6;
             let ymin = a[1].min(b[1]).min(c[1]) - 1e-6;
@@ -3237,6 +3274,7 @@ fn write_glb(doc: &vcad_ir::Document, output: &PathBuf) -> Result<usize> {
     use vcad_kernel_export::{build_glb, GlbMeshSpec, GlbSpec};
 
     let scene = crate::app::evaluate_scene(doc)?;
+    vcad_eval::checked::refuse_uneven_scale(doc, &scene).map_err(anyhow::Error::msg)?;
 
     let mut f32_data: Vec<f32> = Vec::new();
     let mut u32_data: Vec<u32> = Vec::new();
@@ -3365,7 +3403,7 @@ fn write_step_strict(
     // Evaluate the document through the kernel: booleans, transforms,
     // fillets, sweeps etc. all preserve BRep, so the result serializes to
     // AP214 with true analytic faces.
-    let roots = vcad_eval::evaluate_root_solids(doc)
+    let roots = vcad_eval::checked::evaluate_root_solids(doc)
         .map_err(|e| anyhow::anyhow!("failed to evaluate document: {e}"))?;
 
     if roots.is_empty() {
@@ -3636,6 +3674,16 @@ fn load_vcad_document(file: &PathBuf) -> Result<vcad_ir::Document> {
         vcad_eval::resolve_mesh_paths(&mut doc, dir);
     }
     Ok(doc)
+}
+
+/// Every KiCad file the CLI writes is y down; a board from the MCP server isn't.
+fn refuse_mcp_board(input: &std::path::Path, pcb: &vcad_ir::ecad::Pcb) -> Result<()> {
+    let file: Option<serde_json::Value> = std::fs::read(input)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let stored = file.as_ref().and_then(|f| f.pointer("/pcb"));
+    vcad_ir::board_frame::refuse_for_kicad(pcb, stored)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", input.display()))
 }
 
 fn load_vcad_document_raw(file: &PathBuf) -> Result<vcad_ir::Document> {
@@ -5122,6 +5170,65 @@ mod route_pour_tests {
         }
     }
 
+    #[test]
+    fn boards_from_the_mcp_server_are_not_written_as_kicad_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("b.vcad");
+        let output = dir.path().join("b.kicad_pcb");
+        let mut doc = vcad_ir::Document::new();
+        doc.pcb = Some(board());
+        let plain = serde_json::to_value(&doc).unwrap();
+        let mut recorded = plain.clone();
+        recorded["pcb"]["record"] = serde_json::json!({ "origin": "vcad", "y": "up" });
+
+        std::fs::write(&input, recorded.to_string()).unwrap();
+        let export = export_file(&input, &output, false, &[]).unwrap_err();
+        let route = route_file(
+            &input,
+            &output,
+            None,
+            &[],
+            false,
+            false,
+            None,
+            true,
+            0.1,
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap_err();
+        for e in [export, route] {
+            assert!(e.to_string().contains("export_kicad"), "{e}");
+        }
+        let fab = crate::fabprep::run(&crate::fabprep::FabPrepArgs {
+            input: {
+                let board = dir.path().join("b.pcb.json");
+                std::fs::write(&board, recorded["pcb"].to_string()).unwrap();
+                board
+            },
+            output: dir.path().join("fab"),
+            calibrate_rules: false,
+            skip_routing: true,
+            skip_prune: true,
+            max_rounds: 0,
+            budget: 1,
+            max_cluster: 1,
+            report_only: false,
+            skip_svg: true,
+            accept: vec![],
+            allow_incomplete: true,
+            allow_blind_vias: false,
+        });
+        assert!(fab.unwrap_err().to_string().contains("export_kicad"));
+        assert!(!output.exists() && !dir.path().join("fab").exists());
+
+        std::fs::write(&input, plain.to_string()).unwrap();
+        export_file(&input, &output, false, &[]).unwrap();
+        assert!(output.exists());
+    }
+
     /// The build stamp is one KiCad board property, and changes nothing else
     /// about the board.
     #[test]
@@ -5788,6 +5895,7 @@ mod tests {
             no_vias: true,
             no_pour: false,
             no_components: false,
+            part: None,
         });
         let mut doc = Document::new();
         doc.pcb = Some(src.clone());
@@ -5866,6 +5974,32 @@ mod tests {
             u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize,
             bytes.len()
         );
+    }
+
+    /// Every file the CLI writes stops on an unevenly scaled ball, even next
+    /// to a good part, and leaves nothing behind.
+    #[test]
+    fn exports_refuse_an_unevenly_scaled_ball() {
+        let dir = std::env::temp_dir().join(format!("vcad-cli-uneven-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (scale, ok) in [("1 1 2", false), ("2 2 2", true)] {
+            let input = dir.join("in.loon");
+            let src = format!(
+                "[root [cube 5 5 5] \"steel\"]\n[root [scale {scale} [sphere 10]] \"steel\"]"
+            );
+            std::fs::write(&input, src).unwrap();
+            for ext in ["stl", "glb", "step"] {
+                let out = dir.join(format!("out.{ext}"));
+                let r = super::export_file(&input, &out, false, &[]);
+                assert_eq!(r.is_ok(), ok, "{ext} {scale}: {r:?}");
+                assert_eq!(out.exists(), ok, "{ext} {scale}");
+                if let Err(e) = r {
+                    let e = format!("{e:#}");
+                    assert!(e.contains("can't be scaled like this"), "{ext}: {e}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -6648,4 +6782,48 @@ fn dedupe_copper(pcb: &mut vcad_ir::ecad::Pcb) -> Vec<vcad_ecad_pcb::input_coppe
     pcb.vias
         .retain(|v| is_input(v.source) || seen.insert(vkey(v)));
     notes
+}
+
+#[cfg(test)]
+mod floating_floor_tests {
+    use super::floating_floor_message;
+
+    /// A flat `n` × `n` grid of squares at `height`, over one triangle at 0.
+    fn shelf(n: u32, height: f32) -> (Vec<f32>, Vec<u32>) {
+        let mut vertices = vec![-9.0, -9.0, 0.0, -8.0, -9.0, 0.0, -9.0, -8.0, 0.0];
+        let mut indices = vec![0, 1, 2];
+        for y in 0..=n {
+            for x in 0..=n {
+                vertices.extend([x as f32, y as f32, height]);
+            }
+        }
+        for y in 0..n {
+            for x in 0..n {
+                let a = 3 + y * (n + 1) + x;
+                let b = a + n + 1;
+                indices.extend([a, a + 1, b, a + 1, b + 1, b]);
+            }
+        }
+        (vertices, indices)
+    }
+
+    #[test]
+    fn a_small_part_still_gets_the_full_note() {
+        let (vertices, indices) = shelf(10, 20.0);
+        assert_eq!(
+            floating_floor_message(&vertices, &indices).unwrap(),
+            "note[floating_floor]: support-free print orientation(s): -Z up, +Y up, -Y up, \
+             +X up, -X up. Other orientations have floating floors (+Z up: 100 mm2)."
+        );
+    }
+
+    /// 64,801 triangles, far below the triangle limit, but nearly all flat:
+    /// more than four thousand million pairs.
+    #[test]
+    fn many_flat_triangles_skip_the_scan() {
+        let (vertices, indices) = shelf(180, 20.0);
+        let message = floating_floor_message(&vertices, &indices).unwrap();
+        assert!(message.contains("skipped"), "{message}");
+        assert!(message.contains("64801 triangles"), "{message}");
+    }
 }

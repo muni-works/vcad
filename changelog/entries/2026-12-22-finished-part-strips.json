@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-22-finished-part-strips",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Simple drilled tubes: wall by the hole no longer folds",
+  "summary": "The wall above or below a cross hole could overlap itself or turn inside out. Most simple drilled tubes now export right; parts with more cuts can still be wrong. Export old files again.",
+  "features": ["export", "volume", "tessellation"]
+}

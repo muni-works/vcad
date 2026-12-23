@@ -1531,6 +1531,11 @@ pub struct Keepout {
     /// Disallow component placement in this area.
     #[serde(rename = "noComponents", default)]
     pub no_components: bool,
+    /// Reference of the part this keepout belongs to (a footprint can carry
+    /// its own). It bars every other part, never this one. Unset: the board's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-rs", ts(optional))]
+    pub part: Option<String>,
 }
 
 /// An intentional connection between two or more otherwise-distinct nets
@@ -1640,6 +1645,15 @@ impl DesignRules {
 }
 
 impl Pcb {
+    /// The index of the footprint `keepout` belongs to. `None` if it is the
+    /// board's own, or if no footprint or more than one has that reference.
+    pub fn keepout_owner(&self, keepout: &Keepout) -> Option<usize> {
+        let part = keepout.part.as_deref()?;
+        let mut owners = (self.footprints.iter().enumerate()).filter(|(_, f)| f.reference == part);
+        let (i, _) = owners.next()?;
+        owners.next().is_none().then_some(i)
+    }
+
     /// Can fabrication files be made from this board? Every writer of them asks
     /// here first, so that all ways out refuse the same boards.
     pub fn check_fab(&self) -> Result<(), NotForFab> {
@@ -1669,7 +1683,34 @@ impl Pcb {
                 nets[..nets.len().min(5)].join(", "),
             )));
         }
-        Ok(())
+        self.check_holes()
+    }
+
+    /// Does every pad that goes through the board have a hole? A file for KiCad
+    /// or a fab would silently miss the ones that don't, so every writer asks.
+    pub fn check_holes(&self) -> Result<(), NotForFab> {
+        let through = |p: &&Pad| matches!(p.pad_type, PadType::THT | PadType::NPTH);
+        let missing: Vec<String> = (self.footprints.iter())
+            .flat_map(|f| f.pads.iter().filter(through).map(move |p| (f, p)))
+            .filter(|(_, p)| p.drill.is_none())
+            .map(|(f, p)| match p.number.as_str() {
+                "" => format!("{} (a pad without a number)", f.reference),
+                n => format!("{} pad {n}", f.reference),
+            })
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let more = match missing.len() {
+            0..=5 => String::new(),
+            n => format!(" and {} more", n - 5),
+        };
+        Err(NotForFab(format!(
+            "holes are missing on this board: {}{more}. These pads go through the board but have \
+             no hole. The board was probably imported from KiCad with an older vcad, which lost \
+             slots: import the original KiCad file again",
+            missing[..missing.len().min(5)].join(", "),
+        )))
     }
 
     /// Copper layers of this board, front to back (the full stack when the

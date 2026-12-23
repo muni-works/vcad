@@ -18,7 +18,8 @@ import { useDrawingStore, type ViewDirection } from "@/stores/drawing-store";
 import { useNotificationStore } from "@/stores/notification-store";
 import { useUiStore, useDocumentStore } from "@vcad/core";
 import { downloadDxf } from "@/lib/save-load";
-import { exportDrawingPdf } from "@/lib/drawing-sheet";
+import { combineSceneMeshes, exportDrawingPdf } from "@/lib/drawing-sheet";
+import { refuseMissingParts } from "@vcad/engine";
 import { TitleBlockEditor } from "./TitleBlockEditor";
 import { useState } from "react";
 
@@ -61,8 +62,9 @@ export function DrawingToolbar() {
   function handleExportDxf() {
     if (!scene?.parts?.length || !engine) return;
     try {
-      const mesh = scene.parts[0]!.mesh;
-      const projectedView = engine.projectMesh(mesh, viewDirection);
+      refuseMissingParts(scene, useDocumentStore.getState().document);
+      const mesh = combineSceneMeshes();
+      const projectedView = mesh && engine.projectMesh(mesh, viewDirection);
       if (!projectedView) {
         useNotificationStore.getState().addToast("Failed to project view", "error");
         return;
@@ -72,7 +74,7 @@ export function DrawingToolbar() {
       useNotificationStore.getState().addToast("DXF exported", "success");
     } catch (err) {
       console.error("DXF export failed:", err);
-      useNotificationStore.getState().addToast("DXF export failed", "error");
+      useNotificationStore.getState().addToast(err instanceof Error ? err.message : "DXF export failed", "error");
     }
   }
 

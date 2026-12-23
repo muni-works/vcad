@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-two-cross-holes",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Tubes with several cross holes in line come out right",
+  "summary": "A second hole in line could get nicks up to 0.2 mm or a thin slit through the wall, and a hole between two others could be missing. Fixed; the STEP faces now join up.",
+  "features": ["boolean", "export", "step"]
+}

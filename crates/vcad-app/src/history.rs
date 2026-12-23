@@ -120,7 +120,7 @@ fn check_face_ref(
         message,
         candidates,
     };
-    let solid = match vcad_eval::evaluate::evaluate_node(target, &doc.nodes, cache) {
+    let solid = match vcad_eval::checked::evaluate_node(target, &doc.nodes, cache) {
         Ok(Some(s)) => s,
         // The target itself failing is its own feature's problem, not this
         // reference's.
@@ -247,7 +247,7 @@ mod tests {
 
     fn total_volume(api: &DocumentApi) -> f64 {
         let doc = api.get_state().document;
-        vcad_eval::evaluate_root_solids(&doc)
+        vcad_eval::checked::evaluate_root_solids(&doc)
             .unwrap()
             .iter()
             .filter_map(|r| r.solid.as_ref().map(|s| s.volume()))
@@ -433,7 +433,7 @@ mod tests {
             .find(|n| matches!(n.op, CsgOp::Cube { .. }))
             .unwrap()
             .id;
-        let solid = vcad_eval::evaluate::evaluate_node(cube, &doc.nodes, &mut HashMap::new())
+        let solid = vcad_eval::checked::evaluate_node(cube, &doc.nodes, &mut HashMap::new())
             .unwrap()
             .unwrap();
         let by_tag = rank_faces(

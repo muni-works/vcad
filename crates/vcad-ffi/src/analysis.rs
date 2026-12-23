@@ -53,3 +53,23 @@ pub(crate) fn kernel_index_to_ordinal(brep: &BRepSolid) -> Vec<Option<u32>> {
         .map(|(fid, _)| ord.get(&fid).copied())
         .collect()
 }
+
+/// The reason part `index` failed to build, as an error. For tools that work
+/// on one part and would otherwise measure its empty stand-in.
+pub(crate) fn part_built(
+    doc: &vcad_ir::Document,
+    scene: &vcad_eval::EvaluatedScene,
+    index: usize,
+) -> Result<(), String> {
+    let root = doc
+        .roots
+        .iter()
+        .filter(|r| r.visible != Some(false))
+        .nth(index)
+        .map(|r| r.root);
+    let failed = scene
+        .failures
+        .iter()
+        .find(|f| Some(f.node_id) == root && f.scope.starts_with("root["));
+    failed.map_or(Ok(()), |f| Err(f.error.clone()))
+}

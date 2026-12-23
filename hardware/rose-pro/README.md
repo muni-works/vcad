@@ -7,6 +7,8 @@ X-series envelopes.
 
 ## Build
 
+Do not make parts from `rose-pro.loon` yet: some exported parts have wrong geometry (windows with rounded corners).
+
 ```
 cargo build --release -p vcad -p vcad-render   # needs sibling tang/ and phyz/
 target/release/vcad info   hardware/rose-pro/rose-pro.loon

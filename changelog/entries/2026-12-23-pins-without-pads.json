@@ -1,0 +1,15 @@
+{
+  "id": "2026-12-23-pins-without-pads",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Connected pins without a pad stop the placement",
+  "summary": "place_components names the part, pins and nets when a connected pin has no pad on its footprint, instead of leaving the connection out of the board.",
+  "features": [
+    "ecad",
+    "pcb"
+  ],
+  "mcpTools": [
+    "place_components"
+  ]
+}

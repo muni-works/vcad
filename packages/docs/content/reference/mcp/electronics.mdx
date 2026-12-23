@@ -160,6 +160,23 @@ IR document with schematic data.
 
 Same format as `run_drc`: a summary with violation count and detailed error/warning list.
 
+## Built-in footprints and the real part
+
+`export_gerber` and `export_kicad` compare every built-in footprint on the board with the part's package drawing and stop when it doesn't hold:
+
+- **wrong pads**: the part doesn't fit them, for example because they are mirrored or belong to an older vcad.
+- **not checked yet**: nobody has compared this footprint with a drawing, or the name doesn't say which part it is. The pads may be right. Use the full KiCad name, or give the part its own `pads` from the datasheet.
+
+At every size the drawing allows, at least 60 % of a lead's length and 75 % of its width must lie on its pad, and 0.1 mm must stay free to the next pin's pad. At 85 % or less there is a note, and the export goes on. Micro-Fit headers (43045-xx00 and -xx12) also get a note: they were checked against a sister part, not against their own drawing, so compare them before ordering. **These are vcad's own numbers, not a standard's.** Pads you give yourself are only checked for that 0.1 mm between two pins, not for whether the part fits.
+
+## Diodes, LEDs and TOLL: which pad is which
+
+**Diodes and LEDs:** pad 1 is the cathode and pad 2 the anode, as in KiCad. When a pin's name shows that the part would sit the wrong way round (`A` or `anode` on pad 1, or `K`, `C` or `cathode` on pad 2; on LEDs also `+` and `-`), `place_components` and the exports stop. When the names say nothing, a note tells which pin goes to the cathode.
+
+Not checked, so compare these with the datasheet yourself: an LED on a plain chip footprint such as `0603`, a diode in a package with three pins, pads you give yourself, and boards made in the Mac app or with the `vcad` command.
+
+**TOLL (HSOF-8):** pad 1 is the gate, 2 the source and 3 the drain, as in KiCad. The datasheet counts differently: 1 gate, 2–8 source, tab drain.
+
 ## export_gerber
 
 Exports Gerber RS-274X fabrication files, drill files, BOM, and pick-and-place data for PCB manufacturing.

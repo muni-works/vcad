@@ -34,7 +34,7 @@
       <p class="sec-sub">The enclosure knows about the board inside it. The bracket knows what the physics sim did to it. Change one, and everything downstream recomputes.</p>
       <div class="card-grid">
         <div class="hcard"><canvas class="engine-card" data-part="mechanical" aria-hidden="true"></canvas><h3>Mechanical</h3><p>BRep solids with real booleans, fillets, shells, and patterns. STEP in, STEP out.</p><span class="mono">brep · step · assemblies</span></div>
-        <div class="hcard"><canvas class="engine-card" data-part="sheetmetal" aria-hidden="true"></canvas><h3>Sheet metal</h3><p>Flanges, hems, and jogs with derived bend allowances. Unfolds to a cuttable DXF.</p><span class="mono">unfold · k-factor · dxf</span></div>
+        <div class="hcard"><canvas class="engine-card" data-part="sheetmetal" aria-hidden="true"></canvas><h3>Sheet metal</h3><p>Flanges and hems with derived bend allowances. Unfolds to a DXF.</p><span class="mono">unfold · k-factor · dxf</span></div>
         <div class="hcard"><canvas class="engine-card" data-part="electronics" aria-hidden="true"></canvas><h3>Electronics</h3><p>Schematic to routed board. DRC that understands copper, and Gerber export.</p><span class="mono">nets · drc · gerber</span></div>
         <div class="hcard"><canvas class="engine-card" data-part="simulation" aria-hidden="true"></canvas><h3>Simulation</h3><p>Articulated physics on your actual assembly — joints, torques, a gym for training agents.</p><span class="mono">phyz · joints · gym</span></div>
         <div class="hcard"><canvas class="engine-card" data-part="drafting" aria-hidden="true"></canvas><h3>Drafting</h3><p>Orthographic views, dimensions, and GD&amp;T from the model. The drawing is derived, never drawn.</p><span class="mono">views · dims · gd&amp;t</span></div>
@@ -93,7 +93,6 @@
     <div class="tb-cell"><span class="mono t-dim2">Title</span><span class="mono">vcad.io/design</span></div>
     <div class="tb-cell"><span class="mono t-dim2">Drawn by</span><span class="mono">humans + agents</span></div>
     <div class="tb-cell"><span class="mono t-dim2">Rev</span><span class="mono">0.1.0</span></div>
-    <div class="tb-cell"><span class="mono t-dim2">Checked</span><span class="mono t-dim2">local build</span></div>
   </footer>
   <div id="copyToast" class="mono" hidden>copied</div>
   <script type="module" src="/src/main.js"></script>

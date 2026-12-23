@@ -85,6 +85,9 @@ pub mod sheet_fold;
 pub mod sheet_json;
 pub use sheet_fold::folded_sheet_solid;
 
+mod uneven_scale;
+pub use uneven_scale::{UnevenScale, MAX_SHAPE_ERROR_MM};
+
 mod sweep_rotate;
 pub use sweep_rotate::{DEFAULT_COVER_MM, DEFAULT_SAG_MM, MAX_SWEEP_SAMPLES};
 
@@ -96,7 +99,9 @@ pub use vcad_kernel_booleans::{BooleanError, BooleanOp, BooleanReport, DegradeRe
 use vcad_kernel_math::{Point3, Transform, Vec3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_step::StepError;
-use vcad_kernel_tessellate::{mesh_clearance, tessellate_brep, TriangleMesh};
+use vcad_kernel_tessellate::{
+    mesh_clearance, tessellate_brep, tessellate_finished_brep, TessellationParams, TriangleMesh,
+};
 
 pub use vcad_kernel_tessellate::ClearanceResult;
 pub use vcad_kernel_tessellate::{compute_mesh_properties, MeshBBox, MeshProperties};
@@ -468,7 +473,7 @@ impl Solid {
     pub fn hull(solids: &[&Solid], points: &[f64]) -> Option<Self> {
         let mut cloud: Vec<[f64; 3]> = points.as_chunks::<3>().0.to_vec();
         for s in solids {
-            let mesh = s.to_mesh(s.segments);
+            let mesh = s.operand_mesh(s.segments);
             cloud.extend(
                 mesh.vertices
                     .as_chunks::<3>()
@@ -554,6 +559,7 @@ impl Solid {
     /// `major_radius` is the distance from the central axis to the tube center;
     /// `minor_radius` is the tube cross-section radius.
     pub fn torus(major_radius: f64, minor_radius: f64, segments: u32) -> Self {
+        let segments = resolve_segments(segments);
         let brep = vcad_kernel_primitives::make_torus(major_radius, minor_radius, segments);
         Self {
             names: Some(vcad_kernel_naming::seed_names(&brep, "torus")),
@@ -793,8 +799,8 @@ impl Solid {
                 match op {
                     BooleanOp::Union => {
                         let segments = resolve_segments(self.segments.max(other.segments));
-                        let mut combined = self.to_mesh(segments);
-                        combined.merge(&other.to_mesh(segments));
+                        let mut combined = self.operand_mesh(segments);
+                        combined.merge(&other.operand_mesh(segments));
                         Solid {
                             names: None,
                             provenance,
@@ -888,8 +894,8 @@ impl Solid {
             // For mesh-only solids, tessellate BRep first then combine meshes
             _ => {
                 let segments = resolve_segments(self.segments.max(other.segments));
-                let mesh_a = self.to_mesh(segments);
-                let mesh_b = other.to_mesh(segments);
+                let mesh_a = self.operand_mesh(segments);
+                let mesh_b = other.operand_mesh(segments);
                 // For mesh-only cases, just concatenate meshes.
                 // This is a Phase 1 limitation — proper mesh CSG comes in Phase 2.
                 let mut combined = mesh_a;
@@ -1994,23 +2000,20 @@ impl Solid {
                 for (_id, vertex) in &mut new_brep.topology.vertices {
                     vertex.point = transform.apply_point(&vertex.point);
                 }
-                // Transform all surface definitions
+                // A mirror (negative determinant) gives the solid that would
+                // have been built mirrored in the first place: every normal
+                // is the mirror image of the old one, so face orientations
+                // stay, and every loop runs the other way round.
+                let mirrored = transform.matrix.upper_left_3x3().determinant() < 0.0;
                 for surface in &mut new_brep.geometry.surfaces {
-                    *surface = surface.transform(transform);
+                    *surface = if mirrored {
+                        surface.transform_mirrored(transform)
+                    } else {
+                        surface.transform(transform)
+                    };
                 }
-                // If negative determinant (mirror), flip face orientations
-                let det = transform.matrix.upper_left_3x3().determinant();
-                if det < 0.0 {
-                    for (_id, face) in &mut new_brep.topology.faces {
-                        face.orientation = match face.orientation {
-                            vcad_kernel_topo::Orientation::Forward => {
-                                vcad_kernel_topo::Orientation::Reversed
-                            }
-                            vcad_kernel_topo::Orientation::Reversed => {
-                                vcad_kernel_topo::Orientation::Forward
-                            }
-                        };
-                    }
+                if mirrored {
+                    new_brep.topology.reverse_loops();
                 }
                 Solid {
                     names: self.names.clone(),
@@ -2074,7 +2077,10 @@ impl Solid {
         match &self.repr {
             SolidRepr::Empty => TriangleMesh::new(),
             SolidRepr::BRep(brep) => {
-                let mut mesh = tessellate_brep(brep.as_ref(), segments);
+                let mut mesh = tessellate_finished_brep(
+                    brep.as_ref(),
+                    TessellationParams::from_segments(segments),
+                );
                 // Export boundary: consumers of this mesh slice, print and
                 // ray-trace it, so close what the splitters left open —
                 // and keep repaired vertices on their analytic carriers.
@@ -2085,6 +2091,21 @@ impl Solid {
         }
     }
 
+    /// The mesh of a solid that is about to become part of another one. Same as
+    /// [`Solid::to_mesh`], but with the triangles booleans cut with
+    /// ([`tessellate_brep`]), so building a part doesn't depend on how a
+    /// finished one is drawn.
+    pub(crate) fn operand_mesh(&self, segments: u32) -> TriangleMesh {
+        match &self.repr {
+            SolidRepr::BRep(brep) => {
+                let mut mesh = tessellate_brep(brep.as_ref(), segments);
+                vcad_kernel_booleans::repair_export_mesh(brep.as_ref(), &mut mesh);
+                mesh
+            }
+            _ => self.to_mesh(segments),
+        }
+    }
+
     /// [`Solid::to_mesh`] with a chord (sag) tolerance in mm: curved faces
     /// get at least `segments` per circle, more where the chord would
     /// otherwise stray further than `chord_tol` from the true surface. For
@@ -2092,10 +2113,9 @@ impl Solid {
     pub fn to_mesh_with_chord(&self, segments: u32, chord_tol: f64) -> TriangleMesh {
         match &self.repr {
             SolidRepr::BRep(brep) => {
-                let mut params =
-                    vcad_kernel_tessellate::TessellationParams::from_segments(segments);
+                let mut params = TessellationParams::from_segments(segments);
                 params.chord_tolerance = Some(chord_tol);
-                let mut mesh = vcad_kernel_tessellate::tessellate_brep_with(brep.as_ref(), params);
+                let mut mesh = tessellate_finished_brep(brep.as_ref(), params);
                 vcad_kernel_booleans::repair_export_mesh(brep.as_ref(), &mut mesh);
                 thin_to_display_tolerance(&mut mesh, segments, chord_tol);
                 mesh
@@ -2112,12 +2132,11 @@ impl Solid {
     pub fn to_preview_mesh(&self, segments: u32, chord_tol: f64) -> TriangleMesh {
         match &self.repr {
             SolidRepr::BRep(brep) => {
-                let mut params =
-                    vcad_kernel_tessellate::TessellationParams::from_segments(segments);
+                let mut params = TessellationParams::from_segments(segments);
                 if chord_tol > 0.0 {
                     params.chord_tolerance = Some(chord_tol);
                 }
-                let mut mesh = vcad_kernel_tessellate::tessellate_brep_with(brep.as_ref(), params);
+                let mut mesh = tessellate_finished_brep(brep.as_ref(), params);
                 thin_to_display_tolerance(&mut mesh, segments, chord_tol);
                 mesh
             }
@@ -2235,6 +2254,13 @@ impl Solid {
     /// [`Solid::clearance`] passes to [`Solid::to_mesh`]).
     pub fn segments(&self) -> u32 {
         self.segments
+    }
+
+    /// Sides per full circle for the finished mesh of this solid: `default`,
+    /// or more if one of its primitives was made with more
+    /// (`[cylinder-n r h 128]` in loon). Never fewer than `default`.
+    pub fn mesh_segments(&self, default: u32) -> u32 {
+        default.max(self.segments)
     }
 
     /// Fast vertex-only AABB (no tessellation). Slightly underestimates for curved surfaces.
@@ -2585,6 +2611,22 @@ impl Solid {
                     _ => SolidFidelity::Analytic,
                 }
             }
+        }
+    }
+
+    /// Width in mm of the crack in this solid's surface, if it has one that is
+    /// a genuine gap (over 0.5 mm) and not a hairline seam.
+    ///
+    /// Looks at the surface before the repair [`Solid::to_mesh`] does, which
+    /// closes a gap also where a cut went wrong.
+    pub fn wide_crack(&self) -> Option<f64> {
+        match &self.repr {
+            SolidRepr::BRep(brep) => {
+                let segments = resolve_segments(self.segments);
+                vcad_kernel_booleans::wide_crack(&tessellate_brep(brep.as_ref(), segments))
+            }
+            SolidRepr::Mesh(mesh) => vcad_kernel_booleans::wide_crack(mesh),
+            SolidRepr::Empty => None,
         }
     }
 
@@ -4091,9 +4133,8 @@ mod tests {
             "non-overlapping intersection must be BRep-backed"
         );
 
-        // Perpendicular equal-radius cylinder Steinmetz fallback. The old
-        // `cyl_cyl` path emitted a mesh-only result; it now reconstructs a
-        // triangle-soup B-rep so the type contract holds.
+        // Two equal cylinders crossing at right angles used to come out as a
+        // mesh only.
         let cyl1 = Solid::cylinder(5.0, 30.0, 32).translate(0.0, 0.0, -15.0);
         let cyl2 = Solid::cylinder(5.0, 30.0, 32)
             .rotate(90.0, 0.0, 0.0)

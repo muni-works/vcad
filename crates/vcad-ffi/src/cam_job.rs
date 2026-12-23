@@ -743,6 +743,7 @@ fn simulate(req: &JobRequest, passes: &[(Tool, Toolpath)], deepest: f64) -> Resu
     let doc = vcad_ir::Document::from_json(&target.doc.to_string())
         .map_err(|e| format!("target doc: {e}"))?;
     let scene = evaluate(&doc)?;
+    crate::analysis::part_built(&doc, &scene, target.part)?;
     let part = scene
         .parts
         .get(target.part)

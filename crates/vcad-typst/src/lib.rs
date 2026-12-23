@@ -18,7 +18,8 @@
 use std::str::FromStr;
 
 use serde::Deserialize;
-use vcad_eval::{evaluate_document, EvalOptions, EvaluatedMesh};
+use vcad_eval::checked::evaluate_document;
+use vcad_eval::{EvalOptions, EvaluatedMesh};
 use vcad_render::sheet::{render_sheet_svg_str, SheetOptions};
 use vcad_render::{render_svg_str_opts, RenderAnnotations, SectionPlane, SvgOptions, View};
 

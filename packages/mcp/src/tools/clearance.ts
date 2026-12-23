@@ -29,7 +29,7 @@ import type { Engine, TriangleMesh } from "@vcad/engine";
 import { unverifiableClaim } from "../receipt-unified.js";
 import { applyJointState, jointStateSchemaProp, type PoseInfo } from "./pose.js";
 import { getSession } from "./session-core.js";
-import { findPartCandidate, migrateLegacyPartId } from "./part-ids.js";
+import { findPartCandidate, migrateLegacyPartId, namesLooseCopy } from "./part-ids.js";
 import { asBool } from "./arg-coerce.js";
 import { refineClearances, staticPartIds, type MeasuredClearance } from "./clearance-refine.js";
 import {
@@ -107,6 +107,29 @@ export function clearanceHolds(
     distanceMm >= minMm ||
     (allowContact && clearanceVerdict(distanceMm) === "touching")
   );
+}
+
+export type Measured = { distance: number; intersecting: boolean };
+const asMeasured = (r: GroupClearance): Measured => ({ distance: r.distance_mm, intersecting: r.intersecting });
+
+/** What a spec asks of each part pair at each pose. */
+export interface ClearanceRule {
+  min_mm: number;
+  allow_contact?: boolean;
+}
+
+/**
+ * Is measurement `a` worse than `b` under `rule`? One that breaks the rule is
+ * worse than any that meets it: with `allow_contact` a pair that touches is
+ * fine, and must not hide one that is too close without touching.
+ */
+export function worseUnder(rule: ClearanceRule | undefined, a: Measured, b: Measured): boolean {
+  if (rule) {
+    const holds = (r: Measured) =>
+      clearanceHolds(round6(r.distance), rule.min_mm, rule.allow_contact === true, r.intersecting);
+    if (holds(a) !== holds(b)) return holds(b);
+  }
+  return worseThan(a, b);
 }
 
 export const checkClearanceSchema = {
@@ -264,10 +287,13 @@ export function computeGroupClearance(
   groupB: string[],
   sweep?: JointSweep[],
   memo?: ClearanceMemo,
+  rule?: ClearanceRule,
 ): { result?: GroupClearance; error?: string } {
   if (groupA.length === 0 || groupB.length === 0) {
     return { error: "Both `group_a` and `group_b` need at least one part id." };
   }
+  const loose = namesLooseCopy(doc, [...groupA, ...groupB]);
+  if (loose) return { error: loose };
   let base: PoseablePart[];
   try {
     base = memo?.base ?? poseableParts(doc, engine);
@@ -287,6 +313,7 @@ export function computeGroupClearance(
       groupB,
       memo?.pairs,
       staticPartIds(base),
+      rule,
     );
   }
 
@@ -310,6 +337,9 @@ export function computeGroupClearance(
       placeParts(base, transforms[i]),
       groupA,
       groupB,
+      undefined,
+      undefined,
+      rule,
     );
     if (error || !result) return { error };
     if (keepSamples) {
@@ -321,10 +351,7 @@ export function computeGroupClearance(
     }
     if (
       !worst ||
-      worseThan(
-        { distance: result.distance_mm, intersecting: result.intersecting },
-        { distance: worst.result.distance_mm, intersecting: worst.result.intersecting },
-      )
+      worseUnder(rule, asMeasured(result), asMeasured(worst.result))
     ) {
       worst = { result, pose: poses[i] };
     }
@@ -350,6 +377,7 @@ function measureGroups(
   groupB: string[],
   pairCache?: Map<string, MeasuredClearance>,
   refinable?: Set<string>,
+  rule?: ClearanceRule,
 ): { result?: GroupClearance; error?: string } {
   const a = resolveGroup(doc, candidates, groupA);
   const b = resolveGroup(doc, candidates, groupB);
@@ -397,7 +425,7 @@ function measureGroups(
   }
   const pairs = measured.length;
   for (const m of measured) {
-    if (!worst || worseThan(m.r, worst.r)) worst = m;
+    if (!worst || worseUnder(rule, m.r, worst.r)) worst = m;
   }
   if (!worst) {
     return { error: "No measurable part pairs (all resolved parts have empty meshes)." };
@@ -528,7 +556,8 @@ export function computeInterferenceAudit(
 ): { result?: InterferenceAudit; error?: string } {
   let base: PoseablePart[];
   try {
-    base = poseableParts(doc, engine);
+    // A placed part counts where it is placed, not where it was modelled.
+    base = poseableParts(doc, engine).filter((p) => p.instanceId || !namesLooseCopy(doc, [p.id]));
   } catch (e) {
     return { error: e instanceof Error ? e.message : String(e) };
   }
@@ -738,7 +767,10 @@ export async function checkClearance(args: Record<string, unknown>, engine: Engi
   }
   if (maxMm !== undefined && maxMm <= minMm) return err("`max_mm` must exceed `min_mm`.");
 
-  const { result, error } = computeGroupClearance(doc, engine, groupA, groupB, sweep);
+  const { result, error } = computeGroupClearance(doc, engine, groupA, groupB, sweep, undefined, {
+    min_mm: minMm,
+    allow_contact: allowContact,
+  });
   if (error || !result) return err(error ?? "Clearance could not be computed.");
 
   let fitGap: number | undefined;
@@ -891,7 +923,9 @@ function auditClearance(
     ...(result.unresolved_ignores.length > 0
       ? {
           unresolved_ignores: result.unresolved_ignores,
-          note: `ignore_pairs named parts that do not exist: ${result.unresolved_ignores.join(", ")} — those pairs were NOT whitelisted.`,
+          note:
+            namesLooseCopy(doc, result.unresolved_ignores) ??
+            `ignore_pairs named parts that do not exist: ${result.unresolved_ignores.join(", ")} — those pairs were NOT whitelisted.`,
         }
       : {}),
     ...(label
@@ -956,6 +990,8 @@ function measureFitGap(
   min: number,
   max: number | undefined,
 ): { gap?: number; error?: string } {
+  const loose = namesLooseCopy(doc, [...groupA, ...groupB]);
+  if (loose) return { error: loose };
   try {
     const r = engine.signedRadialGap(JSON.stringify(doc), {
       label,
@@ -999,7 +1035,7 @@ export function clearanceReceiptClaims(doc: Document, engine: Engine | undefined
       );
       if (gap === undefined) {
         return {
-          ...unverifiableClaim(id, MECH_DOMAIN, fitDesc, CLEARANCE_ORACLE, error ?? "unmeasurable"),
+          ...unverifiableClaim(id, MECH_DOMAIN, fitDesc, CLEARANCE_ORACLE, `not proven: ${error ?? "unmeasurable"}`),
           subject,
         };
       }
@@ -1045,6 +1081,7 @@ export function clearanceReceiptClaims(doc: Document, engine: Engine | undefined
       spec.group_b,
       spec.sweep,
       memo,
+      spec,
     );
     if (error || !result) {
       return {
@@ -1053,7 +1090,7 @@ export function clearanceReceiptClaims(doc: Document, engine: Engine | undefined
           MECH_DOMAIN,
           description,
           CLEARANCE_ORACLE,
-          error ?? "clearance could not be computed",
+          `not proven: ${error ?? "clearance could not be computed"}`,
         ),
         subject,
       };
@@ -1101,6 +1138,8 @@ export interface ClearanceCheckStatus {
   /** Distance measured against the current document. */
   measured_mm?: number;
   reason?: string;
+  /** False when nothing could be measured, so the claim is not proven. */
+  measurable?: false;
   /** Pose realizing the re-measured worst case (swept assertions only). */
   worst_pose?: Pose;
   /** Poses re-evaluated (swept assertions only). */
@@ -1151,7 +1190,7 @@ export function verifyClearanceClaims(
         ...(gap !== undefined ? { measured_mm: gap } : {}),
       };
       if (gap === undefined) {
-        checks.push({ ...common, status: "Violated", reason: error });
+        checks.push({ ...common, status: "Violated", measurable: false, reason: `not proven: ${error}` });
       } else if (!fitHolds(gap, stored.required_mm, max)) {
         checks.push({
           ...common,
@@ -1176,6 +1215,7 @@ export function verifyClearanceClaims(
       stored.group_b,
       stored.sweep,
       memo,
+      { min_mm: stored.required_mm, allow_contact: stored.allow_contact },
     );
     if (error || !result) {
       checks.push({
@@ -1183,7 +1223,8 @@ export function verifyClearanceClaims(
         status: "Violated",
         required_mm: stored.required_mm,
         stored_mm: stored.measured_mm,
-        reason: error ?? "clearance could not be re-measured",
+        measurable: false,
+        reason: `not proven: ${error ?? "clearance could not be re-measured"}`,
       });
       continue;
     }

@@ -8,8 +8,8 @@ vcad BOM `9642a606` · generated 2026-07-08 · document `doc_4_QWdkKNRqLIQm`
 
 | # | Part | Process | Material | Vendor | Qty | Unit | Total | Source |
 |---|------|---------|----------|--------|----:|-----:|------:|--------|
-| 1 | Stator PCB v3 (9s/6p, 70mm, 2oz) | pcb | — | jlcpcb | 5 | $9.55 | $47.75 | quote 99c8e3ee · doc doc_3_J6MQfcFmcYnZ · fab/stator-v3-gerbers/ |
-| 2 | Rotor drag-cup PCB (OPTIONAL demo) | pcb | — | jlcpcb | 5 | $8.40 | $42.00 | quote 536ee66f · doc doc_7_VNzkQU4r003i · fab/rotor-gerbers/ |
+| 1 | Stator PCB v3 (9s/6p, 70mm, 2oz) | pcb | — | jlcpcb | 5 | $9.55 | $47.75 | quote 99c8e3ee · doc doc_3_J6MQfcFmcYnZ · stator-v3.vcad |
+| 2 | Rotor drag-cup PCB (OPTIONAL demo) | pcb | — | jlcpcb | 5 | $8.40 | $42.00 | quote 536ee66f · doc doc_7_VNzkQU4r003i · rotor-dragcup.vcad |
 | 3 | Rotor back-iron D58x2.7, 4x M4 taps BCD22 | sheet_metal | mild steel 2.7mm | SendCutSend | 2 | $20.97 | $41.94 | quote 8958172e · doc doc_1_1X8fwdlC67xi · rotor-back-iron-v3.vcad |
 | 4 | Stator back-iron D70x2.7 bore-mount | sheet_metal | mild steel 2.7mm | SendCutSend | 2 | $21.06 | $42.12 | quote fbe6a364 · doc doc_5_uxMhtVgPVbab · stator-back-iron-v3.vcad |
 | 5 | Bearing-tower base (3D print) | 3dprint | abs | home FDM | 1 | $1.00 | $1.00 | quote 123e9644 · doc doc_6_X4i9Hxj9C4Br · fab/motor-base.stl |

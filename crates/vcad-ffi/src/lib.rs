@@ -37,8 +37,8 @@ use vcad_ecad_pcb::router::route_all;
 // plain `evaluate_document` (web/MCP contract: leave sheet-metal empty) is never
 // what we want natively.
 use vcad_eval::{
-    evaluate_document_with_sheet_metal as evaluate_document, solve_forward_kinematics, EvalOptions,
-    EvaluatedScene,
+    checked::evaluate_document_with_sheet_metal as evaluate_document, solve_forward_kinematics,
+    EvalOptions, EvaluatedScene,
 };
 use vcad_ir::ecad::{
     BoardOutline, DesignRules, Footprint, LayerStackup, Net, NetClassRules, Pad, PadShape, PadType,
@@ -2166,8 +2166,8 @@ fn enclosure_min_wall(resolved: &Document) -> Option<f64> {
     let mut cache = std::collections::HashMap::new();
     // node 4 = housing (box − cutout), node 3 = the placed cutout, at their
     // resolved positions (resolve_document already patched the X binding).
-    let housing = vcad_eval::evaluate_node(4, &resolved.nodes, &mut cache).ok()??;
-    let cutout = vcad_eval::evaluate_node(3, &resolved.nodes, &mut cache).ok()??;
+    let housing = vcad_eval::checked::evaluate_node(4, &resolved.nodes, &mut cache).ok()??;
+    let cutout = vcad_eval::checked::evaluate_node(3, &resolved.nodes, &mut cache).ok()??;
     let (h_min, h_max) = housing.bounding_box();
     let (c_min, c_max) = cutout.bounding_box();
     let neg_x = c_min[0] - h_min[0]; // left wall
@@ -3078,14 +3078,15 @@ mod tests {
         });
 
         // Web/MCP path: empty (no solid) — preserves the fallback contract.
-        let web = vcad_eval::evaluate_document(&doc, &EvalOptions::default()).unwrap();
+        let web = vcad_eval::checked::evaluate_document(&doc, &EvalOptions::default()).unwrap();
         assert!(
             web.parts[0].solid.is_none(),
             "web contract: sheet metal must evaluate empty under the default evaluator"
         );
         // Native opt-in: the same root folds to a real solid.
         let native =
-            vcad_eval::evaluate_document_with_sheet_metal(&doc, &EvalOptions::default()).unwrap();
+            vcad_eval::checked::evaluate_document_with_sheet_metal(&doc, &EvalOptions::default())
+                .unwrap();
         assert!(
             native.parts[0].solid.is_some(),
             "native opt-in: sheet metal folds to a solid"

@@ -212,7 +212,7 @@ impl RTreeObject for CopperElement {
 // ============================================================================
 
 #[inline]
-fn vec_dist(a: Vec2, b: Vec2) -> f64 {
+pub(crate) fn vec_dist(a: Vec2, b: Vec2) -> f64 {
     let dx = a.x - b.x;
     let dy = a.y - b.y;
     (dx * dx + dy * dy).sqrt()

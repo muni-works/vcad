@@ -11,7 +11,7 @@
  */
 
 import { randomUUID, createHash } from "node:crypto";
-import { estimateCost, type Engine } from "@vcad/engine";
+import { estimateCost, missingParts, type Engine } from "@vcad/engine";
 import type { Document } from "@vcad/ir";
 import type { AuthUser } from "../auth-user.js";
 import { getSession } from "./session.js";
@@ -246,6 +246,22 @@ export async function quoteManufacturing(
   // Traceability ref for the persisted quote/order when there's no session id.
   const documentRef = documentId || `inline:${hash}`;
   const metrics = measureDocument(ir, engine);
+  // A price for what is left of the model would be too low. A board is priced
+  // by its area and layers, whatever else the document holds.
+  if (process !== "pcb") {
+    let missing: string[] = [];
+    try {
+      missing = missingParts(engine.evaluate(ir), ir);
+    } catch {
+      // Nothing evaluates: priced from the caller's dimensions, as before.
+    }
+    if (missing.length > 0) {
+      return err(
+        `No quote. The price would leave out ${missing.length} part(s): ${missing.join("; ")}. ` +
+          "Fix, hide or delete them, then ask again.",
+      );
+    }
+  }
   const dfm = quoteDfm(process, metrics);
 
   // Price via the SHARED kernel cost model (estimateCost / vcad-kernel-cost) —

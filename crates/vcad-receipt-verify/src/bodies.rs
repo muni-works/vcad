@@ -2,8 +2,10 @@
 //! name them — shared by `vcad-ffi` (clearance, analysis) and the receipt
 //! verifier.
 
-use vcad_eval::{evaluate_document_with_sheet_metal, EvalOptions, EvaluatedScene};
+use vcad_eval::checked::evaluate_document_with_sheet_metal;
+use vcad_eval::{EvalOptions, EvaluatedScene};
 use vcad_ir::{CsgOp, Document, NodeId};
+use vcad_kernel::vcad_kernel_math::Transform;
 use vcad_kernel::Solid;
 
 /// Evaluate with the app's kernel-direct evaluator (sheet metal folded).
@@ -125,7 +127,8 @@ pub fn place(s: &Solid, t: &vcad_ir::Transform3D) -> Solid {
     let (sc, r, tr) = (t.scale, t.rotation, t.translation);
     let mut out = s.clone();
     if (sc.x, sc.y, sc.z) != (1.0, 1.0, 1.0) {
-        out = out.scale(sc.x, sc.y, sc.z);
+        // A round part scaled unevenly keeps the right shape as a mesh.
+        out = out.place(&Transform::scale(sc.x, sc.y, sc.z));
     }
     if r.x != 0.0 {
         out = out.rotate(r.x, 0.0, 0.0);

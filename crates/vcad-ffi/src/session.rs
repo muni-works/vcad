@@ -10,7 +10,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
-use vcad_eval::evaluate::evaluate_document_incremental;
+use vcad_eval::checked::evaluate_document_incremental;
 use vcad_eval::incremental::IncrementalCache;
 use vcad_eval::EvalOptions;
 use vcad_ir::Document;

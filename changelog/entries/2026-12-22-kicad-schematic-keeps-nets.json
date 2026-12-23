@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-22-kicad-schematic-keeps-nets",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "KiCad schematic export no longer joins separate nets",
+  "summary": "Where the label wires of two pins met, KiCad joined their nets, even +3V3 and GND. export_kicad now checks the nets, lays the parts out again if needed, or refuses.",
+  "features": ["schematic", "kicad", "export"],
+  "mcpTools": ["export_kicad"]
+}

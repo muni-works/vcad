@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-hole-under-a-step",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Holes partly under a step come out right",
+  "summary": "A round hole that breaks out of a plate beside a block standing on it could be slightly the wrong shape without a warning. It now has the right edge and ceiling.",
+  "features": ["boolean", "export"]
+}

@@ -1967,7 +1967,7 @@ impl PhysicsWorld {
         // Everything else goes through the canonical evaluator, which
         // understands booleans, transforms, sketches, sweeps and the rest.
         let mut cache = std::collections::HashMap::new();
-        let solid = vcad_eval::evaluate_node(node_id, &doc.nodes, &mut cache)
+        let solid = vcad_eval::checked::evaluate_node(node_id, &doc.nodes, &mut cache)
             .map_err(|e| PhysicsError::Evaluation(format!("node {node_id}: {e}")))?;
 
         Ok(solid.map(|s| s.to_mesh(32)))

@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-22-no-teardrops",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Gerbers no longer contain unchecked teardrops",
+  "summary": "Teardrops added on export could short nets to a pour or a nearby track, and neither vcad's check nor KiCad's showed it. They are gone. Export Gerbers made so far again.",
+  "features": ["pcb", "gerber", "render"],
+  "mcpTools": ["export_gerber", "fab_prep", "render_pcb"]
+}

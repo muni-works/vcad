@@ -7,13 +7,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 use vcad_ir::ecad::{
-    BoardOutline, DesignRules, DrillSpec, Footprint, FootprintGraphic, Keepout, LayerStackup, Net,
+    BoardOutline, DesignRules, Footprint, FootprintGraphic, Keepout, LayerStackup, Net,
     NetClassRules, Pad, PadShape, PadType, Pcb, PcbLayer, StackupLayer, ThermalReliefStyle, Trace,
     TraceArc, Via, Zone, ZoneFillType,
 };
 use vcad_ir::Vec2;
 
 use crate::kicad_keepout::read_keepout;
+use crate::kicad_mod::{hole_warnings, parse_drill};
 use crate::sexpr::{parse_sexpr, SExpr};
 use crate::ParseError;
 
@@ -1101,6 +1102,7 @@ fn parse_footprint(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Footprint> {
     let front = layer != Some("B.Cu");
 
     let reference = parse_footprint_reference(node);
+    let part = format!("{reference} ({footprint_name})");
     let mut value = String::new();
     for txt in node.find_all("fp_text") {
         if let Some(c) = txt.children() {
@@ -1138,7 +1140,7 @@ fn parse_footprint(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Footprint> {
     let pads: Vec<Pad> = node
         .find_all("pad")
         .iter()
-        .filter_map(|p| parse_pad(p, ctx, &footprint_name))
+        .filter_map(|p| parse_pad(p, ctx, &part))
         .map(|mut pad| {
             // KiCad pad angles are absolute and counter-clockwise; vcad's are
             // relative to the footprint and clockwise: -(abs - fp).
@@ -1146,6 +1148,11 @@ fn parse_footprint(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Footprint> {
             pad
         })
         .collect();
+    for pad in node.find_all("pad") {
+        hole_warnings(pad, &part)
+            .into_iter()
+            .for_each(|w| ctx.warn(w));
+    }
 
     // Parse graphics (fp_line, fp_circle, fp_rect, fp_arc)
     let mut graphics = Vec::new();
@@ -1213,7 +1220,8 @@ fn normalize_deg(a: f64) -> f64 {
     }
 }
 
-fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, fp_name: &str) -> Option<Pad> {
+/// `part` names the part in warnings.
+fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, part: &str) -> Option<Pad> {
     let net_map = ctx.net_map;
     let children = node.children()?;
     // (pad "1" smd rect (at X Y) (size W H) (layers ...) (net N "name"))
@@ -1233,7 +1241,7 @@ fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, fp_name: &str) -> Option<Pad> {
         "connect" => PadType::SMD,
         other => {
             ctx.warn(format!(
-                "{fp_name} pad {number:?}: unknown pad type {other:?}, imported as SMD"
+                "{part} pad {number:?}: unknown pad type {other:?}, imported as SMD"
             ));
             PadType::SMD
         }
@@ -1247,7 +1255,20 @@ fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, fp_name: &str) -> Option<Pad> {
         _ => (1.0, 1.0),
     };
 
+    let hole = node.find("drill").and_then(|d| {
+        d.children()?
+            .iter()
+            .filter_map(SExpr::as_f64)
+            .reduce(f64::min)
+    });
+    let polygon = (shape_str == "custom")
+        .then(|| crate::kicad_custom_pad::single_polygon(node, (sw, sh), hole))
+        .flatten();
+
     let shape = match shape_str {
+        "custom" if polygon.is_some() => PadShape::Custom {
+            vertices: polygon.unwrap_or_default(),
+        },
         "circle" => PadShape::Circle { diameter: sw },
         "oval" => PadShape::Oval {
             width: sw,
@@ -1266,10 +1287,11 @@ fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, fp_name: &str) -> Option<Pad> {
             height: sh,
         },
         other => {
-            // trapezoid / custom (and anything newer) have no exact IR form
-            // here; keep the anchor rectangle but say so.
+            // No exact IR form here: the anchor rectangle stays, and the import says so.
             ctx.warn(format!(
-                "{fp_name} pad {number:?}: pad shape {other:?} approximated as a {sw}x{sh} rect"
+                "{part} pad {number:?}: vcad can't read its shape ({other}) exactly and keeps only a \
+                 {sw} x {sh} mm rectangle, so this copper is wrong. Don't make fabrication files \
+                 from it, use the original KiCad file"
             ));
             PadShape::Rect {
                 width: sw,
@@ -1281,25 +1303,12 @@ fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, fp_name: &str) -> Option<Pad> {
     let layers = ctx.layers(node);
     if layers.is_empty() {
         ctx.warn(format!(
-            "{fp_name} pad {number:?}: no representable layers; pad has no copper"
+            "{part} pad {number:?}: no representable layers; pad has no copper"
         ));
     }
 
     // Drill
-    let drill = node.find("drill").and_then(|d| {
-        let dc = d.children()?;
-        let diameter = dc.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-        if diameter <= 0.0 {
-            return None;
-        }
-        // Check for oval drill
-        let oval_height = dc.get(2).and_then(|v| v.as_f64());
-        Some(DrillSpec {
-            diameter,
-            oval: oval_height.is_some(),
-            oval_height,
-        })
-    });
+    let drill = node.find("drill").and_then(|d| parse_drill(d));
 
     // Net
     let net = {
@@ -1829,13 +1838,46 @@ mod tests {
     fn unknown_pad_type_and_shape_warn() {
         let input = FOUR_LAYER_THT.replacen("thru_hole circle", "thru_hole trapezoid", 1);
         let (_, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
-        assert!(
-            warnings.iter().any(|w| w.contains("trapezoid")),
-            "{warnings:?}"
-        );
+        let said = |w: &String| {
+            w.starts_with("J1 (")
+                && w.contains("pad \"1\"")
+                && w.contains("trapezoid")
+                && w.contains("copper is wrong")
+                && w.contains("original KiCad file")
+        };
+        assert!(warnings.iter().any(said), "{warnings:?}");
         let input = FOUR_LAYER_THT.replacen("thru_hole circle", "weird circle", 1);
         let (_, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
         assert!(warnings.iter().any(|w| w.contains("weird")), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_hole_that_cannot_be_read_warns() {
+        for drill in [
+            "(drill 0)",
+            "(drill oval 0 1.7)",
+            "(drill oval)",
+            "(drill x)",
+            "",
+        ] {
+            let input = FOUR_LAYER_THT.replacen("(drill 1)", drill, 1);
+            let (pcb, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
+            let reference = &pcb.footprints[0].reference;
+            assert_eq!(pcb.footprints[0].pads[0].drill, None, "{drill}");
+            let says = |w: &&String| w.starts_with(reference) && w.contains("pad \"1\"");
+            assert_eq!(warnings.iter().filter(says).count(), 1, "{warnings:?}");
+            assert!(pcb.check_holes().is_err());
+        }
+        let input = FOUR_LAYER_THT.replacen("(drill 1)", "(drill 1 (offset 0.5 0))", 1);
+        let (pcb, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
+        assert!(pcb.check_holes().is_ok());
+        let offset = |w: &&String| w.contains("0.5 mm, 0 mm") && w.contains("wrong place");
+        assert_eq!(warnings.iter().filter(offset).count(), 1, "{warnings:?}");
+        // KiCad 10.0.9 drills an oval hole with one size round.
+        let input = FOUR_LAYER_THT.replacen("(drill 1)", "(drill oval 0.9)", 1);
+        let (pcb, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
+        let drill = pcb.footprints[0].pads[0].drill.as_ref().unwrap();
+        assert_eq!((drill.diameter, drill.oval), (0.9, false), "{warnings:?}");
     }
 
     #[test]

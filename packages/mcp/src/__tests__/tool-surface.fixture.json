@@ -9558,7 +9558,7 @@
         },
         "part_id": {
           "type": "string",
-          "description": "Root id of a single part to flatten (from `read`). Omit to flatten every solid part in the document and group identical parts into one pattern × quantity."
+          "description": "Root id of a single part to flatten (from `read`), or the instance id of one placement. A part that is placed in an assembly counts once per placement. Omit to flatten every solid part in the document and group identical parts into one pattern × quantity."
         },
         "material": {
           "type": "string",
@@ -10594,7 +10594,7 @@
               },
               "pins": {
                 "type": "array",
-                "description": "Component pins. Optional when `part` (or `value`) names a part in the database — pins are auto-resolved. Provide explicitly to override the database or to define a part it doesn't cover.",
+                "description": "Component pins. Optional when `part` (or `value`) names a part in the database — pins are auto-resolved. Provide explicitly to override the database or to define a part it doesn't cover. Without x and y, pins all sit at the part's own position: connect them with `nets`. A wire or label there would short them, and place_components refuses that.",
                 "items": {
                   "type": "object",
                   "properties": {
@@ -10624,7 +10624,7 @@
               },
               "pads": {
                 "type": "array",
-                "description": "Optional explicit pad geometry (footprint-local mm), an escape hatch overriding the parametric footprint engine for parts it doesn't cover. Each pad's `number` should match a pin number; net/layers are assigned automatically.",
+                "description": "Optional explicit pad geometry (footprint-local mm), an escape hatch overriding the parametric footprint engine for parts it doesn't cover. Each pad's `number` should match a pin number; net/layers are assigned automatically. y points UP and rotation is counter-clockwise, seen from the front of the board. KiCad's y points down: change the sign of y when you copy pads from a .kicad_mod, or the part is mirrored. Example, a SOT-23 with pin 1 at the top left: [{\"number\":\"1\",\"shape\":{\"type\":\"Rect\",\"width\":1.3,\"height\":0.6},\"position\":{\"x\":-1,\"y\":0.95}}, {\"number\":\"2\",\"shape\":{\"type\":\"Rect\",\"width\":1.3,\"height\":0.6},\"position\":{\"x\":-1,\"y\":-0.95}}, {\"number\":\"3\",\"shape\":{\"type\":\"Rect\",\"width\":1.3,\"height\":0.6},\"position\":{\"x\":1,\"y\":0}}].",
                 "items": {
                   "type": "object",
                   "properties": {
@@ -10642,7 +10642,7 @@
                     },
                     "position": {
                       "type": "object",
-                      "description": "Footprint-local position {x, y} in mm",
+                      "description": "Footprint-local position {x, y} in mm, y up",
                       "properties": {
                         "x": {
                           "type": "number"
@@ -12068,6 +12068,23 @@
         "document": {
           "type": "object",
           "description": "Inline vcad IR Document (legacy stateless flow). Prefer document_id."
+        },
+        "board_made_in": {
+          "type": "string",
+          "enum": [
+            "vcad_mcp",
+            "vcad_web",
+            "vcad_mac",
+            "loon",
+            "kicad",
+            "altium",
+            "eagle"
+          ],
+          "description": "Only for a board vcad can't place by itself (the refusal says so): the program it was made in. Ask the user, don't guess: a wrong answer gives a mirrored board. Used for this call only, not stored."
+        },
+        "confirm_typed_pads": {
+          "type": "boolean",
+          "description": "Only after a refusal that names parts with typed-in pads: confirms that those pads were typed with y up, seen from the front (as render_pcb shows them). Pads copied from KiCad have y down and must not be confirmed."
         }
       },
       "required": [
@@ -12293,7 +12310,7 @@
               },
               "side": {
                 "type": "string",
-                "description": "'top' (default) or 'bottom' — 'bottom' mirrors the footprint to the back copper"
+                "description": "'top' or 'bottom'; omit to keep the side. 'bottom' mirrors the part and moves its pads and drawings to the back layers, as in KiCad"
               }
             },
             "required": [
@@ -14083,6 +14100,23 @@
         "allow_blind_vias": {
           "type": "boolean",
           "description": "Confirm this board is going to a blind/buried-capable (HDI) fab process (default FALSE). Without it, a board with any non-through via is blocked by both validate_for_fab and export_gerber: standard fabs drill through vias only. With it, layer-pair drill files are written, one per via span."
+        },
+        "board_made_in": {
+          "type": "string",
+          "enum": [
+            "vcad_mcp",
+            "vcad_web",
+            "vcad_mac",
+            "loon",
+            "kicad",
+            "altium",
+            "eagle"
+          ],
+          "description": "Only for a board vcad can't place by itself (the refusal says so): the program it was made in. Ask the user, don't guess: a wrong answer gives a mirrored board. Used for this call only, not stored."
+        },
+        "confirm_typed_pads": {
+          "type": "boolean",
+          "description": "Only after a refusal that names parts with typed-in pads: confirms that those pads were typed with y up, seen from the front (as render_pcb shows them). Pads copied from KiCad have y down and must not be confirmed."
         }
       },
       "required": []
@@ -14113,6 +14147,27 @@
         "output_dir": {
           "type": "string",
           "description": "Directory to write the file to (created if missing). Resolved on the MCP server's filesystem — on hosted/sandboxed servers the write may fail or be invisible, in which case the file content is returned inline instead. When omitted, the content is returned inline (subject to a size cap)."
+        },
+        "overwrite": {
+          "type": "boolean",
+          "description": "Replace files that already exist in output_dir with different content. Without it, the export writes nothing and names them. They may be the user's own work, so ask the user first."
+        },
+        "board_made_in": {
+          "type": "string",
+          "enum": [
+            "vcad_mcp",
+            "vcad_web",
+            "vcad_mac",
+            "loon",
+            "kicad",
+            "altium",
+            "eagle"
+          ],
+          "description": "Only for a board vcad can't place by itself (the refusal says so): the program it was made in. Ask the user, don't guess: a wrong answer gives a mirrored board. Used for this call only, not stored."
+        },
+        "confirm_typed_pads": {
+          "type": "boolean",
+          "description": "Only after a refusal that names parts with typed-in pads: confirms that those pads were typed with y up, seen from the front (as render_pcb shows them). Pads copied from KiCad have y down and must not be confirmed."
         }
       },
       "required": []
@@ -14221,6 +14276,23 @@
         "allow_blind_vias": {
           "type": "boolean",
           "description": "Confirm this board is going to a blind/buried-capable (HDI) fab process (default FALSE). Without it, a board with any non-through via is blocked by both validate_for_fab and export_gerber: standard fabs drill through vias only. With it, layer-pair drill files are written, one per via span."
+        },
+        "board_made_in": {
+          "type": "string",
+          "enum": [
+            "vcad_mcp",
+            "vcad_web",
+            "vcad_mac",
+            "loon",
+            "kicad",
+            "altium",
+            "eagle"
+          ],
+          "description": "Only for a board vcad can't place by itself (the refusal says so): the program it was made in. Ask the user, don't guess: a wrong answer gives a mirrored board. Used for this call only, not stored."
+        },
+        "confirm_typed_pads": {
+          "type": "boolean",
+          "description": "Only after a refusal that names parts with typed-in pads: confirms that those pads were typed with y up, seen from the front (as render_pcb shows them). Pads copied from KiCad have y down and must not be confirmed."
         }
       },
       "required": []

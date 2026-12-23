@@ -21,7 +21,7 @@
 import type { Pcb } from "@vcad/ir";
 import { createDocument } from "@vcad/ir";
 import {
-  parseKicadPcb,
+  parseKicadPcbWithWarnings,
   parseAltiumAsciiPcb,
   parseAltiumPcbDoc,
   parseAltiumPcbLib,
@@ -32,6 +32,7 @@ import { resolveWithinRoot } from "./safe-path.js";
 import { isRemoteDeployment } from "./remote.js";
 import { getPcbNodeIds } from "@vcad/core";
 import { getSession, registerSession } from "./session.js";
+import { markBoard, type BoardRecord } from "./board-y.js";
 import { behavior, type ToolDef } from "./tool-def.js";
 import type { ToolResult } from "./tool-result.js";
 
@@ -130,12 +131,18 @@ function readSourceBytes(input: ImportPcbInput, label: string): Buffer {
  * Wrap a parsed board as a PcbBoard session document (the same shape
  * place_components produces) so the returned id works with every PCB tool.
  */
-function registerBoard(pcb: Pcb, name: string, documentId?: string): string {
+function registerBoard(
+  pcb: Pcb,
+  name: string,
+  record: BoardRecord,
+  documentId?: string,
+): string {
   // Everything that can refuse happens before the first write.
   const doc = documentId ? getSession(documentId) : createDocument();
   if (documentId && getPcbNodeIds(doc).length > 0) {
     throw new Error(`Document ${documentId} already has a board; a document holds one. Nothing was changed.`);
   }
+  markBoard(pcb, record);
   const id = Math.max(0, ...Object.keys(doc.nodes).map(Number)) + 1;
   doc.nodes[String(id)] = {
     id,
@@ -167,6 +174,18 @@ function boardSummary(pcb: Pcb) {
       clearance: pcb.rules?.defaultRules?.clearance,
       via_diameter: pcb.rules?.defaultRules?.viaDiameter,
     },
+  };
+}
+
+/** What the import couldn't keep. Wrong copper comes first and in full; a long rest is cut. */
+export function importWarnings(all: string[]) {
+  if (all.length === 0) return {};
+  const wrong = all.filter((w) => w.includes("Don't make fabrication files"));
+  const rest = all.filter((w) => !wrong.includes(w));
+  const shown = 20;
+  const more = rest.length - shown;
+  return {
+    warnings: [...wrong, ...rest.slice(0, shown), ...(more > 0 ? [`and ${more} more`] : [])],
   };
 }
 
@@ -217,24 +236,25 @@ export async function importKicad(input: unknown) {
     return importError(e instanceof Error ? e.message : String(e));
   }
 
-  let pcb: Pcb | null;
+  let imported: Awaited<ReturnType<typeof parseKicadPcbWithWarnings>>;
   try {
-    pcb = await parseKicadPcb(content);
+    imported = await parseKicadPcbWithWarnings(content);
   } catch (e) {
     return importError(
       `Could not parse the KiCad file (${e instanceof Error ? e.message : String(e)}). ` +
         "Re-export from KiCad 7+ and confirm it is a .kicad_pcb board file (not a project or schematic).",
     );
   }
-  if (!pcb) {
+  if (!imported) {
     return importError(
       "KiCad parsing is unavailable (kernel WASM is missing parseKicadPcb) or the file produced no board.",
     );
   }
+  const { pcb, warnings } = imported;
 
   let documentId: string;
   try {
-    documentId = registerBoard(pcb, boardName(args), args.document_id);
+    documentId = registerBoard(pcb, boardName(args), { origin: "kicadPcb", y: "down" }, args.document_id);
   } catch (e) {
     return importError(e instanceof Error ? e.message : String(e));
   }
@@ -246,7 +266,7 @@ export async function importKicad(input: unknown) {
         text: JSON.stringify({
           success: true,
           document_id: documentId,
-          summary: boardSummary(pcb),
+          summary: { ...boardSummary(pcb), ...importWarnings(warnings) },
           ...(onlyPlacement
             ? {
                 note: "Placement + netlist only — the file carried no routed copper.",
@@ -331,7 +351,7 @@ export async function importAltium(input: unknown) {
 
   let documentId: string;
   try {
-    documentId = registerBoard(pcb, boardName(args), args.document_id);
+    documentId = registerBoard(pcb, boardName(args), { origin: "altium", y: "up" }, args.document_id);
   } catch (e) {
     return importError(e instanceof Error ? e.message : String(e));
   }
@@ -491,7 +511,7 @@ export async function importEagle(input: unknown) {
 
   let documentId: string;
   try {
-    documentId = registerBoard(pcb, boardName(args), args.document_id);
+    documentId = registerBoard(pcb, boardName(args), { origin: "eagle", y: "up" }, args.document_id);
   } catch (e) {
     return importError(e instanceof Error ? e.message : String(e));
   }
