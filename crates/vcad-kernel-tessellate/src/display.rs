@@ -17,7 +17,7 @@
 //!
 //! For display only. Volumes, slicing and export keep the full grid.
 
-use std::collections::{HashMap, HashSet};
+use vcad_kernel_math::hash::{HashMap, HashSet};
 
 use crate::TriangleMesh;
 
@@ -188,7 +188,8 @@ pub fn thin_feature_chains(mesh: &mut TriangleMesh, sag_tol: f64, max_turn: f64)
     // Edge → triangles, to find feature edges and edges that are not
     // two-manifold.
     let key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
-    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> = HashMap::with_capacity(n_tris * 2);
+    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> =
+        HashMap::with_capacity_and_hasher(n_tris * 2, Default::default());
     let mut of_vertex: Vec<Vec<u32>> = vec![Vec::new(); n_verts];
     for (t, tri) in tris.iter().enumerate() {
         if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
@@ -448,7 +449,7 @@ mod tests {
 
     /// Every edge used by exactly two triangles, once each way.
     fn closed(mesh: &TriangleMesh) -> bool {
-        let mut uses: HashMap<(u32, u32), i32> = HashMap::new();
+        let mut uses: HashMap<(u32, u32), i32> = HashMap::default();
         for t in mesh.indices.chunks(3) {
             for k in 0..3 {
                 *uses.entry((t[k], t[(k + 1) % 3])).or_default() += 1;

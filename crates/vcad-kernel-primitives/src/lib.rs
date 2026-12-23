@@ -101,10 +101,10 @@ pub fn make_cube(sx: f64, sy: f64, sz: f64) -> BRepSolid {
     ];
 
     // We need to track half-edges by (origin, dest) to pair twins later
-    let mut he_map: std::collections::HashMap<
+    let mut he_map: vcad_kernel_math::hash::HashMap<
         (vcad_kernel_topo::VertexId, vcad_kernel_topo::VertexId),
         HalfEdgeId,
-    > = std::collections::HashMap::new();
+    > = vcad_kernel_math::hash::HashMap::default();
 
     for (verts, plane_origin, x_dir, y_dir) in face_defs.iter() {
         let surface_idx = geom.add_surface(Box::new(Plane::new(*plane_origin, *x_dir, *y_dir)));
@@ -123,7 +123,7 @@ pub fn make_cube(sx: f64, sy: f64, sz: f64) -> BRepSolid {
     }
 
     // Pair twin half-edges (each edge only once)
-    let mut paired = std::collections::HashSet::new();
+    let mut paired = vcad_kernel_math::hash::HashSet::default();
     // Sorted: edge ids are assigned in this loop's order, and callers
     // (the fillet's edge extraction, then every boolean whose split
     // order follows face ids) inherit it — a HashMap walk made the same
@@ -182,10 +182,10 @@ pub fn make_wedge(sx: f64, sy: f64, sz: f64) -> BRepSolid {
     let v5 = topo.add_vertex(Point3::new(0.0, sy, sz));
 
     let mut all_faces = Vec::new();
-    let mut he_map: std::collections::HashMap<
+    let mut he_map: vcad_kernel_math::hash::HashMap<
         (vcad_kernel_topo::VertexId, vcad_kernel_topo::VertexId),
         HalfEdgeId,
-    > = std::collections::HashMap::new();
+    > = vcad_kernel_math::hash::HashMap::default();
 
     // Each face: (vertex order CCW from outside, plane origin, x_dir, y_dir).
     // Plane normal = x_dir × y_dir must point OUT of the solid.
@@ -241,7 +241,7 @@ pub fn make_wedge(sx: f64, sy: f64, sz: f64) -> BRepSolid {
     }
 
     // Pair twin half-edges.
-    let mut paired = std::collections::HashSet::new();
+    let mut paired = vcad_kernel_math::hash::HashSet::default();
     // Sorted: edge ids are assigned in this loop's order, and callers
     // (the fillet's edge extraction, then every boolean whose split
     // order follows face ids) inherit it — a HashMap walk made the same
@@ -308,10 +308,10 @@ pub fn make_prism(sides: u32, circumradius: f64, height: f64) -> BRepSolid {
     }
 
     let mut all_faces = Vec::new();
-    let mut he_map: std::collections::HashMap<
+    let mut he_map: vcad_kernel_math::hash::HashMap<
         (vcad_kernel_topo::VertexId, vcad_kernel_topo::VertexId),
         HalfEdgeId,
-    > = std::collections::HashMap::new();
+    > = vcad_kernel_math::hash::HashMap::default();
 
     // Side faces: each rectangle is v_bot[i], v_bot[i+1], v_top[i+1], v_top[i].
     // Plane: origin at bottom edge midpoint, x_dir along the edge (+CCW),
@@ -378,7 +378,7 @@ pub fn make_prism(sides: u32, circumradius: f64, height: f64) -> BRepSolid {
     }
 
     // Pair twin half-edges.
-    let mut paired = std::collections::HashSet::new();
+    let mut paired = vcad_kernel_math::hash::HashSet::default();
     // Sorted: edge ids are assigned in this loop's order, and callers
     // (the fillet's edge extraction, then every boolean whose split
     // order follows face ids) inherit it — a HashMap walk made the same

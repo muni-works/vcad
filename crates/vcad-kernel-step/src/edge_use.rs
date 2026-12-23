@@ -6,8 +6,9 @@
 //! and vcad's own reader builds an empty solid (#880). Entity counts look
 //! perfectly healthy in such a file, so this check walks the topology.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
+use vcad_kernel_math::hash::HashMap;
 
 use stepperoni::{StepFile, StepValue};
 
@@ -114,7 +115,7 @@ fn refs(v: Option<&StepValue>) -> Vec<u64> {
 
 fn edge_use_of(file: &StepFile) -> EdgeUseReport {
     let typed = |id: u64, ty: &str| file.get(id).filter(|e| e.type_name == ty);
-    let mut owner: HashMap<u64, String> = HashMap::new();
+    let mut owner: HashMap<u64, String> = HashMap::default();
     for e in file.entities.values() {
         if e.type_name == "MANIFOLD_SOLID_BREP" {
             if let (Some(StepValue::String(name)), Some(&shell)) =
@@ -135,7 +136,7 @@ fn edge_use_of(file: &StepFile) -> EdgeUseReport {
     let mut report = EdgeUseReport::default();
     for shell_id in shell_ids {
         let shell = &file.entities[&shell_id];
-        let mut uses: HashMap<u64, usize> = HashMap::new();
+        let mut uses: HashMap<u64, usize> = HashMap::default();
         for face_id in refs(shell.args.get(1)) {
             let Some(face) = file.get(face_id) else {
                 continue;

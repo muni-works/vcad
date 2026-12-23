@@ -1,7 +1,7 @@
 //! Trim vertex computation for fillet/chamfer operations.
 
-use std::collections::HashMap;
 use vcad_kernel_geom::{GeometryStore, Plane, SphereSurface};
+use vcad_kernel_math::hash::HashMap;
 use vcad_kernel_math::{Dir3, Point3, Vec3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_topo::{FaceId, HalfEdgeId, Orientation, Topology, VertexId};
@@ -41,7 +41,7 @@ pub(crate) fn fillet_edge_setbacks(
     max_setback: f64,
 ) -> HashMap<EdgeSetbackKey, f64> {
     let face_map: HashMap<FaceId, &FaceInfo> = faces.iter().map(|f| (f.face_id, f)).collect();
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for edge in edges {
         let (Some(fa), Some(fb)) = (face_map.get(&edge.face_a), face_map.get(&edge.face_b)) else {
             continue;
@@ -63,7 +63,7 @@ pub(crate) fn fillet_edge_setbacks(
 /// setback (chamfer semantics — the chamfer leg is `distance` along each
 /// face regardless of the dihedral angle).
 pub(crate) fn compute_trim_vertices(faces: &[FaceInfo], distance: f64) -> HashMap<TrimKey, Point3> {
-    compute_trim_vertices_with_setbacks(faces, distance, &HashMap::new())
+    compute_trim_vertices_with_setbacks(faces, distance, &HashMap::default())
 }
 
 /// Compute trim vertices for all vertices on all faces.
@@ -78,7 +78,7 @@ pub(crate) fn compute_trim_vertices_with_setbacks(
     distance: f64,
     setbacks: &HashMap<EdgeSetbackKey, f64>,
 ) -> HashMap<TrimKey, Point3> {
-    let mut trims = HashMap::new();
+    let mut trims = HashMap::default();
 
     for face in faces {
         let n = face.vertex_ids.len();

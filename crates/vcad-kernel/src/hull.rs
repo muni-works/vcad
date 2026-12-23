@@ -6,7 +6,7 @@
 //! result is exact for faceted inputs and as faithful as the tessellation for
 //! curved ones.
 
-use std::collections::HashSet;
+use vcad_kernel_math::hash::HashSet;
 
 use vcad_kernel_tessellate::TriangleMesh;
 
@@ -64,7 +64,7 @@ impl Face {
 pub fn convex_hull(points: &[P]) -> Option<TriangleMesh> {
     // Drop non-finite input and exact duplicates (tessellations share seam
     // vertices many times over).
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let pts: Vec<P> = points
         .iter()
         .copied()
@@ -286,7 +286,7 @@ mod tests {
         pts.push([0.0, 0.0, 1.0]);
         pts.push([0.0, 0.0, -1.0]);
         let m = convex_hull(&pts).unwrap();
-        let mut edges = std::collections::HashMap::new();
+        let mut edges = vcad_kernel_math::hash::HashMap::default();
         for t in m.indices.chunks(3) {
             for k in 0..3 {
                 *edges.entry((t[k], t[(k + 1) % 3])).or_insert(0) += 1;

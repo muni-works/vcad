@@ -1,8 +1,8 @@
 //! STEP file reader: converts parsed STEP data to BRepSolid.
 
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use vcad_kernel_math::hash::{HashMap, HashSet};
 
 use crate::entities::{
     curves::{parse_curve, StepCurve},
@@ -263,7 +263,7 @@ pub struct ReadResult {
 /// copy (same origin, edge and twin) for this loop. Returns how many were
 /// copied.
 fn claim_loop_half_edges(topo: &mut Topology, hes: &mut [HalfEdgeId]) -> usize {
-    let mut seen: HashSet<HalfEdgeId> = HashSet::new();
+    let mut seen: HashSet<HalfEdgeId> = HashSet::default();
     let mut copied = 0;
     for he in hes.iter_mut() {
         let taken = topo.half_edges[*he].loop_id.is_some() || !seen.insert(*he);
@@ -585,11 +585,11 @@ impl<'a> StepReader<'a> {
     pub(crate) fn new(file: &'a StepFile) -> Self {
         Self {
             file,
-            vertex_map: HashMap::new(),
-            edge_map: HashMap::new(),
-            half_edge_map: HashMap::new(),
-            surface_map: HashMap::new(),
-            subdivided_edges: HashMap::new(),
+            vertex_map: HashMap::default(),
+            edge_map: HashMap::default(),
+            half_edge_map: HashMap::default(),
+            surface_map: HashMap::default(),
+            subdivided_edges: HashMap::default(),
             length_scale: length_unit_mm(file),
             progress: None,
         }
@@ -619,7 +619,7 @@ impl<'a> StepReader<'a> {
 
         // rep -> related reps, via SHAPE_REPRESENTATION_RELATIONSHIP (both
         // directions: the relationship's orientation varies by writer).
-        let mut linked: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut linked: HashMap<u64, Vec<u64>> = HashMap::default();
         for rel in self
             .file
             .entities_of_type("SHAPE_REPRESENTATION_RELATIONSHIP")
@@ -635,7 +635,7 @@ impl<'a> StepReader<'a> {
         }
 
         let mut ids = Vec::new();
-        let mut visited: HashSet<u64> = HashSet::new();
+        let mut visited: HashSet<u64> = HashSet::default();
         // Seed the walk in entity-id order: `entities_of_type` iterates a
         // HashMap, so without the sort the imported solid order would differ
         // from run to run.
@@ -775,7 +775,7 @@ impl<'a> StepReader<'a> {
         &mut self,
         solid_id: u64,
     ) -> Result<(BRepSolid, SolidImportReport), StepError> {
-        use std::collections::HashSet;
+        use vcad_kernel_math::hash::HashSet;
 
         let mut topo = Topology::new();
         let mut geom = GeometryStore::new();
@@ -793,7 +793,7 @@ impl<'a> StepReader<'a> {
         }
 
         // Track faces we skip due to unsupported surface types
-        let mut skipped_faces: HashSet<u64> = HashSet::new();
+        let mut skipped_faces: HashSet<u64> = HashSet::default();
         let mut solid_report = SolidImportReport {
             solid_id,
             total_faces: step_shell.face_ids.len(),
@@ -954,7 +954,7 @@ impl<'a> StepReader<'a> {
         // Third pass: create loops, faces, and shell
         let mut vcad_face_ids = Vec::new();
         // Plane surface index -> index of its normal-flipped copy.
-        let mut flipped_planes: HashMap<usize, usize> = HashMap::new();
+        let mut flipped_planes: HashMap<usize, usize> = HashMap::default();
         let mut reoriented_faces = 0usize;
         let mut reused_half_edges = 0usize;
         let mut demoted_outer_bounds = 0usize;

@@ -15,8 +15,8 @@
 
 use crate::provenance::{DegradeEvent, LossKind};
 use crate::{resolve_segments, Solid, SolidRepr};
-use std::collections::HashMap;
 use vcad_kernel_booleans::{mesh_union_all, DegradeReason};
+use vcad_kernel_math::hash::HashMap;
 use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_tessellate::TriangleMesh;
 
@@ -174,7 +174,7 @@ fn dilate(mesh: &mut TriangleMesh, d: f64) {
         )
     };
     let mut group_of = vec![0usize; nv];
-    let mut groups: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let mut groups: HashMap<(i64, i64, i64), usize> = HashMap::default();
     for (i, g) in group_of.iter_mut().enumerate() {
         let len = groups.len();
         *g = *groups.entry(key(pos(i))).or_insert(len);

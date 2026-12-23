@@ -10,6 +10,7 @@
 //! [`predicates`] module, which use adaptive-precision arithmetic
 //! for robust geometric computations.
 
+pub mod hash;
 pub mod predicates;
 
 pub use tang::Scalar;

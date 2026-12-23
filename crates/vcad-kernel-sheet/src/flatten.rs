@@ -40,7 +40,7 @@ use crate::bend_table::{BendTable, KFactorSource};
 use crate::model::{Bend, BendDirection, Frame, Panel, SheetMetalModel};
 use crate::poly2d::signed_area_f;
 use crate::unfold::{unfold, UnfoldError};
-use std::collections::HashMap;
+use vcad_kernel_math::hash::HashMap;
 use vcad_kernel_math::{Point2, Point3, Vec3};
 
 /// Borrowed triangle mesh: `positions` is `[x, y, z, ...]`, `indices` is
@@ -255,7 +255,7 @@ struct FacePair {
 }
 
 fn weld(mesh: MeshView<'_>) -> (Vec<Point3>, Vec<[usize; 3]>) {
-    let mut map: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let mut map: HashMap<(i64, i64, i64), usize> = HashMap::default();
     let mut verts: Vec<Point3> = Vec::new();
     let mut remap = vec![usize::MAX; mesh.positions.len() / 3];
     for (i, slot) in remap.iter_mut().enumerate() {
@@ -320,7 +320,7 @@ fn mesh_volume(verts: &[Point3], tris: &[[usize; 3]]) -> f64 {
 
 /// Undirected-edge → incident triangle ids.
 fn edge_map(tris: &[[usize; 3]]) -> HashMap<(usize, usize), Vec<usize>> {
-    let mut m: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    let mut m: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
     for (ti, t) in tris.iter().enumerate() {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -410,13 +410,13 @@ fn cluster_planes(
 /// Boundary loops of a triangle set, as vertex-index rings. A directed edge
 /// with no opposite twin inside the set is on the boundary.
 fn boundary_loops(tri: &[Tri], set: &[usize]) -> Vec<Vec<usize>> {
-    let mut dir: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut dir: HashMap<(usize, usize), usize> = HashMap::default();
     for &t in set {
         for k in 0..3 {
             *dir.entry((tri[t].v[k], tri[t].v[(k + 1) % 3])).or_insert(0) += 1;
         }
     }
-    let mut next: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut next: HashMap<usize, Vec<usize>> = HashMap::default();
     for &(a, b) in dir.keys() {
         if !dir.contains_key(&(b, a)) {
             next.entry(a).or_default().push(b);
@@ -592,7 +592,7 @@ pub fn flatten_solid(
     // round-trip below is what turns that into a loud failure.
 
     // cluster id → panel index
-    let mut panel_of_cluster: HashMap<usize, usize> = HashMap::new();
+    let mut panel_of_cluster: HashMap<usize, usize> = HashMap::default();
     for (i, p) in kept.iter().enumerate() {
         panel_of_cluster.insert(p.outer, i);
         panel_of_cluster.insert(p.inner, i);
@@ -926,7 +926,7 @@ fn detect_bend(
     }
 
     // Grow each seed's component; keep components that also touch panel j.
-    let mut visited: HashMap<usize, usize> = HashMap::new();
+    let mut visited: HashMap<usize, usize> = HashMap::default();
     let mut comps: Vec<BandComp> = Vec::new();
     for &s in &seeds {
         if visited.contains_key(&s) {

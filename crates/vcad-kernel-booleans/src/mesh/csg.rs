@@ -407,7 +407,7 @@ const TJUNCTION_EPS: f64 = 2e-3;
 /// order the full scan visited them in, so the output is unchanged.
 struct StitchGrid {
     inv: f64,
-    cells: std::collections::HashMap<[i64; 3], Vec<u32>>,
+    cells: vcad_kernel_math::hash::HashMap<[i64; 3], Vec<u32>>,
     n: usize,
 }
 
@@ -432,8 +432,8 @@ impl StitchGrid {
         // than a few tolerances.
         let cell = (extent / (points.len().max(1) as f64).cbrt()).max(4.0 * TJUNCTION_EPS);
         let inv = 1.0 / cell;
-        let mut cells: std::collections::HashMap<[i64; 3], Vec<u32>> =
-            std::collections::HashMap::new();
+        let mut cells: vcad_kernel_math::hash::HashMap<[i64; 3], Vec<u32>> =
+            vcad_kernel_math::hash::HashMap::default();
         for (i, p) in points.iter().enumerate() {
             cells
                 .entry(Self::key(inv, p.x, p.y, p.z))
@@ -505,7 +505,8 @@ fn triangulate(polys: &[Polygon], stitch: &[Point3]) -> (TriangleMesh, Vec<Point
     // mesh back loses more precision than the 1e-7 dedup cell, so a
     // stitched point would no longer merge with the crack vertex it heals.
     let mut reps: Vec<Point3> = Vec::new();
-    let mut cache: std::collections::HashMap<[i64; 3], u32> = std::collections::HashMap::new();
+    let mut cache: vcad_kernel_math::hash::HashMap<[i64; 3], u32> =
+        vcad_kernel_math::hash::HashMap::default();
     let mut push = |p: &Point3, mesh: &mut TriangleMesh, reps: &mut Vec<Point3>| -> u32 {
         let key = [
             (p.x * 1e7).round() as i64,
@@ -608,7 +609,8 @@ fn polygons_to_mesh(polys: &[Polygon]) -> TriangleMesh {
         if open.is_empty() {
             break;
         }
-        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut seen: vcad_kernel_math::hash::HashSet<u32> =
+            vcad_kernel_math::hash::HashSet::default();
         let mut stitch: Vec<Point3> = Vec::new();
         for &(a, b) in &open {
             for idx in [a, b] {
@@ -652,8 +654,8 @@ fn polygons_to_mesh(polys: &[Polygon]) -> TriangleMesh {
 /// Both are removed by keeping, for each vertex triple, |forward −
 /// backward| copies of whichever orientation dominates.
 fn cancel_duplicate_triangles(mesh: &mut TriangleMesh) {
-    let mut seen: std::collections::HashMap<[u32; 3], (i32, usize)> =
-        std::collections::HashMap::new();
+    let mut seen: vcad_kernel_math::hash::HashMap<[u32; 3], (i32, usize)> =
+        vcad_kernel_math::hash::HashMap::default();
     for (t, tri) in mesh.indices.chunks(3).enumerate() {
         let mut key = [tri[0], tri[1], tri[2]];
         key.sort_unstable();
@@ -709,7 +711,8 @@ fn collapse_degenerate_triangles(mesh: &mut TriangleMesh) {
                 mesh.vertices[k + 2] as f64,
             )
         };
-        let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut remap: vcad_kernel_math::hash::HashMap<u32, u32> =
+            vcad_kernel_math::hash::HashMap::default();
         for tri in mesh.indices.chunks(3) {
             let (a, b, c) = (tri[0], tri[1], tri[2]);
             let (pa, pb, pc) = (v(a), v(b), v(c));
@@ -766,7 +769,8 @@ fn snap_boundary_vertices(mesh: &mut TriangleMesh, reps: &[Point3], open: &[(u32
     verts.dedup();
     // Map each boundary vertex to the lowest-index boundary vertex within
     // tolerance (tiny sets: a handful of edges by the time we get here).
-    let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut remap: vcad_kernel_math::hash::HashMap<u32, u32> =
+        vcad_kernel_math::hash::HashMap::default();
     for (i, &vi) in verts.iter().enumerate() {
         if remap.contains_key(&vi) {
             continue;
@@ -805,12 +809,13 @@ const HOLE_PERIMETER_EPS: f64 = 0.5;
 /// into directed loops (a hole traverses each missing directed edge), and
 /// any loop short enough to be a dropped-sliver artifact is filled.
 fn fill_small_holes(mesh: &mut TriangleMesh, reps: &[Point3], open: &[(u32, u32)]) {
-    let openset: std::collections::HashSet<(u32, u32)> = open.iter().copied().collect();
+    let openset: vcad_kernel_math::hash::HashSet<(u32, u32)> = open.iter().copied().collect();
     // The surface contains directed edge (a, b) exactly once; the cap must
     // supply (b, a). Chain successor b → a; a duplicate key means a
     // non-manifold boundary vertex — leave those loops alone.
-    let mut succ: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut bad: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut succ: vcad_kernel_math::hash::HashMap<u32, u32> =
+        vcad_kernel_math::hash::HashMap::default();
+    let mut bad: vcad_kernel_math::hash::HashSet<u32> = vcad_kernel_math::hash::HashSet::default();
     for tri in mesh.indices.chunks(3) {
         for k in 0..3 {
             let a = tri[k];
@@ -820,7 +825,7 @@ fn fill_small_holes(mesh: &mut TriangleMesh, reps: &[Point3], open: &[(u32, u32)
             }
         }
     }
-    let mut done: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut done: vcad_kernel_math::hash::HashSet<u32> = vcad_kernel_math::hash::HashSet::default();
     // Sorted, not hash order: which loop a chain is walked from decides
     // which loops get capped when two share a vertex, so an unsorted
     // `succ.keys()` made the output differ run to run. Callers diff STLs

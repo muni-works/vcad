@@ -14,7 +14,7 @@
 
 use crate::model::{Bend, BendId, PanelId, SheetMetalModel};
 use serde::Serialize;
-use std::collections::HashSet;
+use vcad_kernel_math::hash::HashSet;
 
 /// One step in a bend sequence.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -80,7 +80,7 @@ fn bend_depths(model: &SheetMetalModel) -> Vec<usize> {
         return depths;
     }
     let mut panel_depth = vec![0usize; model.panels.len()];
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     visited.insert(model.root);
     let mut queue = std::collections::VecDeque::new();
     queue.push_back(model.root);

@@ -16,7 +16,7 @@
 //! segment explains, or one two segments explain equally well, stays
 //! anonymous rather than taking a guessed name.
 
-use std::collections::HashMap;
+use vcad_kernel_math::hash::HashMap;
 
 use vcad_kernel_geom::{CylinderSurface, Plane, SurfaceKind};
 use vcad_kernel_math::{Point3, Vec3};
@@ -84,7 +84,7 @@ pub fn seed_extrude_names(
     let topo = &brep.topology;
     let shell = &topo.shells[topo.solids[brep.solid_id].outer_shell];
     // name → faces carrying it, so split walls get deterministic ordinals.
-    let mut groups: HashMap<FaceName, Vec<([i64; 3], FaceId)>> = HashMap::new();
+    let mut groups: HashMap<FaceName, Vec<([i64; 3], FaceId)>> = HashMap::default();
     for &face_id in &shell.faces {
         let face = &topo.faces[face_id];
         let surface = brep.geometry.surfaces[face.surface_index].as_ref();

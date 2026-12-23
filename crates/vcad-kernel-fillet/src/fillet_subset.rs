@@ -36,8 +36,8 @@
 //! the same tangent-point / arc-sampling formulas, so coincident points
 //! quantize to a single welded vertex and the result is watertight.
 
-use std::collections::{HashMap, HashSet};
 use vcad_kernel_geom::{CylinderSurface, GeometryStore, Plane, SurfaceKind};
+use vcad_kernel_math::hash::{HashMap, HashSet};
 use vcad_kernel_math::{Dir3, Point3, Vec3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_topo::{EdgeId, FaceId, HalfEdgeId, Orientation, ShellType, Topology, VertexId};
@@ -120,7 +120,7 @@ pub(crate) fn is_plane_plane_chain_set(brep: &BRepSolid, edge_ids: &[EdgeId], ra
     let face_normal: HashMap<FaceId, Vec3> = faces.iter().map(|f| (f.face_id, f.normal)).collect();
 
     // Faces incident to each vertex (for the trihedral test).
-    let mut faces_at_vertex: HashMap<VertexId, HashSet<FaceId>> = HashMap::new();
+    let mut faces_at_vertex: HashMap<VertexId, HashSet<FaceId>> = HashMap::default();
     for f in &faces {
         for &v in &f.vertex_ids {
             faces_at_vertex.entry(v).or_default().insert(f.face_id);
@@ -128,7 +128,7 @@ pub(crate) fn is_plane_plane_chain_set(brep: &BRepSolid, edge_ids: &[EdgeId], ra
     }
 
     let mut matched = 0usize;
-    let mut at_vertex: HashMap<VertexId, Vec<&crate::topology::EdgeInfo>> = HashMap::new();
+    let mut at_vertex: HashMap<VertexId, Vec<&crate::topology::EdgeInfo>> = HashMap::default();
     for e in &edges {
         if !selected.contains(&e.edge_id) {
             continue;
@@ -278,7 +278,7 @@ pub(crate) fn fillet_plane_chain_edges(
     let face_normal: HashMap<FaceId, Vec3> = faces.iter().map(|f| (f.face_id, f.normal)).collect();
 
     // Precompute blend geometry for every selected edge.
-    let mut blends: HashMap<EdgeId, BlendGeom> = HashMap::new();
+    let mut blends: HashMap<EdgeId, BlendGeom> = HashMap::default();
     let mut results: Vec<FilletResult> = Vec::new();
     for e in &edges {
         if !selected.contains(&e.edge_id) {
@@ -320,7 +320,7 @@ pub(crate) fn fillet_plane_chain_edges(
     }
 
     // Selected edges touching each vertex (1 = cap end, 2 = miter corner).
-    let mut edges_at_vertex: HashMap<VertexId, Vec<EdgeId>> = HashMap::new();
+    let mut edges_at_vertex: HashMap<VertexId, Vec<EdgeId>> = HashMap::default();
     for (&eid, b) in &blends {
         edges_at_vertex.entry(b.v_start).or_default().push(eid);
         edges_at_vertex.entry(b.v_end).or_default().push(eid);
@@ -332,7 +332,7 @@ pub(crate) fn fillet_plane_chain_edges(
     // Precompute every miter corner's shared face and trim curve. Both
     // blends at the corner reference the SAME point list, so their welding
     // along the miter is exact by construction.
-    let mut miters: HashMap<VertexId, MiterCorner> = HashMap::new();
+    let mut miters: HashMap<VertexId, MiterCorner> = HashMap::default();
     for (&v, eids) in &edges_at_vertex {
         if eids.len() != 2 {
             continue;
@@ -358,7 +358,7 @@ pub(crate) fn fillet_plane_chain_edges(
 
     let mut new_topo = Topology::new();
     let mut new_geom = GeometryStore::new();
-    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::new();
+    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::default();
     let mut all_faces: Vec<FaceId> = Vec::new();
 
     // 1. Rebuild every original face with the correct local modification.

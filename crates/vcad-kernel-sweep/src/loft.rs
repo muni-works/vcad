@@ -289,7 +289,7 @@ where
 }
 
 fn pair_twin_half_edges(topo: &mut Topology, he_map: &FxHashMap<([i64; 3], [i64; 3]), HalfEdgeId>) {
-    let mut paired = std::collections::HashSet::new();
+    let mut paired = vcad_kernel_math::hash::HashSet::default();
 
     for (&(origin_key, dest_key), &he_id) in he_map {
         if paired.contains(&(dest_key, origin_key)) {

@@ -4,8 +4,8 @@
 //! parent-child relationships, and `REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION`
 //! transforms to build a [`StepAssembly`] containing named parts and instances.
 
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use vcad_kernel_math::hash::{HashMap, HashSet};
 
 use crate::entities::{parse_any_axis_placement, EntityArgs};
 use crate::error::StepError;
@@ -208,8 +208,8 @@ pub fn solid_occurrences(file: &StepFile) -> Result<Vec<SolidOccurrence>, StepEr
         .enumerate()
         .map(|(i, p)| (p.id.as_str(), i))
         .collect();
-    let mut children: HashMap<&str, Vec<&StepInstance>> = HashMap::new();
-    let mut is_child: HashSet<&str> = HashSet::new();
+    let mut children: HashMap<&str, Vec<&StepInstance>> = HashMap::default();
+    let mut is_child: HashSet<&str> = HashSet::default();
     let mut flat_roots: Vec<&StepInstance> = Vec::new();
     for inst in &asm.instances {
         match &inst.parent_id {
@@ -305,7 +305,7 @@ impl<'a> AssemblyReader<'a> {
         // PRODUCT(name, id, description, (contexts))
         //   arg[0] = name (string)
         // ---------------------------------------------------------------
-        let mut product_name: HashMap<u64, String> = HashMap::new();
+        let mut product_name: HashMap<u64, String> = HashMap::default();
         for e in self.file.entities_of_type("PRODUCT") {
             if let Some(name) = e.args.first().and_then(|v| v.as_string()) {
                 product_name.insert(e.id, name.to_owned());
@@ -317,7 +317,7 @@ impl<'a> AssemblyReader<'a> {
         // PRODUCT_DEFINITION_FORMATION(id, description, product_ref)
         //   arg[2] = product entity ref
         // ---------------------------------------------------------------
-        let mut formation_to_product: HashMap<u64, u64> = HashMap::new();
+        let mut formation_to_product: HashMap<u64, u64> = HashMap::default();
         for e in self.file.entities_of_type("PRODUCT_DEFINITION_FORMATION") {
             if let Ok(prod_id) = e.entity_ref(2) {
                 formation_to_product.insert(e.id, prod_id);
@@ -329,7 +329,7 @@ impl<'a> AssemblyReader<'a> {
         // PRODUCT_DEFINITION(id, description, formation_ref, context_ref)
         //   arg[2] = PRODUCT_DEFINITION_FORMATION ref
         // ---------------------------------------------------------------
-        let mut pd_name: HashMap<u64, String> = HashMap::new();
+        let mut pd_name: HashMap<u64, String> = HashMap::default();
         for e in self.file.entities_of_type("PRODUCT_DEFINITION") {
             if let Ok(form_id) = e.entity_ref(2) {
                 if let Some(&prod_id) = formation_to_product.get(&form_id) {
@@ -349,7 +349,7 @@ impl<'a> AssemblyReader<'a> {
         // PRODUCT_DEFINITION_SHAPE(id, description, product_def_or_relationship)
         //   arg[2] = PRODUCT_DEFINITION ref (or PRODUCT_DEFINITION_RELATIONSHIP)
         // ---------------------------------------------------------------
-        let mut pd_shape_to_pd: HashMap<u64, u64> = HashMap::new();
+        let mut pd_shape_to_pd: HashMap<u64, u64> = HashMap::default();
         for e in self.file.entities_of_type("PRODUCT_DEFINITION_SHAPE") {
             if let Ok(pd_id) = e.entity_ref(2) {
                 // Only register if the reference points to a PRODUCT_DEFINITION
@@ -370,8 +370,8 @@ impl<'a> AssemblyReader<'a> {
         //   arg[0] = PRODUCT_DEFINITION_SHAPE ref
         //   arg[1] = shape representation ref
         // ---------------------------------------------------------------
-        let mut shape_rep_to_pd: HashMap<u64, u64> = HashMap::new();
-        let mut pd_to_shape_reps: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut shape_rep_to_pd: HashMap<u64, u64> = HashMap::default();
+        let mut pd_to_shape_reps: HashMap<u64, Vec<u64>> = HashMap::default();
 
         for e in self
             .file
@@ -392,7 +392,7 @@ impl<'a> AssemblyReader<'a> {
         //   arg[1] = list of items (MANIFOLD_SOLID_BREP or AXIS2_PLACEMENT_3D refs)
         // SHAPE_REPRESENTATION has the same structure.
         // ---------------------------------------------------------------
-        let mut shape_rep_to_solids: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut shape_rep_to_solids: HashMap<u64, Vec<u64>> = HashMap::default();
 
         for type_name in &[
             "ADVANCED_BREP_SHAPE_REPRESENTATION",
@@ -425,7 +425,7 @@ impl<'a> AssemblyReader<'a> {
         // components, and following them would graft a child's geometry onto
         // its parent.
         // ---------------------------------------------------------------
-        let mut rep_links: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut rep_links: HashMap<u64, Vec<u64>> = HashMap::default();
         for e in self
             .file
             .entities_of_type("SHAPE_REPRESENTATION_RELATIONSHIP")
@@ -472,7 +472,7 @@ impl<'a> AssemblyReader<'a> {
         let has_pd_hierarchy = !pd_name.is_empty();
 
         let mut parts: Vec<StepPart> = Vec::new();
-        let mut pd_to_part_idx: HashMap<u64, usize> = HashMap::new();
+        let mut pd_to_part_idx: HashMap<u64, usize> = HashMap::default();
 
         if has_pd_hierarchy {
             // Build one part per PD that has solid geometry
@@ -564,7 +564,7 @@ impl<'a> AssemblyReader<'a> {
         //   rep2 = child shape rep
         //   transform = ITEM_DEFINED_TRANSFORMATION ref
         // ---------------------------------------------------------------
-        let mut transform_map: HashMap<u64, StepPlacement> = HashMap::new();
+        let mut transform_map: HashMap<u64, StepPlacement> = HashMap::default();
         for e in self.file.entities_of_type("ITEM_DEFINED_TRANSFORMATION") {
             if let Ok(axis1_id) = e.entity_ref(2) {
                 if let Ok(placement) = parse_any_axis_placement(self.file, axis1_id) {
@@ -599,7 +599,7 @@ impl<'a> AssemblyReader<'a> {
         let mut nauo_counter = 0u64;
 
         // Build RRWT lookup: (parent_rep_id, child_rep_id) → transform_id
-        let mut rrwt_transforms: HashMap<(u64, u64), u64> = HashMap::new();
+        let mut rrwt_transforms: HashMap<(u64, u64), u64> = HashMap::default();
         for e in self
             .file
             .entities_of_type("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")

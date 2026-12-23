@@ -108,8 +108,8 @@ pub fn mesh_report(mesh: &TriangleMesh) -> MeshReport {
             (mesh.vertices[vi * 3 + 2] as f64 / quantum).round() as i64,
         ]
     };
-    let mut net: std::collections::HashMap<([i64; 3], [i64; 3]), i64> =
-        std::collections::HashMap::new();
+    let mut net: vcad_kernel_math::hash::HashMap<([i64; 3], [i64; 3]), i64> =
+        vcad_kernel_math::hash::HashMap::default();
     for t in 0..mesh.indices.len() / 3 {
         for k in 0..3 {
             let x = vkey(mesh.indices[t * 3 + k] as usize);
@@ -124,8 +124,8 @@ pub fn mesh_report(mesh: &TriangleMesh) -> MeshReport {
             }
         }
     }
-    let mut uses: std::collections::HashMap<([i64; 3], [i64; 3]), usize> =
-        std::collections::HashMap::new();
+    let mut uses: vcad_kernel_math::hash::HashMap<([i64; 3], [i64; 3]), usize> =
+        vcad_kernel_math::hash::HashMap::default();
     for t in 0..mesh.indices.len() / 3 {
         for k in 0..3 {
             let x = vkey(mesh.indices[t * 3 + k] as usize);
@@ -454,7 +454,7 @@ fn surface_runs(mesh: &TriangleMesh, other: &TriangleMesh, skin: f64, inside: bo
         })
     };
     let clear = |p: Point3| around(p).all(|q| index.contains(&q) == inside);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = vcad_kernel_math::hash::HashSet::default();
     for t in mesh.indices.as_chunks::<3>().0 {
         for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             let (p, q) = (point(mesh, i), point(mesh, j));

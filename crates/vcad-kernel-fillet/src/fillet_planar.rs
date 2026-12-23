@@ -1,7 +1,7 @@
 //! Planar fillet — cylindrical blend between two planar faces.
 
-use std::collections::HashMap;
 use vcad_kernel_geom::{CylinderSurface, GeometryStore, Plane, SurfaceKind};
+use vcad_kernel_math::hash::HashMap;
 use vcad_kernel_math::{Dir3, Point3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_topo::{FaceId, HalfEdgeId, Orientation, ShellType, Topology, VertexId};
@@ -81,7 +81,7 @@ pub fn fillet_all_edges_checked(
     }
     let face_map: HashMap<FaceId, &FaceInfo> = faces.iter().map(|f| (f.face_id, f)).collect();
 
-    let mut vertex_edges: HashMap<VertexId, Vec<&EdgeInfo>> = HashMap::new();
+    let mut vertex_edges: HashMap<VertexId, Vec<&EdgeInfo>> = HashMap::default();
     for edge in &edges {
         vertex_edges.entry(edge.v_start).or_default().push(edge);
         vertex_edges.entry(edge.v_end).or_default().push(edge);
@@ -89,7 +89,7 @@ pub fn fillet_all_edges_checked(
 
     let mut new_topo = Topology::new();
     let mut new_geom = GeometryStore::new();
-    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::new();
+    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::default();
 
     let get_or_create_vertex =
         |cache: &mut HashMap<[i64; 3], VertexId>, topo: &mut Topology, pos: Point3| -> VertexId {

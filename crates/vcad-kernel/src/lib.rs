@@ -2739,8 +2739,8 @@ impl Solid {
     /// records); every other kind by surface record. `None` when the solid
     /// has no B-rep.
     pub fn smooth_face_groups(&self) -> Option<Vec<u32>> {
-        use std::collections::HashMap;
         use vcad_kernel_geom::{CylinderSurface, Plane, SphereSurface};
+        use vcad_kernel_math::hash::HashMap;
         use vcad_kernel_topo::Orientation;
 
         let brep = self.brep()?;
@@ -2758,7 +2758,7 @@ impl Solid {
             Sphere([i64; 3], i64, bool),
             Record(usize, bool),
         }
-        let mut first: HashMap<Key, u32> = HashMap::new();
+        let mut first: HashMap<Key, u32> = HashMap::default();
         let mut groups = Vec::with_capacity(shell.faces.len());
         for (ordinal, &face_id) in shell.faces.iter().enumerate() {
             let face = &topo.faces[face_id];
@@ -4827,7 +4827,7 @@ mod tests {
 
         let (sphere_surfaces, sphere_faces, shell_face_count) = match &filleted.repr {
             SolidRepr::BRep(b) => {
-                let sphere_surf_idxs: std::collections::HashSet<usize> = b
+                let sphere_surf_idxs: vcad_kernel_math::hash::HashSet<usize> = b
                     .geometry
                     .surfaces
                     .iter()

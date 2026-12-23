@@ -1,7 +1,7 @@
 //! Revolve operation: create a solid by rotating a profile around an axis.
 
-use std::collections::HashMap;
 use std::f64::consts::PI;
+use vcad_kernel_math::hash::HashMap;
 
 use vcad_kernel_geom::{ConeSurface, CylinderSurface, GeometryStore, Plane};
 use vcad_kernel_math::{Dir3, Point3, Tolerance, Vec3};
@@ -114,7 +114,7 @@ pub fn revolve(
     let mut geom = GeometryStore::new();
 
     // Vertex cache
-    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::new();
+    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::default();
 
     let quantize_pt = |p: Point3| -> [i64; 3] {
         [
@@ -181,7 +181,7 @@ pub fn revolve(
     let end_verts: Vec<VertexId> = rings[n_rings - 1].clone();
 
     let mut all_faces = Vec::new();
-    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::new();
+    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::default();
 
     // Build revolution faces for each line segment
     for (i, seg) in profile.segments.iter().enumerate() {
@@ -735,7 +735,7 @@ where
 }
 
 fn pair_twin_half_edges(topo: &mut Topology, he_map: &HashMap<([i64; 3], [i64; 3]), HalfEdgeId>) {
-    let mut paired = std::collections::HashSet::new();
+    let mut paired = vcad_kernel_math::hash::HashSet::default();
 
     for (&(origin_key, dest_key), &he_id) in he_map {
         // A full-circle rim starts and ends at one vertex; looked up in

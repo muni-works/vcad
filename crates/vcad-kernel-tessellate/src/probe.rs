@@ -33,8 +33,8 @@
 //! Pose ops apply in the order written. Mesh paths resolve relative to the
 //! probe file's directory.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use vcad_kernel_math::hash::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -216,7 +216,7 @@ pub fn build_assembly<F>(suite: &ProbeSuite, mut load: F) -> Result<Assembly, Pr
 where
     F: FnMut(&str) -> Result<TriangleMesh, ProbeError>,
 {
-    let mut cache: HashMap<String, TriangleMesh> = HashMap::new();
+    let mut cache: HashMap<String, TriangleMesh> = HashMap::default();
     let mut asm = Assembly::new();
     for part in &suite.parts {
         if !cache.contains_key(&part.mesh) {

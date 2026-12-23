@@ -34,8 +34,8 @@
 mod profile;
 pub use profile::seed_extrude_names;
 
-use std::collections::HashMap;
 use std::fmt;
+use vcad_kernel_math::hash::HashMap;
 
 use vcad_kernel_geom::{
     ConeSurface, CylinderSurface, Plane, SphereSurface, Surface, SurfaceKind, TorusSurface,
@@ -222,7 +222,7 @@ pub fn seed_names(brep: &BRepSolid, scope: &str) -> NameMap {
     }
 
     let mut map = NameMap::new();
-    let mut by_tag: HashMap<String, Vec<([i64; 3], FaceId)>> = HashMap::new();
+    let mut by_tag: HashMap<String, Vec<([i64; 3], FaceId)>> = HashMap::default();
     for (tag, qc, id) in entries {
         by_tag.entry(tag).or_default().push((qc, id));
     }
@@ -369,7 +369,7 @@ fn propagate_from(inputs: &[(&BRepSolid, &NameMap)], out: &BRepSolid) -> NameMap
     }
 
     // Disambiguate split siblings with a deterministic ordinal.
-    let mut by_name: HashMap<FaceName, Vec<([i64; 3], FaceId)>> = HashMap::new();
+    let mut by_name: HashMap<FaceName, Vec<([i64; 3], FaceId)>> = HashMap::default();
     for (name, qc, id) in inherited {
         by_name.entry(name).or_default().push((qc, id));
     }
@@ -801,7 +801,12 @@ mod tests {
         // 6 lateral walls + 2 caps, all uniquely named (axis-aligned walls
         // get semantic tags, the rest get plane.N ordinals).
         assert_eq!(n1.len(), 8);
-        assert_eq!(n1.iter().collect::<std::collections::HashSet<_>>().len(), 8);
+        assert_eq!(
+            n1.iter()
+                .collect::<vcad_kernel_math::hash::HashSet<_>>()
+                .len(),
+            8
+        );
         assert!(n1.iter().any(|n| n.contains(":plane.")));
         assert_eq!(n1, names_of(&m2));
     }

@@ -87,7 +87,8 @@ pub fn apply_creased_normals(mesh: &mut TriangleMesh, crease_angle_rad: f64) {
     let face_normals = effective;
 
     // --- Step 2: group corners by welded position.
-    let mut groups: std::collections::HashMap<u64, Vec<u32>> = std::collections::HashMap::new();
+    let mut groups: vcad_kernel_math::hash::HashMap<u64, Vec<u32>> =
+        vcad_kernel_math::hash::HashMap::default();
     for (corner_idx, &key) in corner_keys.iter().enumerate() {
         groups.entry(key).or_default().push(corner_idx as u32);
     }
@@ -175,7 +176,7 @@ fn planar_face_normals(
         return vec![None; n];
     }
     let plane = crate::FaceKindTag::Plane as u8;
-    let mut acc: std::collections::HashMap<u32, ([f64; 3], f64)> = Default::default();
+    let mut acc: vcad_kernel_math::hash::HashMap<u32, ([f64; 3], f64)> = Default::default();
     for t in 0..n {
         if mesh.face_kinds[t] != plane {
             continue;
@@ -199,7 +200,7 @@ fn planar_face_normals(
         }
         e.1 += (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
     }
-    let normals: std::collections::HashMap<u32, [f32; 3]> = acc
+    let normals: vcad_kernel_math::hash::HashMap<u32, [f32; 3]> = acc
         .into_iter()
         .filter_map(|(id, (v, total))| {
             let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();

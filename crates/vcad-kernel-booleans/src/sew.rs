@@ -47,7 +47,7 @@ use vcad_kernel_math::Point3;
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_topo::{FaceId, Orientation, ShellType, Topology};
 
-use std::collections::HashMap;
+use vcad_kernel_math::hash::HashMap;
 
 use crate::repair;
 
@@ -116,14 +116,14 @@ fn copy_faces(
 ) -> HashMap<FaceId, FaceId> {
     use vcad_kernel_topo::HalfEdgeId;
 
-    let mut face_map = HashMap::new();
+    let mut face_map = HashMap::default();
     // Map from source VertexId position hash → target VertexId
     // We use positions since VertexIds from different topologies aren't comparable
-    let mut vertex_map: HashMap<VertexPosKey, vcad_kernel_topo::VertexId> = HashMap::new();
+    let mut vertex_map: HashMap<VertexPosKey, vcad_kernel_topo::VertexId> = HashMap::default();
     // Map from source surface index → target surface index
-    let mut surface_map: HashMap<usize, usize> = HashMap::new();
+    let mut surface_map: HashMap<usize, usize> = HashMap::default();
     // Map from source HalfEdgeId → target HalfEdgeId (to preserve twin relationships)
-    let mut he_map: HashMap<HalfEdgeId, HalfEdgeId> = HashMap::new();
+    let mut he_map: HashMap<HalfEdgeId, HalfEdgeId> = HashMap::default();
 
     for &src_face_id in face_ids {
         let src_face = &source.topology.faces[src_face_id];
@@ -298,7 +298,7 @@ fn merge_nearby_vertices(topo: &mut Topology, tolerance: f64) {
 
     // Build merge map: vertex_to_remove → vertex_to_keep
     let mut merge_map: HashMap<vcad_kernel_topo::VertexId, vcad_kernel_topo::VertexId> =
-        HashMap::new();
+        HashMap::default();
     if tolerance.is_nan() || tolerance <= 0.0 {
         // Nothing is closer than a non-positive tolerance.
         return;
@@ -314,7 +314,7 @@ fn merge_nearby_vertices(topo: &mut Topology, tolerance: f64) {
     // solid once per union (a 415-dot grille spent minutes here).
     let cell_size = 2.0 * tolerance;
     let cell = |p: &Point3| [p.x, p.y, p.z].map(|c| (c / cell_size).floor() as i64);
-    let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::default();
     for (k, (_, p)) in verts.iter().enumerate() {
         grid.entry(cell(p)).or_default().push(k);
     }
@@ -410,7 +410,7 @@ mod tests {
             topo.add_vertex(Point3::new(p(rand()), p(rand()), p(rand())));
         }
         let verts: Vec<_> = topo.vertices.iter().map(|(id, v)| (id, v.point)).collect();
-        let mut expected = HashMap::new();
+        let mut expected = HashMap::default();
         for i in 0..verts.len() {
             if expected.contains_key(&verts[i].0) {
                 continue;
@@ -429,7 +429,7 @@ mod tests {
             expected.len()
         );
         merge_nearby_vertices(&mut topo, tol);
-        let survivors: std::collections::HashSet<_> = topo.vertices.keys().collect();
+        let survivors: vcad_kernel_math::hash::HashSet<_> = topo.vertices.keys().collect();
         for (id, _) in &verts {
             assert_eq!(
                 survivors.contains(id),

@@ -1,6 +1,6 @@
 //! B-rep boolean pipeline - face splitting, classification, and sewing.
 
-use std::collections::HashMap;
+use vcad_kernel_math::hash::HashMap;
 
 use rayon::prelude::*;
 use vcad_kernel_math::Point3;
@@ -968,7 +968,7 @@ fn imprint_partial_sections(
     solid: &mut BRepSolid,
     face_id: FaceId,
     surface_index: usize,
-    before: &std::collections::HashSet<FaceId>,
+    before: &vcad_kernel_math::hash::HashSet<FaceId>,
     cuts: FaceSplits,
     other: &BRepSolid,
 ) -> Vec<(FaceId, FaceSplits)> {
@@ -1155,8 +1155,8 @@ fn vertex_graph(
             (p.z / TOL).round() as i64,
         ]
     };
-    let mut position: HashMap<Key, Point3> = HashMap::new();
-    let mut neighbors: HashMap<Key, Vec<Key>> = HashMap::new();
+    let mut position: HashMap<Key, Point3> = HashMap::default();
+    let mut neighbors: HashMap<Key, Vec<Key>> = HashMap::default();
     for (p, q) in segments {
         let (kp, kq) = (key(p), key(q));
         if kp == kq {
@@ -1182,7 +1182,7 @@ fn simple_loops(segments: &[(Point3, Point3)]) -> (Vec<Vec<Point3>>, bool) {
     let (position, neighbors) = vertex_graph(segments);
     let mut starts: Vec<[i64; 3]> = neighbors.keys().copied().collect();
     starts.sort();
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = vcad_kernel_math::hash::HashSet::default();
     // Everything reachable from an open end or a branch.
     let mut spoiled: Vec<[i64; 3]> = starts
         .iter()
@@ -1333,9 +1333,12 @@ fn imprint_section_outline(
 
 /// Indices of `solid`'s planar surfaces whose plane also carries a planar
 /// face of `other`.
-fn coplanar_surfaces(solid: &BRepSolid, other: &BRepSolid) -> std::collections::HashSet<usize> {
+fn coplanar_surfaces(
+    solid: &BRepSolid,
+    other: &BRepSolid,
+) -> vcad_kernel_math::hash::HashSet<usize> {
     let planes = |s: &BRepSolid| -> Vec<(usize, Point3, vcad_kernel_math::Vec3)> {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = vcad_kernel_math::hash::HashSet::default();
         s.topology
             .faces
             .values()
@@ -1952,8 +1955,8 @@ pub(crate) fn brep_boolean(
     // boolean with a typed error instead of panicking mid-pipeline.
     // (spans for cuts on A's faces, spans for cuts on B's faces)
     let hole_chords = (
-        std::sync::Mutex::new(split::HoleChordSpans::new()),
-        std::sync::Mutex::new(split::HoleChordSpans::new()),
+        std::sync::Mutex::new(split::HoleChordSpans::default()),
+        std::sync::Mutex::new(split::HoleChordSpans::default()),
     );
     let compute_ssi =
         |&(face_a, face_b): &(FaceId, FaceId)| -> Result<Option<SsiPairResult>, BooleanError> {
@@ -2703,8 +2706,8 @@ pub(crate) fn brep_boolean(
     );
 
     // Merge results into HashMaps
-    let mut splits_a: HashMap<FaceId, FaceSplits> = HashMap::new();
-    let mut splits_b: HashMap<FaceId, FaceSplits> = HashMap::new();
+    let mut splits_a: HashMap<FaceId, FaceSplits> = HashMap::default();
+    let mut splits_b: HashMap<FaceId, FaceSplits> = HashMap::default();
     let mut any_real_crossing = false;
 
     for (face_a, results_a, face_b, results_b, real_crossing) in split_results {
@@ -2866,25 +2869,25 @@ pub(crate) fn brep_boolean(
 
     for (fid, cuts) in outlines_a {
         if !imprint_section_outline(&mut a, fid, &cuts, &b) {
-            let single = HashMap::from([(fid, cuts)]);
+            let single = HashMap::from_iter([(fid, cuts)]);
             apply_splits_to_solid(&mut a, single, segments, "A", &b, &mut sphere_split_unsound);
         }
     }
     for (fid, cuts) in outlines_b {
         if !imprint_section_outline(&mut b, fid, &cuts, &a) {
-            let single = HashMap::from([(fid, cuts)]);
+            let single = HashMap::from_iter([(fid, cuts)]);
             apply_splits_to_solid(&mut b, single, segments, "B", &a, &mut sphere_split_unsound);
         }
     }
     for ((fid, cuts), surface) in holes_a.into_iter().zip(surfaces_a) {
         for piece in imprint_partial_sections(&mut a, fid, surface, &before_a, cuts, &b) {
-            let single = HashMap::from([piece]);
+            let single = HashMap::from_iter([piece]);
             apply_splits_to_solid(&mut a, single, segments, "A", &b, &mut sphere_split_unsound);
         }
     }
     for ((fid, cuts), surface) in holes_b.into_iter().zip(surfaces_b) {
         for piece in imprint_partial_sections(&mut b, fid, surface, &before_b, cuts, &a) {
-            let single = HashMap::from([piece]);
+            let single = HashMap::from_iter([piece]);
             apply_splits_to_solid(&mut b, single, segments, "B", &a, &mut sphere_split_unsound);
         }
     }
@@ -2966,8 +2969,8 @@ pub(crate) fn brep_boolean(
                 }
                 k
             };
-            let mut net: std::collections::HashMap<([i64; 3], [i64; 3]), i64> =
-                std::collections::HashMap::new();
+            let mut net: vcad_kernel_math::hash::HashMap<([i64; 3], [i64; 3]), i64> =
+                vcad_kernel_math::hash::HashMap::default();
             for t in 0..mesh.indices.len() / 3 {
                 for k in 0..3 {
                     let x = vkey(mesh.indices[t * 3 + k] as usize);
@@ -3222,7 +3225,7 @@ mod tests {
         let mut unsound = false;
         apply_splits_to_solid(
             &mut solid,
-            HashMap::from([(cap, cuts)]),
+            HashMap::from_iter([(cap, cuts)]),
             64,
             "A",
             &other,
