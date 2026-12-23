@@ -1063,12 +1063,13 @@ fn evaluate_and_mesh(
                 let t_mesh = clock.map(|c| c.now_ms());
                 let (s, split) = finish_root(s);
                 let chord = DISPLAY_CHORD_TOL.with(|t| t.get());
+                let sides = s.mesh_segments(segments);
                 let tri = if DISPLAY_PREVIEW.with(|p| p.get()) {
                     s.to_preview_mesh(segments, chord)
                 } else if chord > 0.0 {
-                    s.to_mesh_with_chord(segments, chord)
+                    s.to_mesh_with_chord(sides, chord)
                 } else {
-                    s.to_mesh(segments)
+                    s.to_mesh(sides)
                 };
                 let mesh_ms = match (t_mesh, clock) {
                     (Some(t0), Some(c)) => c.now_ms() - t0,

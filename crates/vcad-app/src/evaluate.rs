@@ -45,7 +45,7 @@ pub fn evaluate_document(doc: &Document) -> Result<EvaluatedScene> {
             }
         }
         if let Some(solid) = evaluate_node(doc, entry.root)? {
-            let mesh = solid.to_mesh(32);
+            let mesh = solid.to_mesh(solid.mesh_segments(32));
             meshes.push(EvaluatedMesh {
                 node_id: entry.root,
                 vertices: mesh.vertices,

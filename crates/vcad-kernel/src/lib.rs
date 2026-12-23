@@ -2256,6 +2256,13 @@ impl Solid {
         self.segments
     }
 
+    /// Sides per full circle for the finished mesh of this solid: `default`,
+    /// or more if one of its primitives was made with more
+    /// (`[cylinder-n r h 128]` in loon). Never fewer than `default`.
+    pub fn mesh_segments(&self, default: u32) -> u32 {
+        default.max(self.segments)
+    }
+
     /// Fast vertex-only AABB (no tessellation). Slightly underestimates for curved surfaces.
     fn vertex_aabb(&self) -> ([f64; 3], [f64; 3]) {
         match &self.repr {

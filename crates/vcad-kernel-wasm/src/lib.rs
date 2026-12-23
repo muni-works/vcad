@@ -1915,6 +1915,16 @@ impl Solid {
         }
     }
 
+    /// The mesh at `segments` sides per circle. Without a number, the solid's
+    /// own choice: 32, or more if one of its primitives was made with more.
+    fn finished_mesh(
+        &self,
+        segments: Option<u32>,
+    ) -> vcad_kernel::vcad_kernel_tessellate::TriangleMesh {
+        let sides = segments.unwrap_or_else(|| self.inner.mesh_segments(32));
+        self.inner.to_mesh(sides)
+    }
+
     /// Get the triangle mesh representation.
     ///
     /// Returns a JS object with `positions` (Float32Array) and `indices` (Uint32Array).
@@ -1926,7 +1936,7 @@ impl Solid {
     /// same attribute layout without recomputing anything.
     #[wasm_bindgen(js_name = getMesh)]
     pub fn get_mesh(&self, segments: Option<u32>) -> JsValue {
-        let mut mesh = self.inner.to_mesh(segments.unwrap_or(32));
+        let mut mesh = self.finished_mesh(segments);
         vcad_kernel_tessellate::render_bake_default(&mut mesh);
         let num_verts = mesh.vertices.len() / 3;
 
@@ -2111,7 +2121,7 @@ impl Solid {
     /// there's a hole in the mesh.
     #[wasm_bindgen(js_name = boundaryEdges)]
     pub fn boundary_edges(&self, segments: Option<u32>) -> Vec<f32> {
-        let mesh = self.inner.to_mesh(segments.unwrap_or(32));
+        let mesh = self.finished_mesh(segments);
         let positions = mesh.boundary_edge_positions();
         let mut out = Vec::with_capacity(positions.len() * 6);
         for [a, b] in positions {
@@ -2149,7 +2159,7 @@ impl Solid {
         let hatch: Option<HatchPattern> = hatch_json.and_then(|h| serde_json::from_str(&h).ok());
 
         // Get mesh
-        let mesh = self.inner.to_mesh(segments.unwrap_or(32));
+        let mesh = self.finished_mesh(segments);
 
         // Generate section view
         let view = section_mesh(&mesh, &plane, hatch.as_ref());
@@ -2176,7 +2186,7 @@ impl Solid {
             HatchPattern::new(spacing, hatch_angle.unwrap_or(std::f64::consts::FRAC_PI_4))
         });
 
-        let mesh = self.inner.to_mesh(segments.unwrap_or(32));
+        let mesh = self.finished_mesh(segments);
         let view = section_mesh(&mesh, &plane, hatch.as_ref());
 
         serde_wasm_bindgen::to_value(&view).unwrap_or(JsValue::NULL)
@@ -2194,7 +2204,7 @@ impl Solid {
     pub fn project_view(&self, view_direction: &str, segments: Option<u32>) -> JsValue {
         use vcad_kernel_drafting::{project_mesh, ViewDirection};
 
-        let mesh = self.inner.to_mesh(segments.unwrap_or(32));
+        let mesh = self.finished_mesh(segments);
 
         let view_dir = match view_direction.to_lowercase().as_str() {
             "front" => ViewDirection::Front,
@@ -5575,7 +5585,7 @@ mod slicer_wasm {
         settings: &SlicerSettings,
         segments: Option<u32>,
     ) -> Result<SliceResult, JsError> {
-        let mesh = solid.inner.to_mesh(segments.unwrap_or(32));
+        let mesh = solid.finished_mesh(segments);
         let slice_settings: SliceSettings = settings.clone().into();
         let result =
             vcad_slicer::slice(&mesh, &slice_settings).map_err(|e| JsError::new(&e.to_string()))?;

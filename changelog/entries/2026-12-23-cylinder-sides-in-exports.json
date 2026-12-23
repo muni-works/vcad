@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-23-cylinder-sides-in-exports",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Circles get the number of sides you ask for",
+  "summary": "cylinder-n, sphere-n, cone-n and torus-n now also set how fine the finished mesh is. Before, a part without an exact cut always got 32 sides per circle.",
+  "features": ["export", "loon", "stl"],
+  "mcpTools": ["create_cad_loon", "export_cad"]
+}
