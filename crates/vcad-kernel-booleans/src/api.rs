@@ -1349,7 +1349,7 @@ impl QuadricCtx {
                     None
                 }
             };
-            if let Some(p) = self.project_point(&v, planar.first(), mean_n.as_ref()) {
+            if let Some(p) = self.project_point(&v, planar.first(), mean_n.as_ref(), &inc[vi]) {
                 moved += 1;
                 chunk[0] = p.x as f32;
                 chunk[1] = p.y as f32;
@@ -1399,6 +1399,7 @@ impl QuadricCtx {
         v: &Point3,
         plane_n: Option<&Vec3>,
         mean_n: Option<&Vec3>,
+        facet_normals: &[Vec3],
     ) -> Option<Point3> {
         // A single planar constraint from the caller: the vertex lies on a
         // planar feature through v with this normal, and must stay in it.
@@ -1534,10 +1535,39 @@ impl QuadricCtx {
             if dist < 1e-9 || !on_planes.is_empty() {
                 return None; // plane-constrained cylinder: skip
             }
+            if dist > r || !Self::on_cylinder_wall(&d, &axis, r, facet_normals) {
+                return None; // corner of another wall near the endless carrier
+            }
             let p = *v - radial + radial * (r / dist);
             return Some(p).filter(|p| (*p - *v).norm() < Self::INPLANE_BAND);
         }
         None
+    }
+
+    /// Does one of the facets around a vertex belong to the wall of this
+    /// cylinder? `d` is the vertex relative to a point on the axis.
+    ///
+    /// The carrier is stored without its ends, so "close to the cylinder"
+    /// is not enough: the corner of any other wall that passes near the
+    /// extension of a hole would be dragged onto it (up to 0.7 mm). A wall
+    /// facet is recognizable: it runs parallel to the axis and is a chord of
+    /// the circle, so its plane passes the axis closer than `r`, by at most
+    /// the chord's sag. A flat wall tangent to the cylinder passes at `r`.
+    fn on_cylinder_wall(d: &Vec3, axis: &Vec3, r: f64, facet_normals: &[Vec3]) -> bool {
+        /// Relative sag of the coarsest wall, 32 segments, with a margin.
+        const WALL_SAG: f64 = 0.0055;
+        /// Mesh cuts leave thin wall facets slightly tilted: allowed lean
+        /// against the axis, and the sag such a facet can show.
+        const MAX_LEAN: f64 = 0.1;
+        const MAX_FACET_SAG: f64 = 0.013;
+        /// Below this the facet is tangent, not a chord.
+        const MIN_SAG: f64 = 1e-4;
+        let dist = (*d - *axis * d.dot(*axis)).norm();
+        dist >= r * (1.0 - WALL_SAG)
+            && facet_normals.iter().any(|n| {
+                let sag = 1.0 - d.dot(*n).abs() / r;
+                n.dot(*axis).abs() < MAX_LEAN && (MIN_SAG..MAX_FACET_SAG).contains(&sag)
+            })
     }
 
     /// Intersection circle of a sphere and a cylinder whose axis passes
@@ -1566,5 +1596,46 @@ impl QuadricCtx {
         }
         let t_seam = if t >= 0.0 { h } else { -h };
         Some(*sc + *axis * t_seam + radial * (cr / rl))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wall r 20 around Z. Corners are given as (radius, angle in degrees),
+    /// facets by the angle of their normal and their lean against the axis.
+    fn on_wall(radius: f64, corner_deg: f64, facet_deg: f64, lean: f64) -> bool {
+        let (c, f) = (corner_deg.to_radians(), facet_deg.to_radians());
+        let d = Vec3::new(radius * c.cos(), radius * c.sin(), 7.0);
+        let flat = (1.0 - lean * lean).sqrt();
+        let n = Vec3::new(flat * f.cos(), flat * f.sin(), lean);
+        QuadricCtx::on_cylinder_wall(&d, &Vec3::new(0.0, 0.0, 1.0), 20.0, &[n])
+    }
+
+    #[test]
+    fn own_corners_of_a_cylinder_wall_are_recognized() {
+        // 32 segments: the facet's normal is half a segment from its corner.
+        let half = 180.0 / 32.0;
+        assert!(on_wall(20.0, 0.0, half, 0.0));
+        // Cut in the middle of the chord: as far inside as a corner can be.
+        assert!(on_wall(20.0 * half.to_radians().cos(), half, half, 0.0));
+        // Thin facet left by a mesh cut, leaning a little (sag still seen).
+        assert!(on_wall(19.95, 0.0, 2.0, 0.005));
+    }
+
+    #[test]
+    fn corners_of_flat_walls_near_a_cylinder_are_not_its_own() {
+        // Flat wall tangent to the cylinder, corner beside the tangent line.
+        let corner = Vec3::new(20.0, 3.0, 0.0);
+        let r = corner.norm();
+        assert!(!on_wall(r, 3f64.atan2(20.0).to_degrees(), 0.0, 0.0));
+        // Flat wall across the cylinder, 0.5 mm inside.
+        assert!(!on_wall(19.5, 0.0, 0.0, 0.0));
+        // Face square to the axis, and a corner without any usable facet.
+        assert!(!on_wall(20.0, 0.0, 0.0, 1.0));
+        let d = Vec3::new(20.0, 0.0, 0.0);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        assert!(!QuadricCtx::on_cylinder_wall(&d, &axis, 20.0, &[]));
     }
 }
