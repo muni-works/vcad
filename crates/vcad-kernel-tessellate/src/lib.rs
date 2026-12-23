@@ -5147,6 +5147,12 @@ fn tessellate_ruled_two_chain(
     if chain1.len() < 2 || chain2.len() < 2 {
         return None;
     }
+    // A wedge standing on a vertical side with corners along it: the side is
+    // all the second run holds, and a side is no rail. Zipping against it
+    // leaves out the part of the wedge above or below its near corner.
+    if chain2.iter().all(|p| (p.0 - chain2[0].0).abs() <= SPIKE_U) {
+        return None;
+    }
     // Normalize both chains to ascending u. chain2 walked back, so its
     // unwrapped coordinates descend; reverse it.
     let mut chain_a = chain1;

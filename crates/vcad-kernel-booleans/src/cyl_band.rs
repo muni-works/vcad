@@ -688,6 +688,22 @@ fn try_parse_two_chain(uvs: &[(f64, f64)], policy: TiePolicy) -> Option<CylBand>
     }
     let mut chain_a: Chain = (0..split_at).map(|i| (unwrapped[i], uvs[i].1)).collect();
     let mut chain_b: Chain = (split_at..n).map(|i| (unwrapped[i], uvs[i].1)).collect();
+    // A wedge standing on a vertical side with corners along it (the corners
+    // of two holes in line): the walk back above leaves nothing but that side
+    // to the second chain. The wedge runs from the side's two outer corners to
+    // the point where the first chain ends. A side read as part of a chain
+    // has no direction, so one of its inner corners can count as the chain's
+    // start, and the wedge loses everything beyond it. The inner corners are
+    // put back when the faces are sewn.
+    if chain_b
+        .iter()
+        .all(|p| (p.0 - chain_b[0].0).abs() <= SPIKE_U)
+    {
+        while chain_a.len() > 2 && (chain_a[1].0 - chain_a[0].0).abs() <= SPIKE_U {
+            chain_a.remove(0);
+        }
+        chain_b = vec![chain_a[chain_a.len() - 1], chain_b[0]];
+    }
     if chain_a.len() < 2 || chain_b.len() < 2 {
         band_dbg!(
             "parse_band: short chains {} {}",
@@ -2537,10 +2553,28 @@ pub(crate) fn split_cylindrical_face_by_patch(
     if lower.len() < 2 || upper.len() < 2 {
         return None;
     }
-    let (pa, pb) = (lower[0], lower[lower.len() - 1]);
+    // A hole's widest place is often an EDGE of its loop, not a corner: two
+    // samples straddle it at one and the same u. Which of the two then counts
+    // as the extreme is a rounding matter, and the half that ends up with the
+    // edge doubles back on itself wherever the wall already has a node at
+    // that u (a second hole in line with the first). So neither half takes
+    // it: the halves end at the edge's lower and upper corner, and the edge
+    // itself goes to the faces beside the patch.
+    let lead = |c: &[(f64, f64)]| c.iter().take_while(|p| p.0 - ua <= U_EPS).count() - 1;
+    let tail = |c: &[(f64, f64)]| c.iter().rev().take_while(|p| ub - p.0 <= U_EPS).count() - 1;
+    let (l0, l1) = (lead(&lower), lower.len() - 1 - tail(&lower));
+    let (u0, u1) = (lead(&upper), upper.len() - 1 - tail(&upper));
+    if l1 <= l0 || u1 <= u0 {
+        return None;
+    }
+    // The edges at the two extremes, from the lower half's end up to the
+    // upper half's: one point each where the extreme is a corner.
+    let mut end_a: Chain = lower[..=l0].iter().rev().copied().collect();
+    end_a.extend(&upper[1..=u0]);
+    let mut end_b: Chain = lower[l1..].to_vec();
+    end_b.extend(upper[u1..upper.len() - 1].iter().rev());
+    let (lower, upper) = (lower[l0..=l1].to_vec(), upper[u0..=u1].to_vec());
 
-    // Faces as (u, v) polygons, counterclockwise in (u, v) like
-    // `realize_bands` (lower chain ascending, upper chain descending).
     // Faces as (u, v) polygons, counterclockwise in (u, v) like
     // `realize_bands`. Boundaries between them run from EXISTING chain
     // nodes to the pinch points: interpolating new rim vertices would leave
@@ -2560,7 +2594,12 @@ pub(crate) fn split_cylindrical_face_by_patch(
     let rev = |c: &[(f64, f64)]| c.iter().rev().copied().collect::<Chain>();
     let mut polys: Vec<Chain> = Vec::new();
     // Patch.
-    polys.push([lower.clone(), rev(&upper)[1..upper.len() - 1].to_vec()].concat());
+    let mut patch = lower.clone();
+    patch.extend(&end_b[1..]);
+    patch.extend(&rev(&upper)[1..]);
+    patch.extend(&rev(&end_a)[1..]);
+    patch.pop(); // back at the first point
+    polys.push(patch);
     // Below the patch.
     polys.push([lo_c[la..=lb].to_vec(), rev(&lower)].concat());
     // Above the patch.
@@ -2578,18 +2617,18 @@ pub(crate) fn split_cylindrical_face_by_patch(
             return None;
         };
         let mut side = lo_side;
-        side.push((pa.0 + 2.0 * PI, pa.1));
+        side.extend(end_a.iter().map(|&(u, v)| (u + 2.0 * PI, v)));
         side.extend(rev(&hi_side));
-        side.push(pb);
+        side.extend(rev(&end_b));
         polys.push(side);
     } else {
         let mut left = lo_c[..=la].to_vec();
-        left.push(pa);
+        left.extend(&end_a);
         left.extend(rev(&hi_c[..=ha]));
         polys.push(left);
         let mut right = lo_c[lb..].to_vec();
         right.extend(rev(&hi_c[hb..]));
-        right.push(pb);
+        right.extend(rev(&end_b));
         polys.push(right);
     }
 
