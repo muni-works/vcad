@@ -31,6 +31,7 @@ pub mod cost;
 pub mod dxf;
 pub mod edge_flange;
 pub mod flatten;
+pub mod fold_check;
 pub mod font;
 pub mod hem;
 pub mod jog;
@@ -58,6 +59,7 @@ pub use edge_flange::{add_edge_flange, EdgeFlangeError, FlangePosition};
 pub use flatten::{
     flatten_solid, BendReport, FlattenError, FlattenOptions, MeshView, PanelReport, RecoveredSheet,
 };
+pub use fold_check::{check_dxf_folds_onto_part, BendRow, DrawingPose, FOLD_CHECK_TOL_MM};
 pub use font::{text_to_polylines, text_width, FontError};
 pub use hem::{add_hem, HemKind, HemParams};
 pub use jog::{add_jog, JogParams, JogResult};

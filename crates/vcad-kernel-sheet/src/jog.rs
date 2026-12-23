@@ -1,38 +1,25 @@
-//! Jog operations — meant as a Z-shaped offset created by two 90° bends.
+//! Jog operations — refused for now.
 //!
-//! **Known fault, don't build parts from it.** A jog is:
-//!
-//! 1. A 90° fold at the chosen edge, producing a vertical "riser" of
-//!    `offset` length.
-//! 2. A 90° fold with the opposite [`BendDirection`] at the riser's far edge.
-//!
-//! A direction counts from the panel's own outside face, which changes sides
-//! on the riser, so opposite directions turn the same way round: the tail
-//! comes back under (or over) the parent as a U, not away from it as a Z.
-//! The planes also end up `offset + 2·(R + t/2)` apart instead of `offset`
-//! (10 gives 13 at t = R = 1 mm). For a Z use two edge flanges with the same
-//! direction.
-//!
-//! The kernel implements this as two [`crate::add_edge_flange`] calls; the
-//! resulting bends are tagged `;jog:a` / `;jog:b` so the UI and DFM tools
-//! can label them as jog members instead of generic flanges.
+//! A jog is meant as a Z-shaped offset made by two 90° bends. The old
+//! construction folded both bends the same way round, so the tail came back
+//! under the parent as a U, and the planes ended up further apart than
+//! `offset` (10 gave 13 at t = R = 1 mm). [`add_jog`] therefore returns an
+//! error. For a Z use two edge flanges with the same direction: the planes
+//! are then `length + 2·R + t` apart.
 
 use crate::bend_table::BendTable;
-use crate::edge_flange::{add_edge_flange, EdgeFlangeError, EdgeFlangeParams, FlangePosition};
+use crate::edge_flange::EdgeFlangeError;
 use crate::model::{BendDirection, BendId, PanelId, SheetMetalModel};
 use serde::{Deserialize, Serialize};
-use std::f64::consts::FRAC_PI_2;
 
-/// Parameters for [`add_jog`]. `offset` is the riser's length; `length` is
-/// the tail panel's length.
+/// Parameters for [`add_jog`].
 #[derive(Debug, Clone)]
 pub struct JogParams {
     /// Panel containing the edge to jog from.
     pub panel: PanelId,
     /// Edge index in that panel's outline.
     pub edge_index: usize,
-    /// Length of the riser (mm). Meant as the distance between the parent
-    /// plane and the tail plane, which comes out larger (see the module docs).
+    /// Distance between the parent plane and the tail plane (mm).
     pub offset: f64,
     /// Length of the tail panel (mm), measured perpendicular to the
     /// second bend.
@@ -56,154 +43,33 @@ pub struct JogResult {
     pub bend_second: BendId,
 }
 
-/// Add a jog to a sheet-metal model.
-///
-/// Both bends are 90°; the second uses the opposite [`BendDirection`], which
-/// gives a U instead of the intended Z (see the module docs).
+/// Always [`EdgeFlangeError::JogRefused`]; the model is left as it is.
 pub fn add_jog(
-    model: &mut SheetMetalModel,
-    table: &BendTable,
-    params: JogParams,
+    _model: &mut SheetMetalModel,
+    _table: &BendTable,
+    _params: JogParams,
 ) -> Result<JogResult, EdgeFlangeError> {
-    let second_dir = match params.direction {
-        BendDirection::Up => BendDirection::Down,
-        BendDirection::Down => BendDirection::Up,
-    };
-    let (riser_panel, bend_first) = add_edge_flange(
-        model,
-        table,
-        EdgeFlangeParams {
-            panel: params.panel,
-            edge_index: params.edge_index,
-            length: params.offset,
-            angle: FRAC_PI_2,
-            radius: params.bend_radius,
-            direction: params.direction,
-            position: FlangePosition::MaterialInside,
-            material: model.material.clone(),
-            manual_k: None,
-        },
-    )?;
-    let (tail_panel, bend_second) = add_edge_flange(
-        model,
-        table,
-        EdgeFlangeParams {
-            panel: riser_panel,
-            // Edge 2 of a freshly-added flange is the far edge opposite
-            // the hinge: outline = [(0,0), (L,0), (L,len), (0,len)] in
-            // panel-local 2D, so edges 0..3 are bottom, right, top, left.
-            edge_index: 2,
-            length: params.length,
-            angle: FRAC_PI_2,
-            radius: params.bend_radius,
-            direction: second_dir,
-            position: FlangePosition::MaterialInside,
-            material: model.material.clone(),
-            manual_k: None,
-        },
-    )?;
-    // Tag the bends as jog members.
-    if let Some(b) = model.bends.get_mut(bend_first) {
-        b.append_source_tag(";jog:a");
-    }
-    if let Some(b) = model.bends.get_mut(bend_second) {
-        b.append_source_tag(";jog:b");
-    }
-    Ok(JogResult {
-        riser_panel,
-        tail_panel,
-        bend_first,
-        bend_second,
-    })
+    Err(EdgeFlangeError::JogRefused)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::base_flange::base_flange_rect;
-    use crate::bend_table::BendTable;
-    use crate::unfold::{unfold, FlatPattern};
 
     #[test]
-    fn jog_creates_two_panels_and_two_bends() {
+    fn a_jog_is_refused_and_leaves_the_model_alone() {
         let mut m = base_flange_rect(120.0, 60.0, 1.0).unwrap();
-        m.material = "al-soft".to_string();
-        let table = BendTable::builtin();
-        let r = add_jog(
-            &mut m,
-            &table,
-            JogParams {
-                panel: 0,
-                edge_index: 0,
-                offset: 5.0,
-                length: 25.0,
-                bend_radius: 1.0,
-                direction: BendDirection::Up,
-            },
-        )
-        .unwrap();
-        assert_eq!(m.panels.len(), 3);
-        assert_eq!(m.bends.len(), 2);
-        // Both 90°.
-        let b1 = &m.bends[r.bend_first];
-        let b2 = &m.bends[r.bend_second];
-        assert!((b1.angle - FRAC_PI_2).abs() < 1e-12);
-        assert!((b2.angle - FRAC_PI_2).abs() < 1e-12);
-        // Directions are opposites.
-        assert_ne!(b1.direction, b2.direction);
-        // Provenance tags carry the jog markers.
-        assert!(b1.k_factor_source.as_deref().unwrap().contains(";jog:a"));
-        assert!(b2.k_factor_source.as_deref().unwrap().contains(";jog:b"));
-    }
-
-    #[test]
-    fn jog_tail_is_parallel_to_parent_after_unfold() {
-        // After unfolding and re-folding, the tail panel must sit at +Z
-        // = offset relative to the parent plane.
-        let mut m = base_flange_rect(120.0, 60.0, 1.0).unwrap();
-        m.material = "al-soft".to_string();
-        let table = BendTable::builtin();
-        let r = add_jog(
-            &mut m,
-            &table,
-            JogParams {
-                panel: 0,
-                edge_index: 0,
-                offset: 5.0,
-                length: 25.0,
-                bend_radius: 1.0,
-                direction: BendDirection::Up,
-            },
-        )
-        .unwrap();
-        let parent_n = m.panels[0].frame_bent.normal();
-        let tail_n = m.panels[r.tail_panel].frame_bent.normal();
-        // Tail is parallel to parent → normals are aligned (within fp).
-        let cos = parent_n.x * tail_n.x + parent_n.y * tail_n.y + parent_n.z * tail_n.z;
-        assert!(cos.abs() > 0.999, "tail not parallel to parent: cos={cos}");
-    }
-
-    #[test]
-    fn jog_unfolds_to_three_coplanar_panels() {
-        let mut m = base_flange_rect(120.0, 60.0, 1.0).unwrap();
-        m.material = "al-soft".to_string();
-        let table = BendTable::builtin();
-        add_jog(
-            &mut m,
-            &table,
-            JogParams {
-                panel: 0,
-                edge_index: 0,
-                offset: 5.0,
-                length: 20.0,
-                bend_radius: 1.0,
-                direction: BendDirection::Up,
-            },
-        )
-        .unwrap();
-        unfold(&mut m).unwrap();
-        let flat = FlatPattern::from_model(&m);
-        assert_eq!(flat.panel_outlines_2d.len(), 3);
-        assert_eq!(flat.creases.len(), 2);
+        let jog = JogParams {
+            panel: 0,
+            edge_index: 0,
+            offset: 5.0,
+            length: 25.0,
+            bend_radius: 1.0,
+            direction: BendDirection::Up,
+        };
+        let why = add_jog(&mut m, &BendTable::builtin(), jog).unwrap_err();
+        assert!(why.to_string().contains("two edge flanges"), "{why}");
+        assert_eq!((m.panels.len(), m.bends.len()), (1, 0));
     }
 }

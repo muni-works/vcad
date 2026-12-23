@@ -25,13 +25,14 @@
 //! See `docs/design/sheet-metal.md` for the strategic vision; this module is
 //! the foundation tier exposed to the web app.
 
+use crate::sheet_fold::{folded_sheet_solid, MAX_BEND_ANGLE};
 use serde::{Deserialize, Serialize};
-use vcad_kernel_math::Point2;
+use vcad_kernel_math::{Point2, Point3};
 use vcad_kernel_sheet::{
     add_edge_flange, add_hem, add_jog, apply_bend_relief, base_flange_polygon_with_holes,
     base_flange_rect, bend_sequence,
     bend_table::{self, BendTable},
-    check_manufacturability,
+    check_dxf_folds_onto_part, check_manufacturability,
     cost::{estimate_cost, CostBreakdown, CostRates},
     edge_flange::EdgeFlangeParams,
     flat_pattern_to_dxf,
@@ -40,8 +41,9 @@ use vcad_kernel_sheet::{
     nest_rectangles, nested_dxf,
     nesting::{NestingParams, NestingResult, PartFootprint},
     sequence::BendStep,
-    shop_catalog, BendDirection, FlangePosition, FlatPattern, NestedPlacement, ReliefParams,
-    SheetMetalModel, ShopCatalog, ShopProfile, Violation,
+    shop_catalog, BendDirection, BendRow, DrawingPose, FlangePosition, FlatPattern,
+    NestedPlacement, ReliefParams, SheetMetalModel, ShopCatalog, ShopProfile, Violation,
+    FOLD_CHECK_TOL_MM,
 };
 
 /// One op in a sheet-metal evaluation chain. Tag uses the same wire spelling
@@ -189,6 +191,8 @@ struct SheetMetalEvalResult {
     /// Layered DXF (CUT / BEND_UP / BEND_DOWN) of the flat pattern, ready to
     /// hand to a laser bureau. Empty string on error.
     dxf: String,
+    /// The finished DXF folded back up and compared with the part.
+    fold_check: Option<FoldCheckDto>,
     /// Manufacturability findings against the generic shop profile. Empty
     /// when the part is shop-ready.
     violations: Vec<ViolationDto>,
@@ -341,7 +345,7 @@ fn build_result(chain_json: &str) -> Result<SheetMetalEvalResult, String> {
     // Merged-silhouette export fails loudly on disconnected flat patterns —
     // surface that as the result error rather than emitting a DXF the fab
     // would reject anyway.
-    let dxf = flat_pattern_to_dxf(&flat).map_err(|e| format!("dxf: {e}"))?;
+    let (dxf, fold_check) = checked_dxf_of_model(&model, &flat)?;
     // Check against the chain's shop profile when one is named, else generic.
     let shop_profile = match chain_shop(&chain)? {
         Some(cat) => cat.shop_profile_for(&model.material, model.thickness),
@@ -363,9 +367,88 @@ fn build_result(chain_json: &str) -> Result<SheetMetalEvalResult, String> {
         flat_pattern: flat_dto,
         model: summary,
         dxf,
+        fold_check: Some(fold_check),
         violations,
         error: None,
     })
+}
+
+/// What came out of folding the finished DXF back up.
+#[derive(Debug, Clone, Serialize)]
+struct FoldCheckDto {
+    /// Largest distance between the folded DXF and the part (mm); null when
+    /// it could not be compared.
+    max_off_mm: Option<f64>,
+    /// How far off is still accepted (mm).
+    limit_mm: f64,
+    /// Why it could not be compared.
+    not_checked: Option<&'static str>,
+}
+
+const HEM_NOT_CHECKED: &str = "This flat has a hem. vcad can't build a 180° fold as a solid yet, \
+    so the flat was not folded back up and compared with the part. Check it by hand.";
+
+/// Write the DXF and fold it back up from its text; no DXF when it doesn't
+/// give `part`. See [`vcad_kernel_sheet::fold_check`].
+fn checked_dxf(
+    flat: &FlatPattern,
+    pose: DrawingPose,
+    part: &[[Point3; 3]],
+) -> Result<(String, FoldCheckDto), String> {
+    let dxf = flat_pattern_to_dxf(flat).map_err(|e| format!("dxf: {e}"))?;
+    let rows: Vec<BendRow> = flat
+        .creases
+        .iter()
+        .map(|c| BendRow {
+            angle: c.angle,
+            radius: c.radius,
+            k_factor: c.k_factor,
+        })
+        .collect();
+    let off = check_dxf_folds_onto_part(&dxf, &rows, flat.thickness, pose, part, FOLD_CHECK_TOL_MM)
+        .map_err(|why| format!("the flat pattern folded back up is not the part: {why}"))?;
+    let check = FoldCheckDto {
+        max_off_mm: Some(off),
+        limit_mm: FOLD_CHECK_TOL_MM,
+        not_checked: None,
+    };
+    Ok((dxf, check))
+}
+
+/// [`checked_dxf`] for an authored part, against its folded solid, the same
+/// one the STEP file is written from.
+fn checked_dxf_of_model(
+    model: &SheetMetalModel,
+    flat: &FlatPattern,
+) -> Result<(String, FoldCheckDto), String> {
+    if model.bends.iter().any(|b| b.angle > MAX_BEND_ANGLE) {
+        let dxf = flat_pattern_to_dxf(flat).map_err(|e| format!("dxf: {e}"))?;
+        let check = FoldCheckDto {
+            max_off_mm: None,
+            limit_mm: FOLD_CHECK_TOL_MM,
+            not_checked: Some(HEM_NOT_CHECKED),
+        };
+        return Ok((dxf, check));
+    }
+    let solid = folded_sheet_solid(model, 32)
+        .map_err(|e| format!("the part could not be folded to check its flat pattern: {e}"))?;
+    let mesh = solid.to_mesh(128);
+    let corner = |i: u32| {
+        let p = &mesh.vertices[3 * i as usize..][..3];
+        Point3::new(p[0] as f64, p[1] as f64, p[2] as f64)
+    };
+    let part: Vec<[Point3; 3]> = mesh
+        .indices
+        .chunks_exact(3)
+        .map(|t| [corner(t[0]), corner(t[1]), corner(t[2])])
+        .collect();
+    let root = &model.panels[model.root].frame_bent;
+    let pose = DrawingPose {
+        origin: root.origin,
+        x: root.x_dir,
+        y: root.y_dir,
+    };
+    checked_dxf(flat, pose, &part)
 }
 
 /// Result of [`check_sheet_metal`].
@@ -586,7 +669,9 @@ fn nested_dxf_impl(placements_json: &str) -> Result<Vec<String>, String> {
             build_model(&p.chain, &table).map_err(|e| format!("placement #{i}: {e}"))?;
         vcad_kernel_sheet::unfold(&mut model)
             .map_err(|e| format!("placement #{i} unfold: {e:?}"))?;
-        flats.push(FlatPattern::from_model(&model));
+        let flat = FlatPattern::from_model(&model);
+        checked_dxf_of_model(&model, &flat).map_err(|e| format!("placement #{i}: {e}"))?;
+        flats.push(flat);
     }
     let placements_ref: Vec<NestedPlacement<'_>> = placements
         .iter()
@@ -1473,6 +1558,8 @@ struct FlattenResult {
     flat_pattern: FlatPatternDto,
     model: ModelSummaryDto,
     dxf: String,
+    /// The finished DXF folded back up and compared with the solid.
+    fold_check: Option<FoldCheckDto>,
     violations: Vec<ViolationDto>,
     /// Detected material thickness (mm).
     thickness: f64,
@@ -1548,7 +1635,22 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
     }
     summary.direction_note = None;
     let flat_for_cost = flat.clone();
-    let dxf = flat_pattern_to_dxf(&flat).map_err(|e| format!("dxf: {e}"))?;
+    let corner = |i: u32| {
+        let p = &req.positions[3 * i as usize..][..3];
+        Point3::new(p[0], p[1], p[2])
+    };
+    let part: Vec<[Point3; 3]> = req
+        .indices
+        .chunks_exact(3)
+        .map(|t| [corner(t[0]), corner(t[1]), corner(t[2])])
+        .collect();
+    let root = &recovered.model.panels[recovered.model.root].frame_flat;
+    let pose = DrawingPose {
+        origin: root.origin,
+        x: root.x_dir,
+        y: root.y_dir,
+    };
+    let (dxf, fold_check) = checked_dxf(&flat, pose, &part)?;
     let shop = match req.shop_profile.as_deref() {
         Some(id) if !id.is_empty() => shop_catalog(id)
             .map_err(|e| e.to_string())?
@@ -1568,6 +1670,7 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
         flat_pattern: flat_pattern_to_dto(flat),
         model: summary,
         dxf,
+        fold_check: Some(fold_check),
         violations,
         thickness: recovered.thickness,
         volume_error_frac: recovered.volume_error_frac(),

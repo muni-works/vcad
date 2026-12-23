@@ -45,7 +45,7 @@ const EPS_OVERLAP: f64 = 0.02;
 /// Largest supported bend angle (radians). As θ → π the two panel planes
 /// become parallel and the tangent construction degenerates, so hems
 /// (180° folds) need a different construction and are rejected.
-const MAX_BEND_ANGLE: f64 = 2.96; // ≈ 169.6°
+pub(crate) const MAX_BEND_ANGLE: f64 = 2.96; // ≈ 169.6°
 
 /// Build the folded sheet-metal solid for `model`.
 ///

@@ -1,0 +1,696 @@
+//! Fold a finished flat-pattern DXF back up and compare it with the part.
+//!
+//! This is the last gate before a DXF leaves the kernel, and it is kept apart
+//! from the unfolding on purpose: a mistake shared by both would cancel out.
+//! It works from what a shop gets, the DXF text and the bend table, and from
+//! the 3D part as a plain triangle mesh. It parses the text itself and has its
+//! own bend geometry. Nothing in here may use [`crate::unfold`],
+//! [`crate::silhouette()`], [`crate::poly2d`] or the panels of the model.
+//!
+//! The drawing is read as a shop reads it: seen from above, `BEND_UP` folds
+//! toward the viewer. The caller says where on the part the drawing lies. A
+//! wrong answer cannot hide a fault: the pose may only turn and move the
+//! drawing, never mirror it, so the comparison just fails.
+//!
+//! Both directions are compared. Every point of the cut outline must land on
+//! the part's surface, and every edge point of the part must be met by the
+//! folded outline. The second half finds what the first cannot see: a hole in
+//! the wrong place, a missing hole, a missing flange.
+
+use std::f64::consts::FRAC_PI_2;
+use vcad_kernel_math::{Point3, Vec3};
+
+/// One row of the bend table, in the order of the bend lines in the DXF.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BendRow {
+    /// Bend angle (radians).
+    pub angle: f64,
+    /// Inside radius (mm).
+    pub radius: f64,
+    /// K-factor.
+    pub k_factor: f64,
+}
+
+/// Where the drawing lies on the part: its origin and its X and Y axes, at
+/// half the sheet's thickness.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawingPose {
+    /// Where the drawing's origin lies.
+    pub origin: Point3,
+    /// The drawing's X axis on the part.
+    pub x: Vec3,
+    /// The drawing's Y axis on the part.
+    pub y: Vec3,
+}
+
+/// How far a point may lie off (mm).
+pub const FOLD_CHECK_TOL_MM: f64 = 0.1;
+
+/// Pieces a quarter turn is divided into where the outline runs over a bend.
+const QUARTER_STEPS: f64 = 32.0;
+
+/// A step in a face lower than this is no edge of the part (mm).
+const SMALL_STEP: f64 = 0.05;
+
+/// A sharper turn between two facets is an edge, not a curved face (radians).
+const FACET_LIMIT: f64 = 0.8;
+
+type V2 = [f64; 2];
+type V3 = [f64; 3];
+
+fn sub2(a: V2, b: V2) -> V2 {
+    [a[0] - b[0], a[1] - b[1]]
+}
+fn dot2(a: V2, b: V2) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+fn lerp2(a: V2, b: V2, t: f64) -> V2 {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+fn sub3(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn along3(a: V3, d: V3, t: f64) -> V3 {
+    [a[0] + d[0] * t, a[1] + d[1] * t, a[2] + d[2] * t]
+}
+fn dot3(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross3(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// What the DXF says: closed cut outlines and bend lines, both as drawn.
+struct Drawing {
+    cuts: Vec<Vec<V2>>,
+    bends: Vec<(V2, V2, bool)>,
+}
+
+fn read_dxf(text: &str) -> Result<Drawing, String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let pairs: Vec<(&str, &str)> = lines
+        .chunks(2)
+        .filter(|c| c.len() == 2)
+        .map(|c| (c[0], c[1]))
+        .collect();
+    let mut drawing = Drawing {
+        cuts: Vec::new(),
+        bends: Vec::new(),
+    };
+    let start = pairs
+        .iter()
+        .position(|p| *p == ("2", "ENTITIES"))
+        .ok_or("the DXF has no entities")?;
+    let mut i = start + 1;
+    while i < pairs.len() {
+        let kind = pairs[i].1;
+        let end = (i + 1..pairs.len())
+            .find(|&k| pairs[k].0 == "0")
+            .unwrap_or(pairs.len());
+        let body = &pairs[i + 1..end];
+        let numbers = |code: &str| -> Result<Vec<f64>, String> {
+            body.iter()
+                .filter(|p| p.0 == code)
+                .map(|p| p.1.parse().map_err(|_| format!("bad number {}", p.1)))
+                .collect()
+        };
+        let layer = body.iter().find(|p| p.0 == "8").map_or("", |p| p.1);
+        match (kind, layer) {
+            ("LWPOLYLINE", "CUT") => {
+                let (x, y) = (numbers("10")?, numbers("20")?);
+                if x.len() != y.len() || x.len() < 3 {
+                    return Err("a cut outline is incomplete".into());
+                }
+                drawing
+                    .cuts
+                    .push(x.into_iter().zip(y).map(|(x, y)| [x, y]).collect());
+            }
+            ("LINE", "BEND_UP" | "BEND_DOWN") => {
+                let one = |code| {
+                    numbers(code)?
+                        .first()
+                        .copied()
+                        .ok_or("a bend line is cut short".to_string())
+                };
+                drawing.bends.push((
+                    [one("10")?, one("20")?],
+                    [one("11")?, one("21")?],
+                    layer == "BEND_UP",
+                ));
+            }
+            (_, "CUT" | "BEND_UP" | "BEND_DOWN") => {
+                return Err(format!("{kind} on layer {layer} is not understood"));
+            }
+            _ => {}
+        }
+        i = end;
+    }
+    Ok(drawing)
+}
+
+/// A bend, in the drawing.
+struct Fold {
+    a: V2,
+    /// Along the line, and across it.
+    u: V2,
+    n: V2,
+    length: f64,
+    /// Width of the strip that becomes the bend.
+    width: f64,
+    angle: f64,
+    /// Middle of the sheet in the bend.
+    mean_radius: f64,
+    up: bool,
+}
+
+impl Fold {
+    fn across(&self, p: V2) -> f64 {
+        dot2(sub2(p, self.a), self.n)
+    }
+    fn in_strip(&self, p: V2) -> bool {
+        let s = dot2(sub2(p, self.a), self.u);
+        s > -0.02 && s < self.length + 0.02 && self.across(p).abs() < 0.5 * self.width - 1e-7
+    }
+
+    /// Bend the sheet here. `side` is the side of the line (`+1` along `n`)
+    /// that moves. A point `in_strip` is rolled up part of the way, any other
+    /// one turns with the flat behind the bend, even if it reaches over the
+    /// strip's edge beside a relief notch.
+    fn bend(&self, p: V3, side: f64, in_strip: bool) -> V3 {
+        let m = [self.n[0] * side, self.n[1] * side];
+        // Distance past the edge of the strip on the side that stays.
+        let d = dot2(sub2([p[0], p[1]], self.a), m) + 0.5 * self.width;
+        let part = if in_strip { d / self.width } else { 1.0 };
+        let turn = self.angle * part;
+        let beyond = d - self.width * part;
+        // The bend's axis is on the side the sheet turns to.
+        let z = if self.up { 1.0 } else { -1.0 };
+        let height = p[2] * z;
+        let r = self.mean_radius - height;
+        let out = r * turn.sin() + beyond * turn.cos();
+        let rise = self.mean_radius - r * turn.cos() + beyond * turn.sin();
+        [p[0] + m[0] * (out - d), p[1] + m[1] * (out - d), rise * z]
+    }
+}
+
+/// A flat region of the drawing between bends: the pieces of the outline
+/// around it, in order. Each ends at a bend line, where the next one goes on.
+type Pieces = Vec<Vec<V2>>;
+
+fn contains(poly: &[V2], p: V2) -> bool {
+    let mut inside = false;
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        if (a[1] > p[1]) != (b[1] > p[1])
+            && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0])
+        {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Cut the outline along the bend lines. Each line meets the outline at both
+/// ends; between those places the outline belongs to one region.
+///
+/// Returns the regions and, for each bend, the region on its `-n` and `+n`
+/// side.
+fn regions(outline: &[V2], folds: &[Fold]) -> Result<(Vec<Pieces>, Vec<[usize; 2]>), String> {
+    let n = outline.len();
+    if folds.is_empty() {
+        let closed = (0..=n).map(|i| outline[i % n]).collect();
+        return Ok((vec![vec![closed]], Vec::new()));
+    }
+    // Where the outline crosses: (edge, along it, bend, end of the bend).
+    let mut breaks: Vec<(usize, f64, usize, usize)> = Vec::new();
+    for (b, f) in folds.iter().enumerate() {
+        let mut best = [None::<(f64, usize, f64)>; 2];
+        for i in 0..n {
+            let (p, q) = (outline[i], outline[(i + 1) % n]);
+            let (dp, dq) = (f.across(p), f.across(q));
+            if (dp >= 0.0) == (dq >= 0.0) {
+                continue;
+            }
+            let t = dp / (dp - dq);
+            let s = dot2(sub2(lerp2(p, q, t), f.a), f.u);
+            for (end, off) in [s.abs(), (s - f.length).abs()].into_iter().enumerate() {
+                if best[end].is_none_or(|x| off < x.0) {
+                    best[end] = Some((off, i, t));
+                }
+            }
+        }
+        for (end, hit) in best.into_iter().enumerate() {
+            let Some((_, i, t)) = hit else {
+                return Err(format!("bend line {b} does not cross the outline"));
+            };
+            breaks.push((i, t, b, end));
+        }
+    }
+    breaks.sort_by(|x, y| (x.0, x.1).partial_cmp(&(y.0, y.1)).expect("finite"));
+    let count = breaks.len();
+    let place = |b: usize, end: usize| {
+        breaks
+            .iter()
+            .position(|x| (x.2, x.3) == (b, end))
+            .expect("both ends are in the list")
+    };
+    // Arc k runs from break k to break k+1.
+    let arc = |k: usize| -> Vec<V2> {
+        let (from, to) = (breaks[k], breaks[(k + 1) % count]);
+        let at = |x: (usize, f64, usize, usize)| lerp2(outline[x.0], outline[(x.0 + 1) % n], x.1);
+        let corners = if from.0 == to.0 && to.1 >= from.1 {
+            0
+        } else {
+            (to.0 + n - from.0 - 1) % n + 1
+        };
+        let mut points = vec![at(from)];
+        points.extend((1..=corners).map(|s| outline[(from.0 + s) % n]));
+        points.push(at(to));
+        points
+    };
+    // At its end an arc jumps along the bend line to the line's other end.
+    let mut region_of = vec![usize::MAX; count];
+    let mut found: Vec<Pieces> = Vec::new();
+    for first in 0..count {
+        if region_of[first] != usize::MAX {
+            continue;
+        }
+        let mut pieces = Vec::new();
+        let mut k = first;
+        while region_of[k] == usize::MAX {
+            region_of[k] = found.len();
+            pieces.push(arc(k));
+            let (_, _, b, end) = breaks[(k + 1) % count];
+            k = place(b, 1 - end);
+        }
+        found.push(pieces);
+    }
+    if found.len() != folds.len() + 1 {
+        return Err(format!(
+            "{} bend lines divide the outline into {} pieces",
+            folds.len(),
+            found.len()
+        ));
+    }
+    let sides = (0..folds.len())
+        .map(|b| {
+            let k = place(b, 0);
+            let (before, after) = (region_of[(k + count - 1) % count], region_of[k]);
+            let (i, _, _, _) = breaks[k];
+            // The outline crosses toward +n if the next corner is there.
+            if folds[b].across(outline[(i + 1) % n]) >= 0.0 {
+                [before, after]
+            } else {
+                [after, before]
+            }
+        })
+        .collect();
+    Ok((found, sides))
+}
+
+fn segment_distance(p: V3, a: V3, b: V3) -> f64 {
+    let d = sub3(b, a);
+    let l = dot3(d, d);
+    let t = if l > 0.0 {
+        (dot3(sub3(p, a), d) / l).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let e = sub3(p, along3(a, d, t));
+    dot3(e, e).sqrt()
+}
+
+fn triangle_distance(p: V3, [a, b, c]: [V3; 3]) -> f64 {
+    let normal = cross3(sub3(b, a), sub3(c, a));
+    let l = dot3(normal, normal);
+    if l > 0.0 {
+        let inside = [(a, b), (b, c), (c, a)]
+            .iter()
+            .all(|&(q, r)| dot3(cross3(sub3(r, q), sub3(p, q)), normal) >= 0.0);
+        if inside {
+            return dot3(sub3(p, a), normal).abs() / l.sqrt();
+        }
+    }
+    segment_distance(p, a, b)
+        .min(segment_distance(p, b, c))
+        .min(segment_distance(p, c, a))
+}
+
+/// Things in space that can be asked for the nearest one, up to a distance.
+struct Near<const N: usize> {
+    items: Vec<[V3; N]>,
+    boxes: Vec<(V3, V3)>,
+    distance: fn(V3, [V3; N]) -> f64,
+}
+
+impl<const N: usize> Near<N> {
+    fn new(items: Vec<[V3; N]>, distance: fn(V3, [V3; N]) -> f64) -> Self {
+        let boxes = items
+            .iter()
+            .map(|t| {
+                let (mut lo, mut hi) = (t[0], t[0]);
+                for p in t {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+                (lo, hi)
+            })
+            .collect();
+        Self {
+            items,
+            boxes,
+            distance,
+        }
+    }
+
+    fn to(&self, p: V3) -> f64 {
+        let mut best = f64::INFINITY;
+        for (item, (lo, hi)) in self.items.iter().zip(&self.boxes) {
+            let gap = (0..3)
+                .map(|k| (lo[k] - p[k]).max(p[k] - hi[k]).max(0.0))
+                .fold(0.0, f64::max);
+            if gap < best {
+                best = best.min((self.distance)(p, *item));
+            }
+        }
+        best
+    }
+}
+
+/// Corners of the part that lie on a real edge: not inside a face, and not on
+/// a step too small to matter, like the lip where a bend meets its flat.
+fn edge_points(triangles: &[[V3; 3]]) -> Vec<V3> {
+    // At each corner: the triangles there, with double their area and normal.
+    type Around = Vec<(f64, V3, usize)>;
+    let mut at: std::collections::BTreeMap<[i64; 3], (V3, Around)> = Default::default();
+    for (i, t) in triangles.iter().enumerate() {
+        let normal = cross3(sub3(t[1], t[0]), sub3(t[2], t[0]));
+        let l = dot3(normal, normal).sqrt();
+        if l < 1e-9 {
+            continue;
+        }
+        let normal = normal.map(|x| x / l);
+        for p in t {
+            let key = p.map(|x| (x * 1e3).round() as i64);
+            at.entry(key)
+                .or_insert((*p, Vec::new()))
+                .1
+                .push((l, normal, i));
+        }
+    }
+    at.into_values()
+        .filter(|(_, around)| {
+            let (_, main, _) = around
+                .iter()
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .expect("at least one triangle");
+            around.iter().any(|(_, normal, i)| {
+                let h = triangles[*i].map(|p| dot3(p, *main));
+                let step = h[0].max(h[1]).max(h[2]) - h[0].min(h[1]).min(h[2]);
+                dot3(*normal, *main) < 0.5 && step > SMALL_STEP
+            })
+        })
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// The largest turn between neighbouring facets of a curved face (radians):
+/// how coarsely the part's bends are divided.
+fn facet_step(triangles: &[[V3; 3]]) -> f64 {
+    let key = |p: V3| p.map(|x| (x * 1e3).round() as i64);
+    let mut at: std::collections::BTreeMap<[[i64; 3]; 2], V3> = Default::default();
+    let mut step = 0.0f64;
+    for t in triangles {
+        let normal = cross3(sub3(t[1], t[0]), sub3(t[2], t[0]));
+        let l = dot3(normal, normal).sqrt();
+        if l < 1e-9 {
+            continue;
+        }
+        let normal = normal.map(|x| x / l);
+        for i in 0..3 {
+            let mut edge = [key(t[i]), key(t[(i + 1) % 3])];
+            edge.sort();
+            if let Some(other) = at.insert(edge, normal) {
+                let turn = dot3(normal, other).clamp(-1.0, 1.0).acos();
+                if turn < FACET_LIMIT {
+                    step = step.max(turn);
+                }
+            }
+        }
+    }
+    step
+}
+
+/// Fold the DXF up and compare it with the part, given as triangles.
+///
+/// `thickness` is the sheet's, `bends` has one row per bend line in the order
+/// of the DXF. Returns the largest distance found (mm), or why the flat does
+/// not give the part.
+pub fn check_dxf_folds_onto_part(
+    dxf: &str,
+    bends: &[BendRow],
+    thickness: f64,
+    pose: DrawingPose,
+    part: &[[Point3; 3]],
+    tolerance: f64,
+) -> Result<f64, String> {
+    let drawing = read_dxf(dxf)?;
+    if drawing.bends.len() != bends.len() {
+        return Err(format!(
+            "the DXF has {} bend lines and the bend table {} rows",
+            drawing.bends.len(),
+            bends.len()
+        ));
+    }
+    let area = |p: &[V2]| {
+        (0..p.len())
+            .map(|i| {
+                let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                a[0] * b[1] - a[1] * b[0]
+            })
+            .sum::<f64>()
+            .abs()
+    };
+    let outer = (0..drawing.cuts.len())
+        .max_by(|&a, &b| area(&drawing.cuts[a]).total_cmp(&area(&drawing.cuts[b])))
+        .ok_or("the DXF has no cut outline")?;
+    let folds = drawing
+        .bends
+        .iter()
+        .zip(bends)
+        .enumerate()
+        .map(|(i, (&(a, b, up), row))| {
+            let d = sub2(b, a);
+            let length = dot2(d, d).sqrt();
+            let width = row.angle * (row.radius + row.k_factor * thickness);
+            if !(length > 1e-6 && width > 1e-9) {
+                return Err(format!("bend {i} has no size"));
+            }
+            let u = [d[0] / length, d[1] / length];
+            Ok(Fold {
+                a,
+                u,
+                n: [-u[1], u[0]],
+                length,
+                width,
+                angle: row.angle,
+                mean_radius: row.radius + 0.5 * thickness,
+                up,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let (flats, sides) = regions(&drawing.cuts[outer], &folds)?;
+    let holes: Vec<&Vec<V2>> = (0..drawing.cuts.len())
+        .filter(|&i| i != outer)
+        .map(|i| &drawing.cuts[i])
+        .collect();
+
+    let v3 = |v: Vec3| [v.x, v.y, v.z];
+    let (x, y) = (v3(pose.x), v3(pose.y));
+    let z = cross3(x, y);
+    let square = [dot3(x, x) - 1.0, dot3(y, y) - 1.0, dot3(x, y)];
+    if square.iter().any(|e| e.abs() > 1e-6) {
+        return Err("the drawing's axes on the part are not square".into());
+    }
+    let o = [pose.origin.x, pose.origin.y, pose.origin.z];
+    let onto = |p: V3| along3(along3(along3(o, x, p[0]), y, p[1]), z, p[2]);
+
+    let triangles: Vec<[V3; 3]> = part.iter().map(|t| t.map(|p| [p.x, p.y, p.z])).collect();
+    let corners = edge_points(&triangles);
+
+    // Inside a bend the part's own facets cut the corner by this much.
+    let step = facet_step(&triangles);
+    let allowed: Vec<f64> = folds
+        .iter()
+        .map(|f| (f.mean_radius + 0.5 * thickness) * (1.0 - (0.5 * step).cos()))
+        .collect();
+    let surface = Near::new(triangles, triangle_distance);
+
+    // Any region may be the one that stays put; the pose fits only one.
+    let mut best: Option<(f64, String)> = None;
+    for base in 0..flats.len() {
+        let folded = fold_up(&flats, &holes, &sides, &folds, base, thickness)?;
+        let mut worst = (0.0, String::new());
+        for ring in &folded {
+            for (flat, faces, strip) in ring {
+                let coarse = strip.map_or(0.0, |b| allowed[b]);
+                for p in faces {
+                    let d = surface.to(onto(*p)) - coarse;
+                    if d > worst.0 {
+                        worst = (
+                            d,
+                            format!(
+                                "the outline at ({:.2}, {:.2}) lands {d:.2} mm off the part",
+                                flat[0], flat[1]
+                            ),
+                        );
+                    }
+                }
+            }
+            if best.as_ref().is_some_and(|b| worst.0 >= b.0) {
+                break;
+            }
+        }
+        if best.as_ref().is_some_and(|b| worst.0 >= b.0) {
+            continue;
+        }
+        let mut edges = Vec::new();
+        for ring in &folded {
+            for two in ring.windows(2) {
+                let (a, b) = (two[0].1, two[1].1);
+                edges.push([onto(a[0]), onto(b[0])]);
+                edges.push([onto(a[1]), onto(b[1])]);
+                edges.push([onto(a[0]), onto(a[1])]);
+            }
+        }
+        let edges = Near::new(edges, |p, [a, b]| segment_distance(p, a, b));
+        for c in &corners {
+            let d = edges.to(*c);
+            if d > worst.0 {
+                worst = (
+                    d,
+                    format!(
+                        "the part's edge at ({:.2}, {:.2}, {:.2}) is {d:.2} mm from the folded flat",
+                        c[0], c[1], c[2]
+                    ),
+                );
+            }
+        }
+        if best.as_ref().is_none_or(|b| worst.0 < b.0) {
+            best = Some(worst);
+        }
+    }
+    let (off, why) = best.ok_or("nothing to compare")?;
+    if off > tolerance {
+        return Err(format!("{why} (limit {tolerance:.2} mm)"));
+    }
+    Ok(off)
+}
+
+/// A corner of the flat, where its two faces end up in the drawing's space,
+/// and the bend it lies in.
+type Folded = (V2, [V3; 2], Option<usize>);
+
+/// Every cut line folded up, with `base` left lying.
+fn fold_up(
+    flats: &[Pieces],
+    holes: &[&Vec<V2>],
+    sides: &[[usize; 2]],
+    folds: &[Fold],
+    base: usize,
+    thickness: f64,
+) -> Result<Vec<Vec<Folded>>, String> {
+    // The bends from the base out to each flat, with the side that moves.
+    let mut paths: Vec<Option<Vec<(usize, f64)>>> = vec![None; flats.len()];
+    paths[base] = Some(Vec::new());
+    let mut open = vec![base];
+    while let Some(r) = open.pop() {
+        for (b, &[minus, plus]) in sides.iter().enumerate() {
+            let (other, side) = match r {
+                _ if r == minus => (plus, 1.0),
+                _ if r == plus => (minus, -1.0),
+                _ => continue,
+            };
+            if paths[other].is_none() {
+                let mut path = paths[r].clone().expect("visited");
+                path.push((b, side));
+                paths[other] = Some(path);
+                open.push(other);
+            }
+        }
+    }
+    let paths = paths
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or("a piece of the flat hangs on no bend line")?;
+
+    let place = |p: V2, flat: usize| -> Folded {
+        // A point in a bend's strip goes with that bend, whichever of the two
+        // flats beside it the outline comes from.
+        let strip = (0..folds.len()).find(|&b| sides[b].contains(&flat) && folds[b].in_strip(p));
+        let path = match strip {
+            Some(b) => sides[b]
+                .iter()
+                .map(|&f| &paths[f])
+                .max_by_key(|path| path.len())
+                .expect("two sides"),
+            None => &paths[flat],
+        };
+        let faces = [0.5 * thickness, -0.5 * thickness].map(|h| {
+            path.iter().rev().fold([p[0], p[1], h], |q, &(b, side)| {
+                folds[b].bend(q, side, strip == Some(b))
+            })
+        });
+        (p, faces, strip)
+    };
+
+    let mut lines: Vec<(usize, Vec<V2>)> = Vec::new();
+    for (i, pieces) in flats.iter().enumerate() {
+        lines.extend(pieces.iter().map(|p| (i, p.clone())));
+    }
+    for hole in holes {
+        let flat = flats
+            .iter()
+            .position(|pieces| contains(&pieces.concat(), hole[0]))
+            .ok_or("a hole lies outside the outline")?;
+        let mut closed = hole.to_vec();
+        closed.push(hole[0]);
+        lines.push((flat, closed));
+    }
+    Ok(lines
+        .into_iter()
+        .map(|(flat, points)| {
+            let mut line = Vec::new();
+            for two in points.windows(2) {
+                let (p, q) = (two[0], two[1]);
+                let mut stops = vec![0.0];
+                for f in folds {
+                    // Follow the curve where the line runs over a bend.
+                    let (dp, dq) = (f.across(p), f.across(q));
+                    if (dp - dq).abs() < 1e-9 {
+                        continue;
+                    }
+                    let steps = (f.angle / FRAC_PI_2 * QUARTER_STEPS).ceil().max(1.0) as i32;
+                    for k in 0..=steps {
+                        let at = (f64::from(k) / f64::from(steps) - 0.5) * f.width;
+                        let t = (dp - at) / (dp - dq);
+                        if t > 1e-9 && t < 1.0 - 1e-9 {
+                            stops.push(t);
+                        }
+                    }
+                }
+                stops.sort_by(f64::total_cmp);
+                line.extend(stops.into_iter().map(|t| place(lerp2(p, q, t), flat)));
+            }
+            let last = points[points.len() - 1];
+            line.push(place(last, flat));
+            line
+        })
+        .collect())
+}

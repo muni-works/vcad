@@ -51,7 +51,7 @@ use crate::bend_table::{BendTable, KFactorSource};
 use crate::model::{Bend, BendDirection, Frame, Panel, SheetMetalModel};
 use crate::poly2d::signed_area_f;
 use crate::unfold::{unfold, UnfoldError};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use vcad_kernel_math::{Point2, Point3, Vec3};
 
 /// Borrowed triangle mesh: `positions` is `[x, y, z, ...]`, `indices` is
@@ -654,6 +654,7 @@ fn flatten_solid_checked(
     }
 
     // ── bend recognition ─────────────────────────────────────────────
+    let walls = edge_walls(&tri, &verts, &edges, &owner, &kept, thickness);
     let mut found: Vec<RawBend> = Vec::new();
     for i in 0..geo.len() {
         for j in i + 1..geo.len() {
@@ -664,6 +665,7 @@ fn flatten_solid_checked(
                 &clusters,
                 &owner,
                 &panel_of_cluster,
+                &walls,
                 &kept,
                 &geo,
                 i,
@@ -913,6 +915,65 @@ struct RawBend {
     hinge_child: (Point3, Point3),
 }
 
+/// Triangles of flat faces that touch both sides of one panel: the panel's cut
+/// edges. A bend's inner and outer surface each touch only one side. Where two
+/// bends meet in a corner their edges touch, and a search for bends that ran
+/// along them would join the two flanges.
+fn edge_walls(
+    tri: &[Tri],
+    verts: &[Point3],
+    edges: &HashMap<(usize, usize), Vec<usize>>,
+    owner: &[usize],
+    kept: &[FacePair],
+    thickness: f64,
+) -> HashSet<usize> {
+    let mut side_of: HashMap<usize, (usize, bool)> = HashMap::new();
+    for (i, p) in kept.iter().enumerate() {
+        side_of.insert(p.outer, (i, true));
+        side_of.insert(p.inner, (i, false));
+    }
+    let mut seen = vec![false; tri.len()];
+    let mut walls = HashSet::new();
+    for first in 0..tri.len() {
+        if seen[first] || side_of.contains_key(&owner[first]) {
+            continue;
+        }
+        // One connected patch: faces in the same plane need not be one face.
+        seen[first] = true;
+        let mut patch = vec![first];
+        let mut touches: HashSet<(usize, bool)> = HashSet::new();
+        let mut next = 0;
+        while let Some(&t) = patch.get(next) {
+            next += 1;
+            for k in 0..3 {
+                let (a, b) = (tri[t].v[k], tri[t].v[(k + 1) % 3]);
+                let key = if a < b { (a, b) } else { (b, a) };
+                for &nb in edges.get(&key).into_iter().flatten() {
+                    if let Some(side) = side_of.get(&owner[nb]) {
+                        touches.insert(*side);
+                    } else if owner[nb] == owner[first] && !seen[nb] {
+                        seen[nb] = true;
+                        patch.push(nb);
+                    }
+                }
+            }
+        }
+        // On average it also has to be about as high as the sheet. The small
+        // step some solids have where a bend starts is not such a face.
+        let area: f64 = patch.iter().map(|&t| tri[t].area).sum();
+        let corners = || patch.iter().flat_map(|&t| tri[t].v).map(|v| verts[v]);
+        let start = verts[tri[first].v[0]];
+        let length = corners().map(|p| (p - start).norm()).fold(0.0, f64::max);
+        if area > 0.25 * thickness * length
+            && (0..kept.len())
+                .any(|i| touches.contains(&(i, true)) && touches.contains(&(i, false)))
+        {
+            walls.extend(patch);
+        }
+    }
+    walls
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detect_bend(
     tri: &[Tri],
@@ -921,6 +982,7 @@ fn detect_bend(
     clusters: &[Cluster],
     owner: &[usize],
     panel_of_cluster: &HashMap<usize, usize>,
+    walls: &HashSet<usize>,
     kept: &[FacePair],
     geo: &[PanelGeo],
     i: usize,
@@ -944,7 +1006,8 @@ fn detect_bend(
     // the bend axis. The flat side wall of an L-bracket has its normal *along*
     // the axis and is excluded here — that is the whole point of the filter.
     let is_panel_face = |t: usize| panel_of_cluster.contains_key(&owner[t]);
-    let in_band = |t: usize| !is_panel_face(t) && tri[t].n.dot(axis).abs() < 0.09;
+    let in_band =
+        |t: usize| !is_panel_face(t) && !walls.contains(&t) && tri[t].n.dot(axis).abs() < 0.09;
 
     let clusters_of = |p: usize| (kept[p].outer, kept[p].inner);
     let (i_out, i_in) = clusters_of(i);

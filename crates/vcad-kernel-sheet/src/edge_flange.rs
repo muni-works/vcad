@@ -58,6 +58,8 @@ pub enum EdgeFlangeError {
         /// Inside bend radius that was queried (mm).
         radius: f64,
     },
+    /// Jogs came out as a U instead of a Z (see [`crate::jog`]).
+    JogRefused,
 }
 
 impl std::fmt::Display for EdgeFlangeError {
@@ -74,6 +76,10 @@ impl std::fmt::Display for EdgeFlangeError {
             ),
             EdgeFlangeError::NonPositive(name, v) => write!(f, "{name} must be > 0, got {v}"),
             EdgeFlangeError::AngleTooLarge(a) => write!(f, "angle must be in (0, π], got {a}"),
+            EdgeFlangeError::JogRefused => write!(
+                f,
+                "jogs are refused for now, they came out as a U instead of a Z. Use two edge flanges with the same direction: the planes end up riser length + 2 x inside radius + thickness apart"
+            ),
             EdgeFlangeError::NoKFactor {
                 material,
                 thickness,
