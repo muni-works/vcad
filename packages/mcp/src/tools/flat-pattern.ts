@@ -84,9 +84,13 @@ function kSource(label: string | undefined): string {
   return label;
 }
 
-/** The kernel's fold-back refusal (`FlattenError::FlatMismatch`). */
+/** The kernel's two fold-back refusals: while unfolding
+ *  (`FlattenError::FlatMismatch`) and from the finished DXF (`fold_check`). */
 function isFoldBackRefusal(reason: string): boolean {
-  return reason.includes("does not fold back into the solid");
+  return (
+    reason.includes("does not fold back into the solid") ||
+    reason.includes("folded back up is not the part")
+  );
 }
 
 /** Rounded to a fixed number of decimals, with `-0` normalised away. */
@@ -345,6 +349,7 @@ export function flatPatternFromSolid(
         radius_mm: b.radius,
         length_mm: b.length,
         direction: b.direction,
+        seen_from: creases[i]?.seen_from,
         k_factor: b.k_factor,
         k_factor_source: kSource(b.k_factor_source),
         allowance_mm:
@@ -355,6 +360,7 @@ export function flatPatternFromSolid(
         solid_volume_mm3: r.solidVolumeMm3,
         recovered_volume_mm3: r.recoveredVolumeMm3,
         error_frac: r.volumeErrorFrac,
+        fold_check: r.flatPattern.fold_check,
         status: "verified",
       },
       violations: r.violations,

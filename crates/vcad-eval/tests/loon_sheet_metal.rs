@@ -135,33 +135,18 @@ fn a_hem_is_refused_by_name_not_by_a_bend_index() {
 }
 
 #[test]
-fn a_jog_adds_both_riser_and_tail() {
-    let jogged = |offset: f64, length: f64| {
-        volume(&format!(
-            r#"[pipe [sheet-base-flange-rect 200.0 120.0 3.0 "al-soft"]
-                     [sheet-jog "east" {offset} {length}]]"#
-        ))
-    };
-    let flat = volume(r#"[sheet-base-flange-rect 200.0 120.0 3.0 "al-soft"]"#);
-    assert!(jogged(10.0, 30.0) > flat, "the jog must add material");
-
-    // The east edge runs the 120 mm depth. Growing only the tail leaves both
-    // bends and the riser untouched: 20 mm more tail is 20 x 120 x 3.
-    let extra = jogged(10.0, 50.0) - jogged(10.0, 30.0);
-    let nominal = 20.0 * 120.0 * 3.0;
-    assert!(
-        (extra - nominal).abs() < 1.0,
-        "20 mm more tail added {extra} mm^3, expected {nominal}"
-    );
-
-    // Growing only the riser is the same deal on the other leg: 15 mm more
-    // riser is 15 x 120 x 3.
-    let taller = jogged(25.0, 30.0) - jogged(10.0, 30.0);
-    let nominal = 15.0 * 120.0 * 3.0;
-    assert!(
-        (taller - nominal).abs() < 1.0,
-        "15 mm more offset added {taller} mm^3, expected {nominal}"
-    );
+fn a_jog_is_refused_and_says_what_to_use_instead() {
+    let doc = eval_vcad(
+        r#"[pipe [sheet-base-flange-rect 200.0 120.0 3.0 "al-soft"]
+                 [sheet-jog "east" 10.0 30.0]]"#,
+        None,
+    )
+    .expect("loon eval");
+    let scene =
+        evaluate_document_with_sheet_metal(&doc, &EvalOptions::default()).expect("kernel eval");
+    let msg = scene.failures.first().map(|f| f.error.clone()).unwrap();
+    assert!(msg.contains("jogs are refused"), "{msg}");
+    assert!(msg.contains("two edge flanges"), "{msg}");
 }
 
 #[test]
@@ -193,13 +178,12 @@ fn bend_relief_cuts_notches_at_the_bend_ends() {
 #[test]
 fn a_chain_of_every_foldable_op_still_folds() {
     // The end-to-end symptom: this is the chain that used to export zero
-    // triangles from `vcad info` / `vcad-render`. (Hem is excluded — see
-    // `a_hem_is_refused_by_name_not_by_a_bend_index`.)
+    // triangles from `vcad info` / `vcad-render`. (Hem and jog are
+    // refused, see above.)
     let v = volume(
         r#"[pipe [sheet-base-flange-rect 200.0 120.0 3.0 "al-soft"]
                  [sheet-edge-flange "east" 40.0 90.0]
                  [sheet-edge-flange "west" 40.0 90.0]
-                 [sheet-jog "north" 10.0 30.0]
                  [sheet-bend-relief]]"#,
     );
     assert!(

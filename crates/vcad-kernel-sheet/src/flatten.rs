@@ -686,6 +686,11 @@ fn flatten_solid_checked(
         });
     }
 
+    for b in &found {
+        snap_to_hinge(&mut geo[b.parent], b.hinge_parent);
+        snap_to_hinge(&mut geo[b.child], b.hinge_child);
+    }
+
     // ── assemble the model ───────────────────────────────────────────
     let root = pick_root(&geo, &found);
     let model = assemble(&geo, &found, &kept, thickness, root, table, opts)?;
@@ -1178,27 +1183,49 @@ struct BandComp {
     hinge_j: Vec<(usize, usize)>,
 }
 
-/// Extreme points of the hinge edge chain along the bend axis.
+/// The tangent line a chain of hinge edges lies on: parallel to the bend's
+/// axis, as far to the side as the edges are on average, and as long as they
+/// reach. The two end points alone won't do: a small step where the bend
+/// starts would put the line askew.
 fn hinge_span(verts: &[Point3], edges: &[(usize, usize)], axis: Vec3) -> (Point3, Point3, f64) {
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    let mut plo = Point3::origin();
-    let mut phi = Point3::origin();
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut sum, mut weight) = (Vec3::new(0.0, 0.0, 0.0), 0.0);
     for &(a, b) in edges {
-        for v in [a, b] {
-            let p = verts[v];
-            let s = (p - Point3::origin()).dot(axis);
-            if s < lo {
-                lo = s;
-                plo = p;
-            }
-            if s > hi {
-                hi = s;
-                phi = p;
-            }
+        let (p, q) = (verts[a] - Point3::origin(), verts[b] - Point3::origin());
+        let (s, e) = (p.dot(axis), q.dot(axis));
+        lo = lo.min(s).min(e);
+        hi = hi.max(s).max(e);
+        let w = (e - s).abs();
+        sum += (p + q) * (0.5 * w);
+        weight += w;
+    }
+    if weight < 1e-12 {
+        return (Point3::origin(), Point3::origin(), 0.0);
+    }
+    let mean = sum / weight;
+    let line = Point3::origin() + (mean - axis * mean.dot(axis));
+    (line + axis * lo, line + axis * hi, hi - lo)
+}
+
+/// How far (mm) a panel's corner may lie off its tangent line and still be put
+/// on it.
+const HINGE_SNAP_MM: f64 = 0.05;
+
+/// Put the corners of a panel that all but lie on a tangent line exactly on
+/// it. Otherwise the flat gets a hairline gap between panel and bend.
+fn snap_to_hinge(panel: &mut PanelGeo, (h0, h1): (Point3, Point3)) {
+    let (a, b) = (panel.to_local(h0), panel.to_local(h1));
+    let length = (b - a).norm();
+    let u = (b - a) / length;
+    for p in &mut panel.outline {
+        let d = *p - a;
+        let along = d.dot(u);
+        let off = d - u * along;
+        if off.norm() < HINGE_SNAP_MM && (-HINGE_SNAP_MM..=length + HINGE_SNAP_MM).contains(&along)
+        {
+            *p = a + u * along;
         }
     }
-    (plo, phi, hi - lo)
 }
 
 /// Turn recovered panels + bends into a [`SheetMetalModel`] whose frames obey

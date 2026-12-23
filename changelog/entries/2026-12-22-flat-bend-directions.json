@@ -4,7 +4,7 @@
   "date": "2026-12-22",
   "category": "fix",
   "title": "Flat patterns: bend directions were swapped",
-  "summary": "BEND_UP now means toward you as drawn; don't bend from older flats, export again. Docs had Up wrong too: on the base it folds to -Z. Jogs come out as a U, not a Z: don't use them yet.",
+  "summary": "Up and down were swapped in flat patterns and DXFs. BEND_UP now means toward you as drawn, and the bend table names the side it is seen from. The docs had Up wrong too: on the base it folds to -Z.",
   "features": [
     "sheet-metal",
     "flat-pattern",

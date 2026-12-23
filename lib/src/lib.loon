@@ -668,11 +668,10 @@
 [let sheet-edge-flange-at [fn [panel edge length angle radius dir k s]
   [SheetEdgeFlange s panel edge length angle radius dir k]]]
 
-; Jog — meant as a Z-shaped offset from two 90 degree bends. KNOWN FAULT, don't
-; build parts from it: it comes out as a U, and the planes are further apart
-; than `offset` (10 gives 13 at 1 mm thickness and radius). For a Z, fold two
-; flanges the same way:
+; Jog — REFUSED with an error for now: it came out as a U instead of a Z. For a
+; Z, fold two flanges the same way:
 ;   [sheet-edge-flange "east" 10.0 90.0] [sheet-edge-flange-at 1 2 30.0 90.0 0.0 "up" 0.0]
+; The planes end up riser length + 2 x inside radius + thickness apart.
 [let sheet-jog [fn [edge offset length s]
   [SheetJog s 0 edge offset length 0.0 "up"]]]
 [let sheet-jog-at [fn [panel edge offset length radius dir s]

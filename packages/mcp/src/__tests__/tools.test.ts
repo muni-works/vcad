@@ -1169,8 +1169,8 @@ describe("sheet-metal tools", () => {
     expect(unfolded.dxf.match(/0\nLWPOLYLINE\n8\nCUT/g)?.length).toBe(2);
   });
 
-  it("jog: creates a Z-shaped offset with two opposite 90° bends", () => {
-    const out = JSON.parse(
+  it("jog: is refused and names the replacement", () => {
+    expect(() =>
       sheetMetalCreate(
         {
           width: 120,
@@ -1180,15 +1180,8 @@ describe("sheet-metal tools", () => {
           jogs: [{ edge_index: 0, offset: 5, length: 25 }],
         },
         engine,
-      ).content[0].text,
-    );
-    expect(out.model.panel_count).toBe(3);
-    expect(out.model.bend_count).toBe(2);
-    expect(out.model.bends[0].angle_rad).toBeCloseTo(Math.PI / 2, 5);
-    expect(out.model.bends[1].angle_rad).toBeCloseTo(Math.PI / 2, 5);
-    expect(out.model.bends[0].direction).not.toBe(out.model.bends[1].direction);
-    expect(out.model.bends[0].k_factor_source).toContain(";jog:a");
-    expect(out.model.bends[1].k_factor_source).toContain(";jog:b");
+      ),
+    ).toThrow(/two edge flanges/);
   });
 
   it("springback: bend summary includes compensated angle per material", () => {

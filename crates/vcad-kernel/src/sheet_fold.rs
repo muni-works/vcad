@@ -47,16 +47,9 @@ const EPS_OVERLAP: f64 = 0.02;
 /// (180° folds) need a different construction and are rejected.
 pub(crate) const MAX_BEND_ANGLE: f64 = 2.96; // ≈ 169.6°
 
-/// Build the folded sheet-metal solid for `model`.
-///
-/// `segments` is a tessellation-density hint used only for the final
-/// validation mesh — all bend faces are analytic cylinders regardless, and
-/// STEP output is unaffected.
-///
-/// Returns an error when the model is empty, a bend angle is out of range
-/// (hems are not supported), or a boolean union fails to produce an
-/// exportable B-rep.
-pub fn folded_sheet_solid(model: &SheetMetalModel, segments: u32) -> Result<Solid, String> {
+/// Where everything goes once folded: each bend's geometry and how far each
+/// panel moves from its zero-radius pose.
+fn layout(model: &SheetMetalModel) -> Result<(Vec<BendGeo>, Vec<Vec3>), String> {
     if model.panels.is_empty() {
         return Err("sheet-metal model has no panels".to_string());
     }
@@ -80,13 +73,13 @@ pub fn folded_sheet_solid(model: &SheetMetalModel, segments: u32) -> Result<Soli
         }
     }
 
-    // ---- 1. Per-bend geometry (in nominal frame_bent coordinates) ----
+    // Per-bend geometry (in nominal frame_bent coordinates).
     let mut bend_geos: Vec<BendGeo> = Vec::with_capacity(model.bends.len());
     for (bid, bend) in model.bends.iter().enumerate() {
         bend_geos.push(bend_geometry(model, bend).map_err(|e| format!("bend #{bid}: {e}"))?);
     }
 
-    // ---- 2. Accumulate bend-zone translations down the panel tree ----
+    // Bend-zone translations, accumulated down the panel tree.
     // Each bend inserts a cylindrical zone between its panels: the child
     // subtree shifts by the vector taking the (zero-width) hinge to the
     // child-side tangent line. Offsets accumulate root → leaf.
@@ -109,14 +102,80 @@ pub fn folded_sheet_solid(model: &SheetMetalModel, segments: u32) -> Result<Soli
         }
     }
 
-    // ---- 3. Extrude panels into slabs at their shifted poses ----
+    let offsets = offsets
+        .into_iter()
+        .enumerate()
+        .map(|(pid, off)| {
+            off.ok_or_else(|| format!("panel #{pid} is disconnected from the root panel"))
+        })
+        .collect::<Result<_, String>>()?;
+    Ok((bend_geos, offsets))
+}
+
+/// Triangles of the bends' curved zones and the model with its panels moved to
+/// where the bends put them: the parts [`folded_sheet_solid`] joins, at their
+/// nominal size and without a single boolean. For checking a flat pattern on
+/// every edit, where the solid takes too long.
+pub(crate) fn folded_pieces(
+    model: &SheetMetalModel,
+) -> Result<(SheetMetalModel, Vec<[Point3; 3]>), String> {
+    let (geos, offsets) = layout(model)?;
+    let mut moved = model.clone();
+    for (panel, &off) in moved.panels.iter_mut().zip(&offsets) {
+        panel.frame_bent.origin += off;
+    }
+    let half = 0.5 * model.thickness;
+    let mut triangles = Vec::new();
+    for (bend, geo) in model.bends.iter().zip(&geos) {
+        let axis = offset_point(geo.h0, geo.n_conc, geo.rho) + offsets[bend.parent];
+        // From the parent's tangent line round to the child's.
+        let from = -geo.n_conc;
+        let side = geo.m_hat - from * geo.m_hat.dot(from);
+        let side = side / side.norm();
+        let steps = (bend.angle / 0.05).ceil() as usize;
+        let ring = |k: usize| {
+            let a = bend.angle * k as f64 / steps as f64;
+            let out = from * a.cos() + side * a.sin();
+            // Inside and outside, at the hinge's two ends.
+            [
+                axis + out * (geo.rho - half),
+                axis + out * (geo.rho + half),
+                axis + out * (geo.rho + half) + geo.dir * geo.len,
+                axis + out * (geo.rho - half) + geo.dir * geo.len,
+            ]
+        };
+        for k in 0..steps {
+            let (a, b) = (ring(k), ring(k + 1));
+            for i in 0..4 {
+                let j = (i + 1) % 4;
+                triangles.push([a[i], a[j], b[j]]);
+                triangles.push([a[i], b[j], b[i]]);
+            }
+        }
+    }
+    Ok((moved, triangles))
+}
+
+/// Build the folded sheet-metal solid for `model`.
+///
+/// `segments` is a tessellation-density hint used only for the final
+/// validation mesh — all bend faces are analytic cylinders regardless, and
+/// STEP output is unaffected.
+///
+/// Returns an error when the model is empty, a bend angle is out of range
+/// (hems are not supported), or a boolean union fails to produce an
+/// exportable B-rep.
+pub fn folded_sheet_solid(model: &SheetMetalModel, segments: u32) -> Result<Solid, String> {
+    let (bend_geos, offsets) = layout(model)?;
+    let t = model.thickness;
+
+    // ---- 1. Extrude panels into slabs at their shifted poses ----
     let mut parts: Vec<Solid> = Vec::new();
     for (pid, panel) in model.panels.iter().enumerate() {
         if panel.outline.len() < 3 {
             return Err(format!("panel #{pid}: outline has < 3 points"));
         }
-        let off = offsets[pid]
-            .ok_or_else(|| format!("panel #{pid} is disconnected from the root panel"))?;
+        let off = offsets[pid];
         let poly = Poly {
             outer: panel.outline.clone(),
             holes: panel.holes.clone(),
@@ -126,16 +185,15 @@ pub fn folded_sheet_solid(model: &SheetMetalModel, segments: u32) -> Result<Soli
         parts.push(slab.translate(off.x, off.y, off.z));
     }
 
-    // ---- 4. Build the cylindrical bend sectors ----
+    // ---- 2. Build the cylindrical bend sectors ----
     for (bid, bend) in model.bends.iter().enumerate() {
-        let off = offsets[bend.parent]
-            .ok_or_else(|| format!("bend #{bid}: parent panel is disconnected"))?;
+        let off = offsets[bend.parent];
         let sector = bend_sector_solid(model, bend, &bend_geos[bid])
             .map_err(|e| format!("bend #{bid}: {e}"))?;
         parts.push(sector.translate(off.x, off.y, off.z));
     }
 
-    // ---- 5. Union everything into one solid ----
+    // ---- 3. Union everything into one solid ----
     let mut iter = parts.into_iter();
     let mut acc = iter.next().ok_or("model produced no solids")?;
     for (i, part) in iter.enumerate() {

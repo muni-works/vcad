@@ -264,7 +264,9 @@ An authored direction, `Up` or `Down`, counts from the parent panel's own outsid
 
 So the same direction twice gives a Z and one of each a U, at every level.
 
-Two limits. A **jog** has the wrong shape: it is meant as a Z but folds into a U, and the planes end up further apart than the offset given (10 gives 13 at 1 mm thickness and radius). Don't build parts from it; use two flanges with the same direction. A **hem** has the right flat pattern, but the 3D preview draws it inside the parent's sheet, and STEP export of the folded part refuses it.
+Two limits. A **jog** is refused with an error, because it came out as a U instead of a Z; use two flanges with the same direction. A **hem** has the right flat pattern, but the 3D preview draws it inside the parent's sheet, and STEP export of the folded part refuses it.
+
+Every DXF is checked before it is handed out: its text is read back, folded up at the bend lines with the angles, radii and K-factors of the bend table, and compared with the 3D part in both directions, cut lines to the part's surface and the part's edges to the folded cut lines. More than 0.1 mm off is an error and there is no file. The check has its own bend geometry and shares no code with the unfolding. `flat_pattern.fold_check` reports the largest distance found. A flat with a hem is written but marked as not checked, since a 180° fold can't be built as a solid yet.
 
 Unfolding also runs in reverse, on geometry the sheet-metal ops did not author. `vcad_kernel_sheet::flatten` takes the **triangle mesh of any solid** — an extruded sketch, a boolean result, an imported STEP — recognises its constant-thickness walls and the cylindrical bends between them, and rebuilds the panel/bend graph, so a part modelled as an ordinary plate still yields a fab-ready DXF and a bend table. It is the mechanical counterpart of `board_from_solid`: solid in, manufacturable 2D out, no second representation to drift.
 

@@ -1486,11 +1486,8 @@ pub enum CsgOp {
 
     #[tool(hidden)]
     /// Sheet-metal jog — meant as a Z-shaped offset made by two 90° bends.
-    ///
-    /// Known fault, don't build parts from it: both bends turn the same way
-    /// round, so the tail comes back under (or over) the parent as a U, and
-    /// the two planes end up further apart than `offset` (10 gives 13 at 1 mm
-    /// thickness and radius). Use two edge flanges with the same direction.
+    /// Refused with an error for now: it came out as a U. Use two edge flanges
+    /// with the same direction.
     SheetMetalJog {
         /// Parent node (must produce a sheet-metal model).
         #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
@@ -1499,8 +1496,7 @@ pub enum CsgOp {
         panel_id: usize,
         /// Edge index in that panel's outline.
         edge_index: usize,
-        /// Length of the riser (mm). Meant as the distance between the
-        /// parent and tail planes, which comes out larger.
+        /// Distance between the parent and tail planes (mm).
         offset: f64,
         /// Tail panel length (mm).
         length: f64,

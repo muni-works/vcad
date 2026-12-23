@@ -99,6 +99,8 @@ export interface SheetMetalFlatCrease {
   k_factor: number;
   k_factor_source: string | null;
   direction: SheetMetalDirection;
+  /** The side of the sheet `direction` is seen from, in words. */
+  seen_from: string;
   bend_id: number;
 }
 
@@ -121,6 +123,18 @@ export interface SheetMetalFlatPattern {
   bbox: [number, number, number, number];
   /** Face the flat and its bend labels are seen from; null without bends. */
   drawn_from: SheetMetalDrawnFrom | null;
+  /** The finished DXF folded back up and compared with the part. */
+  fold_check: SheetMetalFoldCheck | null;
+}
+
+/** Result of folding the finished DXF back up onto the part. A flat that is
+ *  off by more than the limit never gets here: it is an error. */
+export interface SheetMetalFoldCheck {
+  /** Largest distance found (mm); null when it could not be compared. */
+  max_off_mm: number | null;
+  limit_mm: number;
+  /** Why it could not be compared. */
+  not_checked: string | null;
 }
 
 /** The base-panel face the viewer of a flat pattern looks at. */

@@ -52,6 +52,12 @@ const QUARTER_STEPS: f64 = 32.0;
 /// A step in a face lower than this is no edge of the part (mm).
 const SMALL_STEP: f64 = 0.05;
 
+/// Nearer than this there is no need to look for anything nearer (mm).
+const CLOSE_ENOUGH: f64 = 1e-3;
+
+/// A gap or web in the outline narrower than this is a fault (mm).
+const NARROW: f64 = 0.1;
+
 /// A sharper turn between two facets is an edge, not a curved face (radians).
 const FACET_LIMIT: f64 = 0.8;
 
@@ -195,6 +201,43 @@ impl Fold {
         let rise = self.mean_radius - r * turn.cos() + beyond * turn.sin();
         [p[0] + m[0] * (out - d), p[1] + m[1] * (out - d), rise * z]
     }
+}
+
+/// Where the outline runs back along itself closer than [`NARROW`]: a slit or
+/// web no cutter can make, and always a fault of the drawing. Folding does not
+/// show it, both its sides land on the part.
+fn narrow_place(outline: &[V2]) -> Option<V2> {
+    let n = outline.len();
+    let edge = |i: usize| (outline[i % n], outline[(i + 1) % n]);
+    for i in 0..n {
+        let (a, b) = edge(i);
+        let d = sub2(b, a);
+        let length = dot2(d, d).sqrt();
+        if length < 5.0 * NARROW {
+            continue;
+        }
+        let u = [d[0] / length, d[1] / length];
+        for j in 0..n {
+            let (p, q) = edge(j);
+            let e = sub2(q, p);
+            // Side by side, in opposite directions.
+            if j == i || dot2(e, u) > -0.99 * dot2(e, e).sqrt() {
+                continue;
+            }
+            let (s, t) = (dot2(sub2(p, a), u), dot2(sub2(q, a), u));
+            let (from, to) = (t.max(0.0), s.min(length));
+            if to - from < 5.0 * NARROW {
+                continue;
+            }
+            let at = |x: f64| lerp2(p, q, (x - s) / (t - s));
+            let mid = at(0.5 * (from + to));
+            let off = sub2(mid, a);
+            if (off[0] * u[1] - off[1] * u[0]).abs() < NARROW {
+                return Some(mid);
+            }
+        }
+    }
+    None
 }
 
 /// A flat region of the drawing between bends: the pieces of the outline
@@ -345,6 +388,8 @@ struct Near<const N: usize> {
     items: Vec<[V3; N]>,
     boxes: Vec<(V3, V3)>,
     distance: fn(V3, [V3; N]) -> f64,
+    /// The nearest one of the last question, likely this one's too.
+    last: std::cell::Cell<usize>,
 }
 
 impl<const N: usize> Near<N> {
@@ -366,17 +411,29 @@ impl<const N: usize> Near<N> {
             items,
             boxes,
             distance,
+            last: Default::default(),
         }
     }
 
     fn to(&self, p: V3) -> f64 {
-        let mut best = f64::INFINITY;
-        for (item, (lo, hi)) in self.items.iter().zip(&self.boxes) {
+        let last = self.last.get();
+        let mut best = match self.items.get(last) {
+            Some(item) => (self.distance)(p, *item),
+            None => return f64::INFINITY,
+        };
+        for (i, (item, (lo, hi))) in self.items.iter().zip(&self.boxes).enumerate() {
+            if best < CLOSE_ENOUGH {
+                break;
+            }
             let gap = (0..3)
                 .map(|k| (lo[k] - p[k]).max(p[k] - hi[k]).max(0.0))
                 .fold(0.0, f64::max);
             if gap < best {
-                best = best.min((self.distance)(p, *item));
+                let d = (self.distance)(p, *item);
+                if d < best {
+                    best = d;
+                    self.last.set(i);
+                }
             }
         }
         best
@@ -480,6 +537,12 @@ pub fn check_dxf_folds_onto_part(
     let outer = (0..drawing.cuts.len())
         .max_by(|&a, &b| area(&drawing.cuts[a]).total_cmp(&area(&drawing.cuts[b])))
         .ok_or("the DXF has no cut outline")?;
+    if let Some(p) = drawing.cuts.iter().find_map(|c| narrow_place(c)) {
+        return Err(format!(
+            "the outline has a gap narrower than {NARROW} mm at ({:.2}, {:.2})",
+            p[0], p[1]
+        ));
+    }
     let folds = drawing
         .bends
         .iter()
@@ -532,9 +595,22 @@ pub fn check_dxf_folds_onto_part(
         .collect();
     let surface = Near::new(triangles, triangle_distance);
 
-    // Any region may be the one that stays put; the pose fits only one.
+    // Any region may be the one that stays put. It is one whose own corners
+    // lie on the part without folding anything.
+    let lying: Vec<f64> = flats
+        .iter()
+        .map(|pieces| {
+            let corners = pieces.iter().flatten();
+            corners
+                .filter(|&&p| !folds.iter().any(|f| f.in_strip(p)))
+                .map(|p| surface.to(onto([p[0], p[1], 0.5 * thickness])))
+                .fold(0.0, f64::max)
+        })
+        .collect();
+    let nearest = lying.iter().copied().fold(f64::INFINITY, f64::min);
+
     let mut best: Option<(f64, String)> = None;
-    for base in 0..flats.len() {
+    for base in (0..flats.len()).filter(|&b| lying[b] <= nearest + tolerance) {
         let folded = fold_up(&flats, &holes, &sides, &folds, base, thickness)?;
         let mut worst = (0.0, String::new());
         for ring in &folded {

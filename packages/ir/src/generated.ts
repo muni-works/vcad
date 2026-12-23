@@ -1593,8 +1593,7 @@ panel_id: number,
  */
 edge_index: number, 
 /**
- * Length of the riser (mm). Meant as the distance between the
- * parent and tail planes, which comes out larger.
+ * Distance between the parent and tail planes (mm).
  */
 offset: number, 
 /**

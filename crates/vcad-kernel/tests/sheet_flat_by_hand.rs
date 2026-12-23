@@ -195,7 +195,9 @@ fn authored_brackets_have_the_size_worked_out_by_hand() {
             let out: serde_json::Value =
                 serde_json::from_str(&evaluate_sheet_metal_chain(&chain(&part, t, r, k))).unwrap();
             assert!(out["error"].is_null(), "{what}: {}", out["error"]);
-            let off = out["fold_check"]["max_off_mm"].as_f64().unwrap();
+            let off = out["flat_pattern"]["fold_check"]["max_off_mm"]
+                .as_f64()
+                .unwrap();
             assert!(off < 0.05, "{what}: {off} off");
             let cuts = polylines(out["dxf"].as_str().unwrap());
             let hand = by_hand(&part, t, r, k);
@@ -362,7 +364,36 @@ fn the_gate_accepts_the_drawing_from_either_side_of_the_sheet() {
 fn the_gate_refuses_a_changed_drawing() {
     // Entities: 0 outline, 1 hole, 2..5 bend lines.
     type Change = fn(&mut Case);
-    let changes: [(&str, Change); 9] = [
+    let changes: [(&str, Change); 10] = [
+        ("a hairline slit beside a bend", |c| {
+            // From the middle of the outline's first edge, 20 mm inward.
+            let from = c.dxf.find("8\nCUT").unwrap();
+            let mut l: Vec<String> = c.dxf[from..].lines().map(String::from).collect();
+            let at = |i: usize| -> [f64; 2] {
+                [l[7 + 4 * i].parse().unwrap(), l[9 + 4 * i].parse().unwrap()]
+            };
+            let (a, b) = (at(0), at(1));
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let d = dx.hypot(dy);
+            let (u, n) = ([dx / d, dy / d], [-dy / d, dx / d]);
+            let slit = [(0.0, 0.0), (0.0, 20.0), (0.02, 20.0), (0.02, 0.0)].map(|(s, h)| {
+                let s = s + 0.5 * d;
+                [a[0] + u[0] * s + n[0] * h, a[1] + u[1] * s + n[1] * h]
+            });
+            let count: usize = l[3].parse().unwrap();
+            l[3] = (count + 4).to_string();
+            let new = slit.iter().flat_map(|p| {
+                [
+                    "10".into(),
+                    format!("{:.6}", p[0]),
+                    "20".into(),
+                    format!("{:.6}", p[1]),
+                ]
+            });
+            l.splice(10..10, new.collect::<Vec<_>>());
+            c.dxf.truncate(from);
+            c.dxf.push_str(&(l.join("\n") + "\n"));
+        }),
         ("one label swapped", |c| {
             let last = c.dxf.rfind("BEND_").unwrap();
             let (a, b) = c.dxf.split_at(last);

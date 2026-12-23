@@ -153,7 +153,7 @@ export const sheetMetalCreateSchema = {
     jogs: {
       type: "array" as const,
       description:
-        "Don't use for real parts yet: the shape is wrong. Meant as a Z-shaped offset, a jog comes out as a U (the tail folds back under the base) and the planes are further apart than `offset` (10 gives 13 at 1 mm thickness and radius). For a Z, use two flanges with the same direction, the second with `panel_id` of the first and `edge_index` 2.",
+        "Refused with an error for now: a jog came out as a U instead of a Z. For a Z, use two flanges with the same direction, the second with `panel_id` of the first and `edge_index` 2. The planes end up riser length + 2 x inside radius + thickness apart.",
       items: {
         type: "object" as const,
         properties: {
@@ -164,7 +164,7 @@ export const sheetMetalCreateSchema = {
           offset: {
             type: "number" as const,
             description:
-              "Length of the riser (mm); the planes end up further apart.",
+              "Distance between the two planes (mm).",
           },
           length: {
             type: "number" as const,
@@ -728,7 +728,7 @@ export const toolDefs: ToolDef[] = [
     name: "sheet_metal_create",
     pack: "sheet_metal",
     description:
-      "Create a sheet-metal part: a rectangular or polygon base flange plus an ordered chain of edge flanges, hems, and jogs. Supports `shop_profile` (e.g. \"sendcutsend\") to resolve bend radii/K-factors from the fab's published catalog, `bend_relief` to cut relief notches at bend ends, and `engravings` (text labels via a built-in single-stroke font, or raw polylines) surface-marked on the base flange — no material removal, exempt from min-feature DFM, emitted on the DXF ENGRAVE layer. Returns a `document_id` (usable with sheet_metal_unfold/check, inspect_cad, export_cad, open_in_app), the panel/bend model summary, flat bbox + area, and DFM violations. In `model.bends`, `direction` is what the author set and `drawn_direction` is the label in the flat pattern and DXF (Up = toward you as drawn); the shop bends by `drawn_direction`.",
+      "Create a sheet-metal part: a rectangular or polygon base flange plus an ordered chain of edge flanges and hems (jogs are refused for now). Supports `shop_profile` (e.g. \"sendcutsend\") to resolve bend radii/K-factors from the fab's published catalog, `bend_relief` to cut relief notches at bend ends, and `engravings` (text labels via a built-in single-stroke font, or raw polylines) surface-marked on the base flange — no material removal, exempt from min-feature DFM, emitted on the DXF ENGRAVE layer. Returns a `document_id` (usable with sheet_metal_unfold/check, inspect_cad, export_cad, open_in_app), the panel/bend model summary, flat bbox + area, and DFM violations. In `model.bends`, `direction` is what the author set and `drawn_direction` is the label in the flat pattern and DXF (Up = toward you as drawn); the shop bends by `drawn_direction`.",
     inputSchema: sheetMetalCreateSchema,
     handler: (a, c) => sheetMetalCreate(a, c.engine),
     behavior: behavior({ writesDoc: true, geometry: true, mount: true }),
