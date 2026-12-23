@@ -21,7 +21,7 @@
 import type { Pcb } from "@vcad/ir";
 import { createDocument } from "@vcad/ir";
 import {
-  parseKicadPcb,
+  parseKicadPcbWithWarnings,
   parseAltiumAsciiPcb,
   parseAltiumPcbDoc,
   parseAltiumPcbLib,
@@ -177,6 +177,16 @@ function boardSummary(pcb: Pcb) {
   };
 }
 
+/** What the import couldn't keep; a long list is cut. */
+function importWarnings(warnings: string[]) {
+  const shown = 20;
+  if (warnings.length === 0) return {};
+  const more = warnings.length - shown;
+  return {
+    warnings: more > 0 ? [...warnings.slice(0, shown), `and ${more} more`] : warnings,
+  };
+}
+
 /** Board name from the explicit arg, else the filename stem, else a default. */
 function boardName(input: ImportPcbInput): string {
   if (input.name) return input.name;
@@ -224,20 +234,21 @@ export async function importKicad(input: unknown) {
     return importError(e instanceof Error ? e.message : String(e));
   }
 
-  let pcb: Pcb | null;
+  let imported: Awaited<ReturnType<typeof parseKicadPcbWithWarnings>>;
   try {
-    pcb = await parseKicadPcb(content);
+    imported = await parseKicadPcbWithWarnings(content);
   } catch (e) {
     return importError(
       `Could not parse the KiCad file (${e instanceof Error ? e.message : String(e)}). ` +
         "Re-export from KiCad 7+ and confirm it is a .kicad_pcb board file (not a project or schematic).",
     );
   }
-  if (!pcb) {
+  if (!imported) {
     return importError(
       "KiCad parsing is unavailable (kernel WASM is missing parseKicadPcb) or the file produced no board.",
     );
   }
+  const { pcb, warnings } = imported;
 
   let documentId: string;
   try {
@@ -253,7 +264,7 @@ export async function importKicad(input: unknown) {
         text: JSON.stringify({
           success: true,
           document_id: documentId,
-          summary: boardSummary(pcb),
+          summary: { ...boardSummary(pcb), ...importWarnings(warnings) },
           ...(onlyPlacement
             ? {
                 note: "Placement + netlist only — the file carried no routed copper.",

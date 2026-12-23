@@ -6740,11 +6740,16 @@ export async function exportKicad(args: Record<string, unknown>) {
     }
     const board = await boardForExport(pcb, "down", args);
     if (!board.ok) return ecadError(`export_kicad: no files were written: ${board.message}.`);
-    const checked = await writeCheckedSchematic(
-      flat,
-      (s) => exportKicadProject(s, board.value.pcb, name),
-      (files) => files.find(([n]) => n.endsWith(".kicad_sch"))?.[1] ?? "",
-    );
+    let checked;
+    try {
+      checked = await writeCheckedSchematic(
+        flat,
+        (s) => exportKicadProject(s, board.value.pcb, name),
+        (files) => files.find(([n]) => n.endsWith(".kicad_sch"))?.[1] ?? "",
+      );
+    } catch (e) {
+      return ecadError(`export_kicad: no files were written: ${e instanceof Error ? e.message : String(e)}.`);
+    }
     if (!checked) {
       return ecadError("KiCad project export unavailable (kernel WASM not loaded or outdated)");
     }
@@ -6787,7 +6792,11 @@ export async function exportKicad(args: Record<string, unknown>) {
     const board = await boardForExport(pcb, "down", args);
     if (!board.ok) return ecadError(`export_kicad: no file was written: ${board.message}.`);
     boardNotes = board.value.notes;
-    content = await exportKicadPcb(board.value.pcb);
+    try {
+      content = await exportKicadPcb(board.value.pcb);
+    } catch (e) {
+      return ecadError(`export_kicad: no file was written: ${e instanceof Error ? e.message : String(e)}.`);
+    }
   } else {
     return ecadError(
       `Unsupported KiCad extension '.${ext ?? ""}'. Use .kicad_pcb (board) or .kicad_sch (schematic).`,

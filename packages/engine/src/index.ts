@@ -240,6 +240,7 @@ export {
   exportFabFiles,
   tryExportFabFiles,
   parseKicadPcb,
+  parseKicadPcbWithWarnings,
   parseAltiumAsciiPcb,
   parseAltiumPcbDoc,
   parseAltiumPcbLib,

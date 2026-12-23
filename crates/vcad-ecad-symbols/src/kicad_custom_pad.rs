@@ -265,6 +265,10 @@ mod tests {
                             "{part} {pad}: {a:?} {b:?}"
                         );
                     }
+                    let again = crate::parse_kicad_pcb(&write_kicad_pcb(&read)).unwrap();
+                    for (a, b) in corners(&made).iter().zip(corners(&again)) {
+                        assert!((a.x - b.x).hypot(a.y - b.y) < 1e-4, "again: {a:?} {b:?}");
+                    }
                     if hole {
                         // The hole stays where it was.
                         let at = |p: &Pcb| p.footprints[0].pads[0].position;
@@ -277,14 +281,15 @@ mod tests {
 
     #[test]
     fn a_pad_one_polygon_cannot_describe_is_not_read_as_one() {
-        let read = |anchor: &str, shapes: &str| {
+        let read_with = |anchor: &str, shapes: &str, hole: Option<f64>| {
             let text = format!(
                 "(pad \"1\" smd custom (at 0 0) (size 1 1) (layers \"F.Cu\") \
                  (options (clearance outline) (anchor {anchor})) (primitives {shapes}))"
             );
             let (_, node) = crate::sexpr::parse_sexpr(&text).unwrap();
-            single_polygon(&node, (1.0, 1.0), None)
+            single_polygon(&node, (1.0, 1.0), hole)
         };
+        let read = |anchor: &str, shapes: &str| read_with(anchor, shapes, None);
         let poly = |half: f64, rest: &str| {
             format!("(gr_poly (pts (xy -{half} -{half}) (xy {half} -{half}) (xy {half} {half}) (xy -{half} {half})) {rest})")
         };
@@ -307,5 +312,13 @@ mod tests {
         ] {
             assert!(read(anchor, &shapes).is_none(), "{what}");
         }
+        // An anchor outside the polygon is no copper if the hole takes it away.
+        let aside = "(gr_poly (pts (xy 1 1) (xy 3 1) (xy 3 2)) (width 0) (fill yes))";
+        assert!(read("circle", aside).is_none());
+        assert!(read_with("circle", aside, Some(0.9)).is_none());
+        assert!(read_with("circle", aside, Some(1.0)).is_some());
+        let arc =
+            "(gr_poly (pts (xy -2 -2) (arc (start 2 -2) (mid 3 0) (end 2 2)) (xy -2 2)) (width 0))";
+        assert!(read("circle", arc).is_none());
     }
 }

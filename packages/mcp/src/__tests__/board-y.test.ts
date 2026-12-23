@@ -252,6 +252,42 @@ describe("a board from KiCad", () => {
   });
 });
 
+describe("a KiCad board with holes and pads vcad can't take over exactly", () => {
+  const source = (pads: string) => `(kicad_pcb (version 20240108) (generator "test")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "") (net 1 "A")
+  (gr_line (start 0 0) (end 30 0) (layer "Edge.Cuts") (width 0.05))
+  (gr_line (start 30 0) (end 30 20) (layer "Edge.Cuts") (width 0.05))
+  (gr_line (start 30 20) (end 0 20) (layer "Edge.Cuts") (width 0.05))
+  (gr_line (start 0 20) (end 0 0) (layer "Edge.Cuts") (width 0.05))
+  (footprint "Mine:part" (layer "F.Cu") (at 15 10 30)
+    (property "Reference" "J1" (at 0 0 0) (layer "F.SilkS"))
+    ${pads}))`;
+  const load = async (pads: string) =>
+    json(await importKicad({ content_base64: Buffer.from(source(pads)).toString("base64"), name: "t" }));
+
+  it("says in the import what isn't right", async () => {
+    const pad = (drill: string) =>
+      `(pad "1" thru_hole oval (at 0 0 30) (size 2 3) (drill ${drill}) (layers "*.Cu" "*.Mask") (net 1 "A"))`;
+    expect((await load(pad("1"))).summary.warnings).toBeUndefined();
+    const offset = await load(pad("1 (offset 0 0.5)"));
+    expect(offset.summary.warnings.join(" ")).toContain("copper is in the wrong place");
+  });
+
+  it("stops every export when a hole got lost", async () => {
+    const id = (await load(
+      '(pad "7" thru_hole oval (at 0 0 30) (size 1.6 2.6) (drill oval 0.7 1.7) (layers "*.Cu" "*.Mask") (net 1 "A"))',
+    )).document_id as string;
+    // As an older version imported it: the slot was dropped.
+    delete (board(id).footprints[0].pads[0] as { drill?: unknown }).drill;
+    for (const refused of [await kicad(id), await gerber(id)]) {
+      expect(refused.isError).toBe(true);
+      expect(text(refused)).toContain("J1 pad 7");
+    }
+  });
+});
+
 describe("what can't be exported", () => {
   const unknown = (parts: Array<Partial<Footprint>>, record?: unknown): Pcb =>
     ({ footprints: parts, outline: { vertices: [] }, ...(record ? { record } : {}) }) as unknown as Pcb;

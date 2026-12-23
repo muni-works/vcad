@@ -58,7 +58,7 @@ pub fn run(args: &FabPrepArgs) -> Result<bool> {
     if !args.report_only {
         // The package holds a KiCad board next to the Gerbers.
         let stored: serde_json::Value = serde_json::from_str(&text)?;
-        vcad_ir::board_frame::refuse_y_up_for_kicad(&pcb, Some(&stored))
+        vcad_ir::board_frame::refuse_for_kicad(&pcb, Some(&stored))
             .map_err(|e| anyhow::anyhow!("{}: {e}", args.input.display()))?;
     }
 

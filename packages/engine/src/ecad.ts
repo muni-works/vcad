@@ -1142,6 +1142,27 @@ export async function parseKicadPcb(content: string): Promise<Pcb | null> {
   }
 }
 
+/** Like {@link parseKicadPcb}, with what the import couldn't keep. */
+export async function parseKicadPcbWithWarnings(
+  content: string,
+): Promise<{ pcb: Pcb; warnings: string[] } | null> {
+  const wasm = await loadEcadWasm();
+  if (!wasm) return null;
+  // Reached through a cast until the checked-in declarations are regenerated.
+  const parse = (wasm as unknown as Record<string, unknown>).parseKicadPcbWithWarnings;
+  if (typeof parse !== "function") {
+    const pcb = await parseKicadPcb(content);
+    const old = "this vcad kernel is too old to report import warnings; there may be some";
+    return pcb && { pcb, warnings: [old] };
+  }
+  try {
+    return mapsToObjects(parse(content)) as { pcb: Pcb; warnings: string[] };
+  } catch (e) {
+    console.warn("[ECAD] KiCad PCB parse failed:", e);
+    return null;
+  }
+}
+
 /**
  * The Altium and Eagle entry points, narrowed off the WASM module.
  *
@@ -1253,6 +1274,8 @@ export async function exportKicadPcb(pcb: Pcb): Promise<string | null> {
   try {
     return wasm.exportKicadPcb(JSON.stringify(pcb)) as string;
   } catch (e) {
+    // A refusal is about the board and names what to do. Only a crash isn't.
+    if (!(e instanceof WebAssembly.RuntimeError)) throw e;
     console.warn("[ECAD] KiCad PCB export failed:", e);
     return null;
   }
@@ -1277,7 +1300,7 @@ export async function exportKicadSch(sheet: SchematicSheet): Promise<string | nu
  * Export a linked KiCad 9 project bundle (`<name>.kicad_pro` / `.kicad_sch` /
  * `.kicad_pcb`) with footprint→symbol cross-probe paths. Returns
  * `[filename, contents]` pairs, or null if the ECAD WASM is unavailable or
- * predates the bundle export.
+ * predates the bundle export. A board that can't be exported throws the reason.
  */
 export async function exportKicadProject(
   sheet: SchematicSheet,
@@ -1297,6 +1320,8 @@ export async function exportKicadProject(
       name,
     ) as Array<[string, string]>;
   } catch (e) {
+    // A refusal is about the board and names what to do. Only a crash isn't.
+    if (!(e instanceof WebAssembly.RuntimeError)) throw e;
     console.warn("[ECAD] KiCad project export failed:", e);
     return null;
   }

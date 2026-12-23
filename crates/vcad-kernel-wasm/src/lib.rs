@@ -7057,6 +7057,26 @@ mod ecad_wasm {
         serde_wasm_bindgen::to_value(&pcb).map_err(|e| JsError::new(&e.to_string()))
     }
 
+    /// Parse a KiCad `.kicad_pcb` file, with what the import couldn't keep.
+    ///
+    /// # Arguments
+    /// * `content` - The `.kicad_pcb` file content as a string
+    ///
+    /// # Returns
+    /// `{ pcb, warnings }` as JsValue, or error. `parseKicadPcb` drops the warnings.
+    #[wasm_bindgen(js_name = parseKicadPcbWithWarnings)]
+    pub fn parse_kicad_pcb_with_warnings(content: &str) -> Result<JsValue, JsError> {
+        #[derive(Serialize)]
+        struct Imported {
+            pcb: Pcb,
+            warnings: Vec<String>,
+        }
+        let (pcb, warnings) = vcad_ecad_symbols::parse_kicad_pcb_with_warnings(content)
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        serde_wasm_bindgen::to_value(&Imported { pcb, warnings })
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
     /// Parse an Eagle `.brd` (XML, Eagle 6+) board into a `Pcb`.
     ///
     /// # Arguments
@@ -7128,6 +7148,8 @@ mod ecad_wasm {
     #[wasm_bindgen(js_name = exportKicadPcb)]
     pub fn export_kicad_pcb(pcb_json: &str) -> Result<String, JsError> {
         let pcb: Pcb = serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        pcb.check_holes()
+            .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(vcad_ecad_symbols::write_kicad_pcb(&pcb))
     }
 
@@ -7167,6 +7189,8 @@ mod ecad_wasm {
         let sheet: SchematicSheet =
             serde_json::from_str(sheet_json).map_err(|e| JsError::new(&e.to_string()))?;
         let pcb: Pcb = serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        pcb.check_holes()
+            .map_err(|e| JsError::new(&e.to_string()))?;
         let files = vcad_ecad_symbols::write_kicad_project(&sheet, &pcb, name);
         serde_wasm_bindgen::to_value(&files).map_err(|e| JsError::new(&e.to_string()))
     }

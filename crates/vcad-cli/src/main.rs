@@ -3648,7 +3648,7 @@ fn refuse_mcp_board(input: &std::path::Path, pcb: &vcad_ir::ecad::Pcb) -> Result
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let stored = file.as_ref().and_then(|f| f.pointer("/pcb"));
-    vcad_ir::board_frame::refuse_y_up_for_kicad(pcb, stored)
+    vcad_ir::board_frame::refuse_for_kicad(pcb, stored)
         .map_err(|e| anyhow::anyhow!("{}: {e}", input.display()))
 }
 
