@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use vcad_ir::ecad::{Footprint, FootprintGraphic, Pad, PadShape, PadType, Pcb, PcbLayer};
+use vcad_ir::ecad::{Footprint, FootprintGraphic, Pad, PadType, Pcb, PcbLayer};
 use vcad_ir::Vec2;
 
 use crate::geometry::PadHole;
