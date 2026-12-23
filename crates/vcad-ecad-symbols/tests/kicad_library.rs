@@ -19,11 +19,11 @@ use vcad_ir::Vec2;
 fn board() -> Pcb {
     serde_json::from_value(serde_json::json!({
         "outline": {"vertices": [], "thickness": 1.6},
-        "stackup": {"layers": []},
+        "stackup": {"layers": []}, "footprints": [], "traces": [],
         "rules": {"defaultRules": {
             "name": "Default", "traceWidth": 0.25, "clearance": 0.2,
             "viaDiameter": 0.6, "viaDrill": 0.3
-        }}
+        }, "edgeClearance": 0.3, "holeToHole": 0.25, "minAnnularRing": 0.13, "minDrill": 0.2}
     }))
     .expect("a small board")
 }
