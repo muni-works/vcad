@@ -177,15 +177,15 @@ function boardSummary(pcb: Pcb) {
   };
 }
 
-/** What the import couldn't keep, wrong copper first; a long list is cut. */
-function importWarnings(all: string[]) {
+/** What the import couldn't keep. Wrong copper comes first and in full; a long rest is cut. */
+export function importWarnings(all: string[]) {
+  if (all.length === 0) return {};
+  const wrong = all.filter((w) => w.includes("Don't make fabrication files"));
+  const rest = all.filter((w) => !wrong.includes(w));
   const shown = 20;
-  const grave = (w: string) => w.includes("use the original KiCad file");
-  const warnings = [...all.filter(grave), ...all.filter((w) => !grave(w))];
-  if (warnings.length === 0) return {};
-  const more = warnings.length - shown;
+  const more = rest.length - shown;
   return {
-    warnings: more > 0 ? [...warnings.slice(0, shown), `and ${more} more`] : warnings,
+    warnings: [...wrong, ...rest.slice(0, shown), ...(more > 0 ? [`and ${more} more`] : [])],
   };
 }
 

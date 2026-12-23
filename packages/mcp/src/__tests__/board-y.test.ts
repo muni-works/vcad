@@ -16,7 +16,7 @@ import {
   updateSchematic,
   validateForFab,
 } from "../tools/ecad.js";
-import { importKicad } from "../tools/import-pcb.js";
+import { importKicad, importWarnings } from "../tools/import-pcb.js";
 import { boardDirection, boardForExport, boardForPicture, isOwnMirrorImage } from "../tools/board-y.js";
 import { documents, getSession, registerSession } from "../tools/session.js";
 
@@ -291,6 +291,13 @@ describe("a KiCad board with holes and pads vcad can't take over exactly", () =>
     expect((await load(polygon(0))).summary.warnings).toBeUndefined();
     const wide = (await load(polygon(0.2))).summary.warnings.join(" ");
     expect(wide).toMatch(/J1 .*pad "3".*copper is wrong.*original KiCad file/s);
+  });
+
+  it("cuts a long list of warnings, but never those about wrong copper", () => {
+    const wrong = Array.from({ length: 25 }, (_, i) => `J${i}: copper is wrong. Don't make fabrication files from it`);
+    const small = Array.from({ length: 23 }, (_, i) => `small thing ${i}`);
+    const { warnings } = importWarnings([...small, ...wrong]);
+    expect(warnings).toEqual([...wrong, ...small.slice(0, 20), "and 3 more"]);
   });
 
   it("stops every export when a hole got lost", async () => {
