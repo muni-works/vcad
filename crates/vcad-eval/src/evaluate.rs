@@ -10,7 +10,7 @@ use web_time::Instant;
 
 use vcad_ir::ecad::{Footprint, Pad, PadShape, Pcb, PcbLayer, Trace, TraceArc, Via, Zone};
 use vcad_ir::{CsgOp, Document, NodeId, PathCurve};
-use vcad_kernel::{Solid, SolidFidelity};
+use vcad_kernel::{LossKind, Solid, SolidFidelity};
 use vcad_kernel_geom::Line3d;
 use vcad_kernel_math::{Transform, Vec3};
 use vcad_kernel_sweep::{CylindricalPath, Helix, LoftOptions, SweepOptions};
@@ -986,7 +986,7 @@ pub fn evaluate_node(
 
     let mut result = evaluate_op(&node.op, nodes, cache)?;
     scope_primitive_names(node_id, &node.op, &mut result);
-    attribute_losses(node_id, &mut result);
+    attribute_losses(node_id, &mut result)?;
     cache.insert(node_id, result.clone());
     Ok(result)
 }
@@ -1246,7 +1246,7 @@ fn evaluate_node_timed(
     let t0 = clock.map(|c| c.now_ms());
     let mut result = evaluate_op_timed(&node.op, nodes, cache, clock, timings)?;
     scope_primitive_names(node_id, &node.op, &mut result);
-    attribute_losses(node_id, &mut result);
+    attribute_losses(node_id, &mut result)?;
     if let Some(t0) = t0 {
         let eval_ms = clock.unwrap().now_ms() - t0;
         timings.insert(
@@ -3550,10 +3550,18 @@ fn union_all(tools: &[Solid], deadline: Instant) -> Option<Solid> {
 /// caused them. Without this, a STEP-export warning can only say
 /// "`difference` fell back to the mesh boolean" with no way to find which
 /// difference in a 30-node pipe it was.
-fn attribute_losses(node_id: NodeId, result: &mut Option<Solid>) {
-    if let Some(solid) = result {
-        solid.attribute_to(node_id.to_string());
+///
+/// A cut that is proven missing is no loss to go on with but an error.
+fn attribute_losses(node_id: NodeId, result: &mut Option<Solid>) -> Result<(), EvalError> {
+    let Some(solid) = result else { return Ok(()) };
+    solid.attribute_to(node_id.to_string());
+    if solid
+        .wrong_geometry_events()
+        .any(|e| e.kind == LossKind::LostCut)
+    {
+        return Err(EvalError::LostCut);
     }
+    Ok(())
 }
 
 /// IR pick-time edge snapshot → the kernel's naming hint.

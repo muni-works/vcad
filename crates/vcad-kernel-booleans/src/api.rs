@@ -24,6 +24,9 @@ pub enum BooleanError {
     /// The mesh-CSG fallback produced a solid with negative or non-finite
     /// volume. Returned instead of a plausible-looking wrong solid.
     InvalidResult(ValidityError),
+    /// The exact cut and the mesh cut both came back without the cut: the
+    /// target untouched, or nothing left of it, although the two overlap.
+    LostCut,
 }
 
 impl std::fmt::Display for BooleanError {
@@ -33,6 +36,10 @@ impl std::fmt::Display for BooleanError {
             BooleanError::InvalidResult(e) => {
                 write!(f, "boolean operation produced an invalid solid: {e}")
             }
+            BooleanError::LostCut => write!(
+                f,
+                "the tool overlaps the part, but neither the exact nor the mesh cut removed it"
+            ),
         }
     }
 }
@@ -41,7 +48,7 @@ impl std::error::Error for BooleanError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             BooleanError::Ssi(e) => Some(e),
-            BooleanError::InvalidResult(_) => None,
+            BooleanError::InvalidResult(_) | BooleanError::LostCut => None,
         }
     }
 }
@@ -544,7 +551,9 @@ fn boolean_op_reported_untimed(
     // at the moment they were produced rather than in a print.
     if !broken && op == BooleanOp::Difference {
         if let Some((mesh_a, mesh_b)) = &operands {
-            if crate::validate::difference_removed_nothing(&result_mesh, mesh_a, mesh_b) {
+            if crate::validate::difference_removed_nothing(&result_mesh, mesh_a, mesh_b)
+                || crate::validate::difference_lost_the_cut(&result_mesh, mesh_a, mesh_b, segments)
+            {
                 crate::recut_log::difference_recut();
                 broken = true;
                 broken_reason = Some(DegradeReason::DifferenceRemovedNothing);
@@ -604,7 +613,24 @@ fn boolean_op_reported_untimed(
             // trusted even though it kept its surfaces.
             return Ok(keep(result));
         };
-        let alt = mesh_fallback(mesh_a, mesh_b, op, &quadrics, true)?;
+        let alt = mesh_fallback(mesh_a, mesh_b, op, &quadrics, true);
+        // Callers make the uncut target of an error. Where that is proven to
+        // miss the cut, whether the mesh cut failed or lost it as well, say so
+        // with an error of its own. `VCAD_FORCE_LOST_CUT` is the test hook:
+        // a real case would be a kernel bug, and gone once it is repaired.
+        if op == BooleanOp::Difference {
+            let lost =
+                |mesh| crate::validate::difference_lost_the_cut(mesh, mesh_a, mesh_b, segments);
+            let forced = std::env::var_os("VCAD_FORCE_LOST_CUT").is_some();
+            let none_left = match &alt {
+                Ok(alt) if !forced => lost(&alt.to_mesh(segments)),
+                _ => lost(mesh_a),
+            };
+            if none_left {
+                return Err(BooleanError::LostCut);
+            }
+        }
+        let alt = alt?;
         let reason = broken_reason.unwrap_or(DegradeReason::VolumeDisagreement);
         let mut report = BooleanReport::degraded(op, reason).with_result(&alt);
         report.flagged_unrepresentable = flagged || sphere_unrepresentable;

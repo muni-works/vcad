@@ -252,6 +252,14 @@ pub enum EvalError {
         gap: f64,
     },
 
+    /// A cut is missing from the part, and the mesh cut lost it as well. Fail
+    /// closed: the part would come out without its hole.
+    #[error(
+        "cut failed: the tool overlaps the part, but nothing was removed; \
+         move or turn the tool a little, or draw the hole another way"
+    )]
+    LostCut,
+
     /// Sketch profile construction failed.
     #[error("sketch error: {0}")]
     Sketch(vcad_kernel_sketch::SketchError),

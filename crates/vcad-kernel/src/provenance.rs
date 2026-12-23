@@ -94,6 +94,10 @@ pub enum LossKind {
     /// `difference`/`intersection` return the target unchanged. The
     /// geometry is wrong, not merely coarse.
     BooleanFailedNoOp(String),
+    /// The cut is proven missing, from the exact cut and from the mesh cut
+    /// ([`BooleanError::LostCut`]). The target came back unchanged; document
+    /// evaluation refuses such a part.
+    LostCut,
     /// An operand was already mesh-only, so the two meshes were
     /// concatenated. For `Union` that is crude; for `Difference` and
     /// `Intersection` the result is *geometrically wrong* — the operation
@@ -116,6 +120,7 @@ impl LossKind {
             LossKind::BooleanFallback(_) => "boolean-fallback",
             LossKind::BooleanFailedMeshMerge(_) => "boolean-failed-mesh-merge",
             LossKind::BooleanFailedNoOp(_) => "boolean-failed-no-op",
+            LossKind::LostCut => "lost-cut",
             LossKind::MeshOperandConcat => "mesh-operand-concat",
             LossKind::MeshSource => "mesh-source",
             LossKind::BooleanMissedCut => "boolean-missed-cut",
@@ -139,6 +144,7 @@ impl LossKind {
         matches!(
             self,
             LossKind::BooleanFailedNoOp(_)
+                | LossKind::LostCut
                 | LossKind::MeshOperandConcat
                 | LossKind::BooleanFailedMeshMerge(_)
                 | LossKind::BooleanMissedCut
@@ -161,6 +167,7 @@ impl std::fmt::Display for LossKind {
                 "the boolean failed and the operation was skipped entirely, \
                  leaving the target unchanged ({e})"
             ),
+            LossKind::LostCut => write!(f, "the cut is missing: {}", BooleanError::LostCut),
             LossKind::MeshOperandConcat => write!(
                 f,
                 "an operand was mesh-only, so the meshes were concatenated \
@@ -213,6 +220,9 @@ impl std::fmt::Display for DegradeEvent {
 /// Build a `LossKind` for a failed boolean, distinguishing the union path
 /// (mesh merge) from the difference/intersection path (silent no-op).
 pub(crate) fn failed_boolean_kind(op_is_union: bool, err: &BooleanError) -> LossKind {
+    if *err == BooleanError::LostCut {
+        return LossKind::LostCut;
+    }
     let msg = err.to_string();
     if op_is_union {
         LossKind::BooleanFailedMeshMerge(msg)

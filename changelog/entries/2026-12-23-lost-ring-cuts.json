@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-23-lost-ring-cuts",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Holes drilled through a ring are no longer lost",
+  "summary": "A hole through a ring (torus) was left out without a message, or the part came out empty. It is now cut; a cut that is lost for good is an error, and no file is written.",
+  "features": ["boolean", "torus", "export"],
+  "mcpTools": ["export_cad", "inspect_cad"]
+}
