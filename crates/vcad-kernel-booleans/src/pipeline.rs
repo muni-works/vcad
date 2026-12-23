@@ -529,9 +529,25 @@ fn planar_wall_crossings(
     origin: Point3,
     normal: vcad_kernel_math::Vec3,
 ) -> Vec<Vec<Point3>> {
+    let (segments, all_flat) = flat_wall_segments(other, origin, normal);
+    if all_flat {
+        chain_into_loops(&segments)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The segments in which `other`'s flat walls cross a plane, and whether
+/// that is every wall reaching it. A curved or re-entrant wall is left out.
+fn flat_wall_segments(
+    other: &BRepSolid,
+    origin: Point3,
+    normal: vcad_kernel_math::Vec3,
+) -> (Vec<(Point3, Point3)>, bool) {
     const TOL: f64 = 1e-6;
     let height = |p: &Point3| (*p - origin).dot(normal);
     let mut segments = Vec::new();
+    let mut all_flat = true;
     for (fid, face) in &other.topology.faces {
         let mut crossings: Vec<Point3> = Vec::new();
         let mut any_off_plane = false;
@@ -562,11 +578,12 @@ fn planar_wall_crossings(
             continue;
         }
         if !split::is_planar_face(other, fid) || crossings.len() != 2 {
-            return Vec::new();
+            all_flat = false;
+            continue;
         }
         segments.push((crossings[0], crossings[1]));
     }
-    chain_into_loops(&segments)
+    (segments, all_flat)
 }
 
 /// Whether `p`..`q` and `r`..`s`, in a common plane, come within `tol`.
@@ -613,6 +630,20 @@ fn is_interior_polygon_section(
     let Some((origin, normal)) = face_plane(solid, face_id) else {
         return false;
     };
+    let inside = clear_of_boundary(solid, face_id, planar_wall_crossings(other, origin, normal));
+    !inside.is_empty()
+        && splits.iter().all(|(curve, _, _)| match curve {
+            ssi::IntersectionCurve::Line(l) => line_runs_along(l, &inside),
+            _ => false,
+        })
+}
+
+/// The `loops` lying inside a planar face, clear of its boundary and holes.
+fn clear_of_boundary(
+    solid: &BRepSolid,
+    face_id: FaceId,
+    loops: Vec<Vec<Point3>>,
+) -> Vec<Vec<Point3>> {
     let face = &solid.topology.faces[face_id];
     let boundary: Vec<(Point3, Point3)> = std::iter::once(face.outer_loop)
         .chain(face.inner_loops.iter().copied())
@@ -627,7 +658,7 @@ fn is_interior_polygon_section(
                 .collect::<Vec<_>>()
         })
         .collect();
-    let inside: Vec<Vec<Point3>> = planar_wall_crossings(other, origin, normal)
+    loops
         .into_iter()
         .filter(|l| {
             l.iter().all(|p| trim::point_in_face(solid, face_id, p))
@@ -638,12 +669,138 @@ fn is_interior_polygon_section(
                         .any(|(r, s)| segments_touch(p, q, *r, *s, 1e-5))
                 })
         })
+        .collect()
+}
+
+/// Whether one of the segments lies on a cut line.
+fn line_carries_one_of(
+    line: &vcad_kernel_geom::Line3d,
+    mut segments: impl Iterator<Item = (Point3, Point3)>,
+) -> bool {
+    let dir = line.direction.normalize();
+    let on_line = |p: &Point3| {
+        let d = *p - line.origin;
+        (d - dir * d.dot(dir)).norm() < 1e-4
+    };
+    segments.any(|(p, q)| on_line(&p) && on_line(&q))
+}
+
+/// The edges of closed vertex loops.
+fn loop_edges(loops: &[Vec<Point3>]) -> impl Iterator<Item = (Point3, Point3)> + '_ {
+    loops
+        .iter()
+        .flat_map(|l| (0..l.len()).map(move |i| (l[i], l[(i + 1) % l.len()])))
+}
+
+/// Move the cuts of holes that lie wholly inside a planar face out of
+/// `splits` where other cuts cross the same face.
+///
+/// One tool can do both at once: a window through a plate's edge and, beside
+/// it, a flat-walled hole. The window's cuts run from boundary to boundary
+/// and split the face; the hole is an outline in one of the pieces. Cut chord
+/// by chord with the rest it shatters the face, see
+/// [`is_interior_polygon_section`].
+fn take_interior_sections(
+    solid: &BRepSolid,
+    other: &BRepSolid,
+    splits: &mut HashMap<FaceId, FaceSplits>,
+) -> Vec<(FaceId, FaceSplits)> {
+    let mut faces: Vec<FaceId> = splits
+        .iter()
+        .filter(|(fid, list)| list.len() > 3 && split::is_planar_face(solid, **fid))
+        .map(|(fid, _)| *fid)
         .collect();
-    !inside.is_empty()
-        && splits.iter().all(|(curve, _, _)| match curve {
-            ssi::IntersectionCurve::Line(l) => line_runs_along(l, &inside),
-            _ => false,
+    faces.sort();
+    let mut taken = Vec::new();
+    for fid in faces {
+        let Some((origin, normal)) = face_plane(solid, fid) else {
+            continue;
+        };
+        let (segments, _) = flat_wall_segments(other, origin, normal);
+        let inside = clear_of_boundary(solid, fid, simple_loops(&segments).0);
+        if inside.is_empty() {
+            continue;
+        }
+        let of_a_hole = |p: &Point3| inside.iter().flatten().any(|q| (*p - *q).norm() < 1e-6);
+        let rest: Vec<(Point3, Point3)> = segments
+            .iter()
+            .copied()
+            .filter(|(p, _)| !of_a_hole(p))
+            .collect();
+        // A line that also carries a wall of something else splits the face.
+        let list = splits.remove(&fid).expect("key was just read");
+        let (holes, others): (FaceSplits, FaceSplits) =
+            list.into_iter().partition(|(curve, _, _)| match curve {
+                ssi::IntersectionCurve::Line(l) => {
+                    line_carries_one_of(l, loop_edges(&inside))
+                        && !line_carries_one_of(l, rest.iter().copied())
+                }
+                _ => false,
+            });
+        splits.insert(fid, others);
+        if !holes.is_empty() {
+            taken.push((fid, holes));
+        }
+    }
+    taken
+}
+
+/// Cut the holes taken by [`take_interior_sections`] out of the pieces the
+/// other cuts left of their face. `before` are the solid's faces before any
+/// cut. Gives back the pieces of the face with the cuts that found no outline.
+fn imprint_interior_sections(
+    solid: &mut BRepSolid,
+    face_id: FaceId,
+    surface_index: usize,
+    before: &std::collections::HashSet<FaceId>,
+    cuts: FaceSplits,
+    other: &BRepSolid,
+) -> Vec<(FaceId, FaceSplits)> {
+    let mut pieces: Vec<FaceId> = solid
+        .topology
+        .faces
+        .iter()
+        .filter(|(fid, f)| {
+            f.surface_index == surface_index && (*fid == face_id || !before.contains(fid))
         })
+        .map(|(fid, _)| fid)
+        .collect();
+    pieces.sort();
+    let plane = pieces.iter().find_map(|&f| face_plane(solid, f));
+    let mut done: Vec<Vec<Point3>> = Vec::new();
+    if let Some((origin, normal)) = plane {
+        for outline in simple_loops(&section_segments(other, origin, normal)).0 {
+            let target = pieces
+                .iter()
+                .copied()
+                .find(|&f| !clear_of_boundary(solid, f, vec![outline.clone()]).is_empty());
+            let Some(target) = target else { continue };
+            let wanted = cuts.iter().any(|(curve, _, _)| match curve {
+                ssi::IntersectionCurve::Line(l) => {
+                    line_carries_one_of(l, loop_edges(std::slice::from_ref(&outline)))
+                }
+                _ => false,
+            });
+            if !wanted {
+                continue;
+            }
+            let result = split::split_planar_face_by_closed_loop(solid, target, &outline);
+            pieces.retain(|&f| f != target);
+            pieces.extend(result.sub_faces);
+            done.push(outline);
+        }
+    }
+    let left: FaceSplits = cuts
+        .into_iter()
+        .filter(|(curve, _, _)| match curve {
+            ssi::IntersectionCurve::Line(l) => !line_carries_one_of(l, loop_edges(&done)),
+            _ => true,
+        })
+        .collect();
+    if left.is_empty() {
+        return Vec::new();
+    }
+    pieces.into_iter().map(|f| (f, left.clone())).collect()
 }
 
 /// Move the faces whose cuts are a tool section out of `splits`.
@@ -676,6 +833,15 @@ fn section_loops(
     origin: Point3,
     normal: vcad_kernel_math::Vec3,
 ) -> Vec<Vec<Point3>> {
+    chain_into_loops(&section_segments(other, origin, normal))
+}
+
+/// `other`'s wall edges lying in a plane.
+fn section_segments(
+    other: &BRepSolid,
+    origin: Point3,
+    normal: vcad_kernel_math::Vec3,
+) -> Vec<(Point3, Point3)> {
     const TOL: f64 = 1e-6;
     let on_plane = |p: &Point3| (*p - origin).dot(normal).abs() < TOL;
     let mut segments = Vec::new();
@@ -697,12 +863,23 @@ fn section_loops(
             }
         }
     }
-    chain_into_loops(&segments)
+    segments
 }
 
 /// Chain segments into closed vertex loops. Empty unless they form simple
 /// loops, every vertex meeting exactly two distinct neighbours.
 fn chain_into_loops(segments: &[(Point3, Point3)]) -> Vec<Vec<Point3>> {
+    let (loops, all_simple) = simple_loops(segments);
+    if all_simple {
+        loops
+    } else {
+        Vec::new()
+    }
+}
+
+/// The simple closed loops among `segments`, and whether that is all of them.
+/// Whatever is connected to an open end or a branch is left out.
+fn simple_loops(segments: &[(Point3, Point3)]) -> (Vec<Vec<Point3>>, bool) {
     const TOL: f64 = 1e-6;
     type Key = [i64; 3];
     let key = |p: &Point3| -> Key {
@@ -730,12 +907,21 @@ fn chain_into_loops(segments: &[(Point3, Point3)]) -> Vec<Vec<Point3>> {
             around_q.push(kp);
         }
     }
-    if neighbors.values().any(|n| n.len() != 2) {
-        return Vec::new();
-    }
     let mut starts: Vec<Key> = neighbors.keys().copied().collect();
     starts.sort();
     let mut visited = std::collections::HashSet::new();
+    // Everything reachable from an open end or a branch.
+    let mut spoiled: Vec<Key> = starts
+        .iter()
+        .copied()
+        .filter(|k| neighbors[k].len() != 2)
+        .collect();
+    let all_simple = spoiled.is_empty();
+    while let Some(k) = spoiled.pop() {
+        if visited.insert(k) {
+            spoiled.extend(&neighbors[&k]);
+        }
+    }
     let mut loops = Vec::new();
     for start in starts {
         if visited.contains(&start) {
@@ -756,7 +942,7 @@ fn chain_into_loops(segments: &[(Point3, Point3)]) -> Vec<Vec<Point3>> {
         }
         loops.push(outline);
     }
-    loops
+    (loops, all_simple)
 }
 
 /// Split curved walls crossing the planes where `other` takes a section
@@ -2356,6 +2542,17 @@ pub(crate) fn brep_boolean(
     let (mut splits_a, mut splits_b) = (splits_a, splits_b);
     let outlines_a = take_section_outlines(&a, &b, &mut splits_a);
     let outlines_b = take_section_outlines(&b, &a, &mut splits_b);
+    let holes_a = take_interior_sections(&a, &b, &mut splits_a);
+    let holes_b = take_interior_sections(&b, &a, &mut splits_b);
+    let surfaces_of = |solid: &BRepSolid, holes: &[(FaceId, FaceSplits)]| -> Vec<usize> {
+        holes
+            .iter()
+            .map(|(fid, _)| solid.topology.faces[*fid].surface_index)
+            .collect()
+    };
+    let faces_of = |solid: &BRepSolid| solid.topology.faces.keys().collect();
+    let (surfaces_a, before_a) = (surfaces_of(&a, &holes_a), faces_of(&a));
+    let (surfaces_b, before_b) = (surfaces_of(&b, &holes_b), faces_of(&b));
     let planes_of = |solid: &BRepSolid, outlines: &[(FaceId, FaceSplits)]| -> Vec<_> {
         outlines
             .iter()
@@ -2401,6 +2598,18 @@ pub(crate) fn brep_boolean(
     for (fid, cuts) in outlines_b {
         if !imprint_section_outline(&mut b, fid, &cuts, &a) {
             let single = HashMap::from([(fid, cuts)]);
+            apply_splits_to_solid(&mut b, single, segments, "B", &a, &mut sphere_split_unsound);
+        }
+    }
+    for ((fid, cuts), surface) in holes_a.into_iter().zip(surfaces_a) {
+        for piece in imprint_interior_sections(&mut a, fid, surface, &before_a, cuts, &b) {
+            let single = HashMap::from([piece]);
+            apply_splits_to_solid(&mut a, single, segments, "A", &b, &mut sphere_split_unsound);
+        }
+    }
+    for ((fid, cuts), surface) in holes_b.into_iter().zip(surfaces_b) {
+        for piece in imprint_interior_sections(&mut b, fid, surface, &before_b, cuts, &a) {
+            let single = HashMap::from([piece]);
             apply_splits_to_solid(&mut b, single, segments, "B", &a, &mut sphere_split_unsound);
         }
     }
