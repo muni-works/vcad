@@ -368,6 +368,39 @@ fn a_mirrored_round_shape_is_not_refused() {
     }
 }
 
+/// A mirrored round shape has the right shape, right way out.
+#[test]
+fn a_mirrored_round_shape_is_right() {
+    let v = 4.0 / 3.0 * PI * 1000.0;
+    let on = |[x, y, z]: [f64; 3]| (x.hypot(y).hypot(z) - 10.0).abs();
+    allowed("mirrored ball", v, on, |d| {
+        let c = d.add(ball(10.0));
+        d.scale(c, -1.0, 1.0, 1.0)
+    });
+    let v = PI * 100.0 * 40.0;
+    allowed("mirrored, longer rod", v, off_rod(10.0, 40.0), |d| {
+        let c = d.add(rod(10.0, 20.0));
+        d.scale(c, -1.0, 1.0, 2.0)
+    });
+}
+
+/// A cut through a mirrored round shape removes what it should.
+#[test]
+fn a_cut_after_a_mirror_is_right() {
+    allowed(
+        "half a mirrored rod",
+        PI * 50.0 * 20.0,
+        |_| 0.0,
+        |d| {
+            let c = d.add(rod(10.0, 20.0));
+            let s = d.scale(c, -1.0, 1.0, 1.0);
+            let b = d.add(block(50.0, 50.0, 100.0));
+            let b = d.shift(b, 0.0, -25.0, -20.0);
+            d.add(CsgOp::Difference { left: s, right: b })
+        },
+    );
+}
+
 /// A cut after an allowed stretch meets the round face where it is.
 #[test]
 fn a_cut_after_an_allowed_scale_is_right() {

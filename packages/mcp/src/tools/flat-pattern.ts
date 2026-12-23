@@ -128,14 +128,7 @@ function patternSignature(r: SheetMetalFromSolid): string {
 function scaledMesh(mesh: TriangleMesh, scale?: { x: number; y: number; z: number }): TriangleMesh {
   if (!scale || (scale.x === 1 && scale.y === 1 && scale.z === 1)) return mesh;
   const zero = { x: 0, y: 0, z: 0 };
-  const out = transformMesh(mesh, { translate: zero, rotate: zero, scale });
-  if (scale.x * scale.y * scale.z > 0) return out;
-  // Mirroring turns every triangle inside out; swap two corners to turn it back.
-  const indices = out.indices.slice();
-  for (let i = 0; i < indices.length; i += 3) {
-    [indices[i + 1], indices[i + 2]] = [indices[i + 2], indices[i + 1]];
-  }
-  return { ...out, indices };
+  return transformMesh(mesh, { translate: zero, rotate: zero, scale });
 }
 
 /** One piece to cut: a loose part, or one placement of a part. */

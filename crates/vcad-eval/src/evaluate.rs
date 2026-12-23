@@ -2829,10 +2829,13 @@ fn load_mesh_import(path: &str, urdf_scale: Option<&vcad_ir::Vec3>) -> Option<Lo
         // overwrite earlier for shared vertices — flat-ish shading, same
         // trade-off as the physics STL loader.
         for &vi in &tri.vertices {
-            normals[vi * 3] = tri.normal[0] as f64;
-            normals[vi * 3 + 1] = tri.normal[1] as f64;
-            normals[vi * 3 + 2] = tri.normal[2] as f64;
+            normals[vi * 3] = tri.normal[0] as f64 * sx.signum();
+            normals[vi * 3 + 1] = tri.normal[1] as f64 * sy.signum();
+            normals[vi * 3 + 2] = tri.normal[2] as f64 * sz.signum();
         }
+    }
+    if sx * sy * sz < 0.0 {
+        crate::placement::turn_triangles_over(&mut indices);
     }
 
     Some((positions, indices, Some(normals)))
@@ -2929,9 +2932,14 @@ fn transform_imported_mesh(data: &ImportedMeshData) -> EvaluatedMesh {
         out
     });
 
+    let mut indices = data.indices.clone();
+    if t.matrix.upper_left_3x3().determinant() < 0.0 {
+        crate::placement::turn_triangles_over(&mut indices);
+    }
+
     EvaluatedMesh {
         positions,
-        indices: data.indices.clone(),
+        indices,
         normals,
         face_kinds: None,
         face_ids: None,

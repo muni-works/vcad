@@ -6053,6 +6053,7 @@ dependencies = [
  "vcad-kernel-math 0.11.0",
  "vcad-kernel-naming 0.11.0",
  "vcad-kernel-neutronics 0.11.0",
+ "vcad-kernel-nurbs 0.11.0",
  "vcad-kernel-particle 0.11.0",
  "vcad-kernel-photonics 0.11.0",
  "vcad-kernel-primitives 0.11.0",

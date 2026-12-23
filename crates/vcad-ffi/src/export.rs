@@ -657,6 +657,67 @@ mod tests {
         );
     }
 
+    /// A plate with an off-centre hole, placed plain and as its mirror image:
+    /// both bodies keep their volume in the STL and in the STEP read back.
+    #[test]
+    fn a_mirrored_instance_exports_facing_out() {
+        const PLATE: &str = r#"{
+          "version": "0.1", "materials": {}, "part_materials": {},
+          "nodes": {
+            "1": { "id": 1, "op": { "type": "Cube", "size": { "x": 30, "y": 20, "z": 10 } } },
+            "2": { "id": 2, "op": { "type": "Cylinder", "radius": 4, "height": 30, "segments": 64 } },
+            "3": { "id": 3, "op": { "type": "Translate", "child": 2, "offset": { "x": 8, "y": 7, "z": -10 } } },
+            "4": { "id": 4, "name": "Plate", "op": { "type": "Difference", "left": 1, "right": 3 } }
+          },
+          "roots": [],
+          "partDefs": { "plate": { "id": "plate", "name": "Plate", "root": 4 } },
+          "instances": [
+            { "id": "a", "partDefId": "plate", "name": "Right", "transform": {
+              "translation": {"x": 0, "y": 0, "z": 0}, "rotation": {"x": 0, "y": 0, "z": 0}, "scale": {"x": 1, "y": 1, "z": 1} } },
+            { "id": "b", "partDefId": "plate", "name": "Left", "transform": {
+              "translation": {"x": 100, "y": 0, "z": 0}, "rotation": {"x": 20, "y": 30, "z": 40}, "scale": {"x": -1, "y": 1, "z": 1} } }
+          ]
+        }"#;
+        let want = 6000.0 - std::f64::consts::PI * 160.0;
+        let d = load_document(PLATE, None).unwrap();
+
+        let (stl, parts) = export_stl(&d, "asm").unwrap();
+        assert_eq!(parts, 2);
+        // Signed volume of the plain body (x < 45) and the mirrored one.
+        let mut volume = [0.0; 2];
+        for t in stl[84..].chunks_exact(50) {
+            let f = |i: usize| f32::from_le_bytes(t[i * 4..i * 4 + 4].try_into().unwrap()) as f64;
+            let [a, b, c] = [3, 6, 9].map(|i| [f(i), f(i + 1), f(i + 2)]);
+            let six = a[0] * (b[1] * c[2] - b[2] * c[1])
+                + a[1] * (b[2] * c[0] - b[0] * c[2])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]);
+            volume[usize::from(a[0] > 45.0)] += six / 6.0;
+        }
+        for v in volume {
+            assert!((v - want).abs() < 0.005 * want, "STL {volume:?} != {want}");
+        }
+
+        let (step, _) = export_step(&d).unwrap();
+        let back = Solid::from_step_buffer_all(&step).unwrap();
+        assert_eq!(back.len(), 2);
+        for s in &back {
+            let v = s.volume();
+            assert!((v - want).abs() < 0.005 * want, "STEP {v} != {want}");
+        }
+        // The hole sits on the other side: the mirrored centre of mass.
+        let (a, b) = (back[0].center_of_mass(), back[1].center_of_mass());
+        let mut p = [-a[0], a[1], a[2]];
+        for (axis, deg) in [(0usize, 20.0f64), (1, 30.0), (2, 40.0)] {
+            let (s, c) = deg.to_radians().sin_cos();
+            let (i, j) = ((axis + 1) % 3, (axis + 2) % 3);
+            (p[i], p[j]) = (c * p[i] - s * p[j], s * p[i] + c * p[j]);
+        }
+        p[0] += 100.0;
+        for k in 0..3 {
+            assert!((p[k] - b[k]).abs() < 0.02, "centre of mass {b:?} != {p:?}");
+        }
+    }
+
     #[test]
     fn ffi_export_writes_file_and_counts_parts() {
         let dir = std::env::temp_dir().join(format!("vcad-ffi-export-{}", std::process::id()));

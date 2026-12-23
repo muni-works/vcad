@@ -119,6 +119,8 @@ Symmetric patterns go one step further and union a solid with its own mirror ima
 
 ![A deck on four mirrored legs, generated from a single leg by quad-pattern](/assets/kernel/mirror-symmetry.jpg)
 
+A mirrored solid is the one you would have got by modelling the other hand: each face keeps facing out, so it can be cut, joined, mirrored again and exported like any other. The same goes for a negative `scale` factor and for an assembly instance placed with one.
+
 The invariant worth asserting on any mirrored assembly: the centre of mass must lie on the mirror plane. `crates/vcad-eval/tests/mirror_symmetry.rs` checks exactly that, and it catches every mirroring sign error in one measurement.
 
 Assemblies mirror too, and that is where the sign rules actually bite — a joint anchor has to flip *together with its axis*. Under a reflection `M`, conjugating a rotation gives `M · R(a, θ) · M = R(−M a, θ)`, so a hinge keeps driving its mirrored child through the same state and the same limits only if its axis becomes `−M a`: **the component along the mirror normal keeps its sign and the other two flip**. Mirroring across X therefore leaves an X-axis hinge alone and negates a Y- or Z-axis hinge. A prismatic axis is a displacement rather than a pseudovector, so it transforms the other way, `a' = M a`.
