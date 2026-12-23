@@ -835,6 +835,34 @@ fn try_parse_two_chain(uvs: &[(f64, f64)], policy: TiePolicy) -> Option<CylBand>
             c.push((end_u, other_tail));
         }
     }
+    // A vertical side with both its corners in ONE chain (the edge at a hole's
+    // widest place): cutting that chain later keeps a single point per angle
+    // and would lose the other corner. The side runs between the chains'
+    // ends, so each chain starts at its own corner of it.
+    for at_end in [false, true] {
+        if at_end {
+            lo.reverse();
+            hi.reverse();
+        }
+        while hi.len() > 2
+            && (hi[1].0 - hi[0].0).abs() <= U_EPS
+            && hi[1].1 >= hi[0].1
+            && hi[0].1 >= lo[0].1 - V_EPS
+        {
+            hi.remove(0);
+        }
+        while lo.len() > 2
+            && (lo[1].0 - lo[0].0).abs() <= U_EPS
+            && lo[1].1 <= lo[0].1
+            && lo[0].1 <= hi[0].1 + V_EPS
+        {
+            lo.remove(0);
+        }
+        if at_end {
+            lo.reverse();
+            hi.reverse();
+        }
+    }
     band_dbg!(
         "parse: n {} full_wrap {} rev_wind {} lo[0] {:?} hi[0] {:?}",
         n,
