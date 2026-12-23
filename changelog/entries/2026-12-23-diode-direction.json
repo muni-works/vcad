@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-23-diode-direction",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Reversed diodes and LEDs stop the board",
+  "summary": "Pad 1 of a diode or LED is the cathode. A symbol whose pin 1 is named as the anode now stops placing and exporting; without names, a note says which pin goes there.",
+  "features": ["ecad", "footprints", "diodes"],
+  "mcpTools": ["place_components", "export_gerber", "export_kicad", "validate_for_fab"]
+}

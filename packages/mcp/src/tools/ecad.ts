@@ -138,6 +138,7 @@ import { canonicalJson, diffParts, snapshotParts } from "./registry-dispatch.js"
 import { documentSolids, type DocumentSolid } from "./document-solids.js";
 import type { ToolResult } from "./tool-result.js";
 import { boardForExport, boardOriginProperties, markBoard } from "./board-y.js";
+import { DIODE_FIX, diodesOnBoard, diodesToPlace } from "./diode-polarity.js";
 
 /** Get PCB data from a document — checks PcbBoard nodes first, falls back to legacy doc.pcb */
 function getDocPcb(doc: Document): Pcb | null {
@@ -2609,6 +2610,42 @@ async function docFlatSchematic(doc: Document): Promise<FlatSheet | null> {
   return flattenSheet(sheet);
 }
 
+/**
+ * `boardForExport`, and a look at the diodes and LEDs, which needs the schematic.
+ * Every export goes through here.
+ */
+async function docBoardForExport(
+  doc: Document,
+  pcb: Pcb,
+  target: Parameters<typeof boardForExport>[1],
+  args: Record<string, unknown> = {},
+): ReturnType<typeof boardForExport> {
+  const board = await boardForExport(pcb, target, args);
+  if (!board.ok || !doc.schematic) return board;
+  let sheet: FlatSheet;
+  let derived: DerivedNets;
+  try {
+    sheet = await flattenSheet(doc.schematic);
+    derived = await deriveNets(sheet.sheet);
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    const note = `The direction of diodes and LEDs was not checked: the schematic can't be read (${why}).`;
+    return { ok: true, value: { ...board.value, notes: [...board.value.notes, note] } };
+  }
+  const { netByPin } = derived;
+  const diodes = diodesOnBoard(sheet.sheet.components, pcb, (c, p) => netOfPin(netByPin, c, p));
+  if (diodes.reversed.length > 0) {
+    return { ok: false, message: `${diodes.reversed.join(". ")}. ${DIODE_FIX}, and route both nets again` };
+  }
+  return { ok: true, value: { ...board.value, notes: [...board.value.notes, ...diodes.notes] } };
+}
+
+/** A pin's net; without any connections in the schematic, the pin's name. */
+function netOfPin(netByPin: Map<string, string>, comp: SchematicComponent, pin: SchematicPin): string | undefined {
+  if (netByPin.size > 0) return netByPin.get(pinKey(comp.ref, pin.number));
+  return pin.name && pin.name !== "~" ? pin.name : undefined;
+}
+
 /** Nets that carry a power flag in a flattened sheet. */
 function flaggedNets(sheet: SchematicSheet): Set<string> {
   return new Set((sheet.power_flags ?? []).map((f) => f.net));
@@ -3320,6 +3357,17 @@ export async function placeComponents(args: Record<string, unknown>) {
         "footprint that fits the part, or give the part its own `pads`, one for each pin.",
     );
   }
+  const diodes = diodesToPlace(
+    components,
+    (i) => resolutions[i]?.template?.pads,
+    (c, p) => netOfPin(netByPin, c, p),
+  );
+  if (diodes.reversed.length > 0) {
+    return ecadError(
+      `place_components REFUSED: ${diodes.reversed.join(". ")}. Nothing was placed or changed. ${DIODE_FIX}.`,
+    );
+  }
+  warnings.push(...diodes.notes);
   const halfExtent = (shape: Pad["shape"]): number => {
     switch (shape.type) {
       case "Circle":
@@ -6338,7 +6386,7 @@ export async function exportGerber(args: Record<string, unknown>) {
     };
   }
 
-  const board = await boardForExport(pcb, "up", args);
+  const board = await docBoardForExport(doc, pcb, "up", args);
   if (!board.ok) return ecadError(`export_gerber: no files were written: ${board.message}.`);
   const notes = board.value.notes;
   const exported = await tryExportFabFiles(board.value.pcb);
@@ -6777,7 +6825,7 @@ export async function exportKicad(args: Record<string, unknown>) {
           "Export the schematic alone as .kicad_sch.",
       );
     }
-    const board = await boardForExport(pcb, "down", args);
+    const board = await docBoardForExport(doc, pcb, "down", args);
     if (!board.ok) return ecadError(`export_kicad: no files were written: ${board.message}.`);
     let checked;
     try {
@@ -6828,7 +6876,7 @@ export async function exportKicad(args: Record<string, unknown>) {
     if (!pcb) {
       return ecadError("Document has no PCB to export.");
     }
-    const board = await boardForExport(pcb, "down", args);
+    const board = await docBoardForExport(doc, pcb, "down", args);
     if (!board.ok) return ecadError(`export_kicad: no file was written: ${board.message}.`);
     boardNotes = board.value.notes;
     try {
@@ -7066,7 +7114,7 @@ export async function fabPrep(args: Record<string, unknown>) {
     pcb.rules = fixed.rules;
   }
 
-  const exportable = await boardForExport(pcb, "up");
+  const exportable = await docBoardForExport(ctx.doc, pcb, "up");
   const payload = {
     success: true,
     ...(dryRun ? { dry_run: true } : {}),
@@ -7214,7 +7262,7 @@ export async function validateForFab(args: Record<string, unknown>) {
 
   // 3. Gerber-exportability — actually attempt serialization; on failure report
   //    the exact field if the serde error names one.
-  const board = await boardForExport(pcb, "up", args);
+  const board = await docBoardForExport(ctx.doc, pcb, "up", args);
   const gerber = await tryExportFabFiles(board.ok ? board.value.pcb : pcb);
   let gerberPayload: Record<string, unknown>;
   // A board the kernel can't read is named by its field below.
@@ -9196,6 +9244,7 @@ const FOOTPRINT_FAMILIES: FootprintFamily[] = [
   { family: "DIP", label: "Dual in-line (through-hole)", aliases: ["DIP", "PDIP"], kind: "ic", pins: "even, ≥4", pitch_mm: "2.54", example: "DIP-8", example_pins: 8 },
   { family: "DPAK", label: "DPAK / TO-252 power tab", aliases: ["DPAK", "TO-252"], kind: "power", pins: "2, 3", pitch_mm: "2.28", example: "TO-252", example_pins: 3 },
   { family: "D2PAK", label: "D2PAK / TO-263 power tab", aliases: ["D2PAK", "DDPAK", "TO-263"], kind: "power", pins: "2, 3", pitch_mm: "2.54", example: "TO-263", example_pins: 3, needs_own_pads: true },
+  { family: "TOLL", label: "TOLL / HSOF-8 power MOSFET. Pads: 1 gate, 2 source, 3 drain, as in KiCad, not as in the datasheet (there 1 gate, 2–8 source, tab drain)", aliases: ["TOLL", "HSOF-8"], kind: "power", pins: "3", pitch_mm: "1.2", example: "Infineon_PG-HSOF-8-1_TOLL", example_pins: 3 },
   { family: "TO-220", label: "TO-220 / TO-247 (through-hole)", aliases: ["TO-220", "TO-247"], kind: "power", pins: "2, 3", pitch_mm: "2.54", example: "TO-220", example_pins: 3, needs_own_pads: true },
   { family: "PinHeader", label: "Pin header / socket (RxC grid)", aliases: ["PinHeader", "PinSocket", "Socket_Strip", "IDC-Header"], kind: "connector", pins: "rows × cols", pitch_mm: "2.54 (default)", example: "PinHeader_2x05_P2.54mm", example_pins: 10 },
   { family: "ScrewTerminal", label: "Screw terminal block", aliases: ["TerminalBlock", "Screw_Terminal"], kind: "connector", pins: "positions", pitch_mm: "5.08 (default)", example: "TerminalBlock_1x02_P5.08mm", example_pins: 2, needs_own_pads: true },
@@ -9964,7 +10013,7 @@ export async function describePcb(args: Record<string, unknown>) {
   let renderable: boolean | null = null;
   let previewMeshCount = 0;
   if (wasmAvailable) {
-    const board = await boardForExport(pcb, "up", args);
+    const board = await docBoardForExport(ctx.doc, pcb, "up", args);
     if (board.ok) {
       const fab = await tryExportFabFiles(board.value.pcb);
       gerberExportable = fab.ok && fab.value.length > 0;

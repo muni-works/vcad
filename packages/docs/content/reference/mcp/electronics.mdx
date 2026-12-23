@@ -169,6 +169,12 @@ Same format as `run_drc`: a summary with violation count and detailed error/warn
 
 At every size the drawing allows, at least 60 % of a lead's length and 75 % of its width must lie on its pad, and 0.1 mm must stay free to the next pin's pad. Below 85 % there is a note, and the export goes on. **These are vcad's own numbers, not a standard's.** Pads you give yourself are only checked for that 0.1 mm between two pins, not for whether the part fits.
 
+## Diodes, LEDs and TOLL: which pad is which
+
+**Diodes and LEDs:** pad 1 is the cathode and pad 2 the anode, as in KiCad. When a pin's name shows that the part would sit the wrong way round (`A` or `anode` on pad 1, or `K`, `C` or `cathode` on pad 2; on LEDs also `+` and `-`), `place_components` and the exports stop. When the names say nothing, a note tells which pin goes to the cathode. Pads you give yourself are not checked for this.
+
+**TOLL (HSOF-8):** pad 1 is the gate, 2 the source and 3 the drain, as in KiCad. The datasheet counts differently: 1 gate, 2–8 source, tab drain.
+
 ## export_gerber
 
 Exports Gerber RS-274X fabrication files, drill files, BOM, and pick-and-place data for PCB manufacturing.
