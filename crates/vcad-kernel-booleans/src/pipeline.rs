@@ -907,10 +907,8 @@ fn imprint_partial_sections(
         let clipped = clip_to_face(solid, piece, &segments);
         let mut parts = None;
         for chain in chains_across(solid, piece, &clipped) {
-            let (from, to) = (chain[0], chain[chain.len() - 1]);
             let edges: Vec<_> = chain_edges(std::slice::from_ref(&chain)).collect();
-            let curve = ssi::IntersectionCurve::Sampled(chain);
-            let faces = split::split_face_by_curve(solid, piece, &curve, &from, &to).sub_faces;
+            let faces = split::split_planar_face_along(solid, piece, chain).sub_faces;
             if faces.len() > 1 {
                 done.extend(edges);
                 parts = Some(faces);

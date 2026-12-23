@@ -2656,30 +2656,63 @@ fn tessellate_planar_face_core(outer_verts: &[Point3], reversed: bool) -> Triang
         return mesh;
     }
     let normal = newell_normal(outer_verts);
-    let Some(e1) = outer_verts
-        .windows(2)
-        .map(|w| w[1] - w[0])
-        .find(|e| e.norm() > 1e-12)
-    else {
-        return mesh;
-    };
     if normal.norm() < 1e-12 {
         return mesh;
     }
-    let u_axis = e1.normalize();
-    let v_axis = normal.cross(e1).normalize();
-    let origin = outer_verts[0];
-    let uv: Vec<(f64, f64)> = outer_verts
-        .iter()
-        .map(|p| {
-            let d = *p - origin;
-            (d.dot(u_axis), d.dot(v_axis))
-        })
-        .collect();
-    match earcut_polygon_with_holes(&uv, &[], outer_verts, &[], reversed) {
-        Some(alt) if planar_triangulation_is_sound(outer_verts, &alt) => alt,
-        _ => mesh,
+    let edges = || outer_verts.windows(2).map(|w| w[1] - w[0]);
+    // Points in line along a side are only exactly in line in a frame that
+    // follows the side, so a short first edge gets a second try along the
+    // longest one.
+    let frames = [
+        edges().find(|e| e.norm() > 1e-12),
+        edges().max_by(|a, b| a.norm().total_cmp(&b.norm())),
+    ];
+    let mut whole = None;
+    for e1 in frames.into_iter().flatten() {
+        let u_axis = e1.normalize();
+        let v_axis = normal.cross(e1).normalize();
+        let origin = outer_verts[0];
+        let uv: Vec<(f64, f64)> = outer_verts
+            .iter()
+            .map(|p| {
+                let d = *p - origin;
+                (d.dot(u_axis), d.dot(v_axis))
+            })
+            .collect();
+        let Some(alt) = earcut_polygon_with_holes(&uv, &[], outer_verts, &[], reversed) else {
+            continue;
+        };
+        if planar_triangulation_is_sound(outer_verts, &alt) {
+            return alt;
+        }
+        if whole.is_none() && planar_triangulation_covers(outer_verts, &alt) {
+            whole = Some(alt);
+        }
     }
+    // Flat triangles are a flaw; missing or doubled area is a wrong face.
+    if !planar_triangulation_covers(outer_verts, &mesh) {
+        return whole.unwrap_or(mesh);
+    }
+    mesh
+}
+
+/// Whether the triangles of `mesh` add up to the area of the ring `verts`.
+fn planar_triangulation_covers(verts: &[Point3], mesh: &TriangleMesh) -> bool {
+    let polygon_area = 0.5 * newell_normal(verts).norm();
+    let p = |i: u32| {
+        let b = i as usize * 3;
+        Point3::new(
+            mesh.vertices[b] as f64,
+            mesh.vertices[b + 1] as f64,
+            mesh.vertices[b + 2] as f64,
+        )
+    };
+    let total: f64 = mesh
+        .indices
+        .chunks(3)
+        .map(|t| 0.5 * (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0])).norm())
+        .sum();
+    (total - polygon_area).abs() <= polygon_area * 1e-5
 }
 
 /// Whether `mesh` triangulates the ring `verts` with no zero-area triangle

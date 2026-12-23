@@ -1447,6 +1447,35 @@ fn crossing_on_rim_circle(
     crossing
 }
 
+/// Split a planar face along a polyline running from boundary to boundary.
+///
+/// Its ends are read off the face's polygon, so they are moved onto the true
+/// circle where they meet a round rim, as for a straight cut.
+pub(crate) fn split_planar_face_along(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    mut chain: Vec<Point3>,
+) -> SplitResult {
+    let polygon: Vec<Point3> = brep
+        .topology
+        .loop_half_edges(brep.topology.faces[face_id].outer_loop)
+        .map(|he| brep.topology.vertices[brep.topology.half_edges[he].origin].point)
+        .collect();
+    let last = chain.len() - 1;
+    for (end, next) in [(0, 1), (last, last - 1)] {
+        let line = vcad_kernel_geom::Line3d::from_points(chain[end], chain[next]);
+        chain[end] = crossing_on_rim_circle(brep, &polygon, &line, chain[end]);
+    }
+    let (from, to) = (chain[0], chain[last]);
+    split_face_by_curve(
+        brep,
+        face_id,
+        &IntersectionCurve::Sampled(chain),
+        &from,
+        &to,
+    )
+}
+
 /// Create a new face in the BRep from a set of 3D points.
 ///
 /// Reuses existing vertices within tolerance, creating new ones only when needed.
