@@ -2606,6 +2606,22 @@ impl Solid {
         }
     }
 
+    /// Width in mm of the crack in this solid's surface, if it has one that is
+    /// a genuine gap (over 0.5 mm) and not a hairline seam.
+    ///
+    /// Looks at the surface before the repair [`Solid::to_mesh`] does, which
+    /// closes a gap also where a cut went wrong.
+    pub fn wide_crack(&self) -> Option<f64> {
+        match &self.repr {
+            SolidRepr::BRep(brep) => {
+                let segments = resolve_segments(self.segments);
+                vcad_kernel_booleans::wide_crack(&tessellate_brep(brep.as_ref(), segments))
+            }
+            SolidRepr::Mesh(mesh) => vcad_kernel_booleans::wide_crack(mesh),
+            SolidRepr::Empty => None,
+        }
+    }
+
     /// Every representation loss in this solid's construction history,
     /// oldest first.
     ///

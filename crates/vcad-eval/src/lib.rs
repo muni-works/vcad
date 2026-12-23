@@ -240,6 +240,18 @@ pub enum EvalError {
     #[error("invalid sketch reference — expected Sketch2D node")]
     InvalidSketchRef,
 
+    /// Cutting several tools out of a part left a gap in its surface, both in
+    /// one cut and one tool at a time. Fail closed: the export would close
+    /// the gap, and the file would look clean with the wrong shape.
+    #[error(
+        "cut failed: {gap:.2} mm wide gap in the surface, cut tool by tool as well as in one go; \
+         move a tool so that it doesn't just touch another tool or a wall"
+    )]
+    OpenCut {
+        /// Width of the narrower of the two gaps, in mm.
+        gap: f64,
+    },
+
     /// Sketch profile construction failed.
     #[error("sketch error: {0}")]
     Sketch(vcad_kernel_sketch::SketchError),

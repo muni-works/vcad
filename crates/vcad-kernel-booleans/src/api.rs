@@ -863,6 +863,13 @@ pub fn repair_export_mesh(brep: &BRepSolid, mesh: &mut TriangleMesh) {
 /// order of magnitude clear of both neighbours.
 const WIDE_CRACK_GAP: f64 = 0.5;
 
+/// Width of the crack in this mesh, if it is a genuine gap (over 0.5 mm)
+/// and not a hairline seam. Measure the mesh as tessellated: a repair for
+/// export closes a gap whether or not material is missing there.
+pub fn wide_crack(mesh: &TriangleMesh) -> Option<f64> {
+    Some(max_open_edge_gap(mesh)).filter(|gap| *gap > WIDE_CRACK_GAP)
+}
+
 /// The typical gap between an open edge and the rest of the open-edge set.
 ///
 /// For each unpaired (net directed count ≠ 0) edge, measure the distance
