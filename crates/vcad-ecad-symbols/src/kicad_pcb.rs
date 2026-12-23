@@ -7,13 +7,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 use vcad_ir::ecad::{
-    BoardOutline, DesignRules, DrillSpec, Footprint, FootprintGraphic, Keepout, LayerStackup, Net,
+    BoardOutline, DesignRules, Footprint, FootprintGraphic, Keepout, LayerStackup, Net,
     NetClassRules, Pad, PadShape, PadType, Pcb, PcbLayer, StackupLayer, ThermalReliefStyle, Trace,
     TraceArc, Via, Zone, ZoneFillType,
 };
 use vcad_ir::Vec2;
 
 use crate::kicad_keepout::read_keepout;
+use crate::kicad_mod::{hole_warnings, parse_drill};
 use crate::sexpr::{parse_sexpr, SExpr};
 use crate::ParseError;
 
@@ -1146,6 +1147,12 @@ fn parse_footprint(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Footprint> {
             pad
         })
         .collect();
+    let part = format!("{reference} ({footprint_name})");
+    for pad in node.find_all("pad") {
+        hole_warnings(pad, &part)
+            .into_iter()
+            .for_each(|w| ctx.warn(w));
+    }
 
     // Parse graphics (fp_line, fp_circle, fp_rect, fp_arc)
     let mut graphics = Vec::new();
@@ -1299,20 +1306,7 @@ fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, fp_name: &str) -> Option<Pad> {
     }
 
     // Drill
-    let drill = node.find("drill").and_then(|d| {
-        let dc = d.children()?;
-        let diameter = dc.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-        if diameter <= 0.0 {
-            return None;
-        }
-        // Check for oval drill
-        let oval_height = dc.get(2).and_then(|v| v.as_f64());
-        Some(DrillSpec {
-            diameter,
-            oval: oval_height.is_some(),
-            oval_height,
-        })
-    });
+    let drill = node.find("drill").and_then(|d| parse_drill(d));
 
     // Net
     let net = {
@@ -1849,6 +1843,35 @@ mod tests {
         let input = FOUR_LAYER_THT.replacen("thru_hole circle", "weird circle", 1);
         let (_, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
         assert!(warnings.iter().any(|w| w.contains("weird")), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_hole_that_cannot_be_read_warns() {
+        for drill in [
+            "(drill 0)",
+            "(drill oval 0 1.7)",
+            "(drill oval)",
+            "(drill x)",
+            "",
+        ] {
+            let input = FOUR_LAYER_THT.replacen("(drill 1)", drill, 1);
+            let (pcb, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
+            let reference = &pcb.footprints[0].reference;
+            assert_eq!(pcb.footprints[0].pads[0].drill, None, "{drill}");
+            let says = |w: &&String| w.starts_with(reference) && w.contains("pad \"1\"");
+            assert_eq!(warnings.iter().filter(says).count(), 1, "{warnings:?}");
+            assert!(pcb.check_holes().is_err());
+        }
+        let input = FOUR_LAYER_THT.replacen("(drill 1)", "(drill 1 (offset 0.5 0))", 1);
+        let (pcb, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
+        assert!(pcb.check_holes().is_ok());
+        let offset = |w: &&String| w.contains("0.5 mm, 0 mm") && w.contains("wrong place");
+        assert_eq!(warnings.iter().filter(offset).count(), 1, "{warnings:?}");
+        // KiCad 10.0.9 drills an oval hole with one size round.
+        let input = FOUR_LAYER_THT.replacen("(drill 1)", "(drill oval 0.9)", 1);
+        let (pcb, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
+        let drill = pcb.footprints[0].pads[0].drill.as_ref().unwrap();
+        assert_eq!((drill.diameter, drill.oval), (0.9, false), "{warnings:?}");
     }
 
     #[test]
