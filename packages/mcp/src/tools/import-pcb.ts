@@ -177,9 +177,11 @@ function boardSummary(pcb: Pcb) {
   };
 }
 
-/** What the import couldn't keep; a long list is cut. */
-function importWarnings(warnings: string[]) {
+/** What the import couldn't keep, wrong copper first; a long list is cut. */
+function importWarnings(all: string[]) {
   const shown = 20;
+  const grave = (w: string) => w.includes("use the original KiCad file");
+  const warnings = [...all.filter(grave), ...all.filter((w) => !grave(w))];
   if (warnings.length === 0) return {};
   const more = warnings.length - shown;
   return {

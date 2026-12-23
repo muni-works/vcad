@@ -1102,6 +1102,7 @@ fn parse_footprint(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Footprint> {
     let front = layer != Some("B.Cu");
 
     let reference = parse_footprint_reference(node);
+    let part = format!("{reference} ({footprint_name})");
     let mut value = String::new();
     for txt in node.find_all("fp_text") {
         if let Some(c) = txt.children() {
@@ -1139,7 +1140,7 @@ fn parse_footprint(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Footprint> {
     let pads: Vec<Pad> = node
         .find_all("pad")
         .iter()
-        .filter_map(|p| parse_pad(p, ctx, &footprint_name))
+        .filter_map(|p| parse_pad(p, ctx, &part))
         .map(|mut pad| {
             // KiCad pad angles are absolute and counter-clockwise; vcad's are
             // relative to the footprint and clockwise: -(abs - fp).
@@ -1147,7 +1148,6 @@ fn parse_footprint(node: &SExpr<'_>, ctx: &Ctx<'_>) -> Option<Footprint> {
             pad
         })
         .collect();
-    let part = format!("{reference} ({footprint_name})");
     for pad in node.find_all("pad") {
         hole_warnings(pad, &part)
             .into_iter()
@@ -1220,7 +1220,8 @@ fn normalize_deg(a: f64) -> f64 {
     }
 }
 
-fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, fp_name: &str) -> Option<Pad> {
+/// `part` names the part in warnings.
+fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, part: &str) -> Option<Pad> {
     let net_map = ctx.net_map;
     let children = node.children()?;
     // (pad "1" smd rect (at X Y) (size W H) (layers ...) (net N "name"))
@@ -1240,7 +1241,7 @@ fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, fp_name: &str) -> Option<Pad> {
         "connect" => PadType::SMD,
         other => {
             ctx.warn(format!(
-                "{fp_name} pad {number:?}: unknown pad type {other:?}, imported as SMD"
+                "{part} pad {number:?}: unknown pad type {other:?}, imported as SMD"
             ));
             PadType::SMD
         }
@@ -1286,10 +1287,11 @@ fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, fp_name: &str) -> Option<Pad> {
             height: sh,
         },
         other => {
-            // trapezoid / custom (and anything newer) have no exact IR form
-            // here; keep the anchor rectangle but say so.
+            // No exact IR form here: the anchor rectangle stays, and the import says so.
             ctx.warn(format!(
-                "{fp_name} pad {number:?}: pad shape {other:?} approximated as a {sw}x{sh} rect"
+                "{part} pad {number:?}: vcad can't read its shape ({other}) exactly and keeps only a \
+                 {sw} x {sh} mm rectangle, so this copper is wrong. Don't make fabrication files \
+                 from it, use the original KiCad file"
             ));
             PadShape::Rect {
                 width: sw,
@@ -1301,7 +1303,7 @@ fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, fp_name: &str) -> Option<Pad> {
     let layers = ctx.layers(node);
     if layers.is_empty() {
         ctx.warn(format!(
-            "{fp_name} pad {number:?}: no representable layers; pad has no copper"
+            "{part} pad {number:?}: no representable layers; pad has no copper"
         ));
     }
 
@@ -1836,10 +1838,14 @@ mod tests {
     fn unknown_pad_type_and_shape_warn() {
         let input = FOUR_LAYER_THT.replacen("thru_hole circle", "thru_hole trapezoid", 1);
         let (_, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
-        assert!(
-            warnings.iter().any(|w| w.contains("trapezoid")),
-            "{warnings:?}"
-        );
+        let said = |w: &String| {
+            w.starts_with("R1 (")
+                && w.contains("pad \"1\"")
+                && w.contains("trapezoid")
+                && w.contains("copper is wrong")
+                && w.contains("original KiCad file")
+        };
+        assert!(warnings.iter().any(said), "{warnings:?}");
         let input = FOUR_LAYER_THT.replacen("thru_hole circle", "weird circle", 1);
         let (_, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
         assert!(warnings.iter().any(|w| w.contains("weird")), "{warnings:?}");
