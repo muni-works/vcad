@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-print-note-skips-sooner",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "perf",
+  "title": "STL export no longer waits minutes for a print hint",
+  "summary": "The print-orientation check in vcad export is skipped, with a note, when a part has so many flat triangles that it would take more than a few seconds.",
+  "features": ["export", "stl", "cli"]
+}

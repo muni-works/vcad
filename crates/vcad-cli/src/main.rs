@@ -3030,18 +3030,29 @@ fn run_dfm_ruleset(
 /// check runs in all six axis-down candidates and reports which ones are
 /// support-free. It only warns; supports are sometimes the plan.
 fn warn_floating_floors(vertices: &[f32], indices: &[u32]) {
-    // The support scan below is O(floors × triangles) per orientation. Past
-    // this size it costs minutes (a 108-plate sheet-metal robot: ~780k
+    if let Some(message) = floating_floor_message(vertices, indices) {
+        eprintln!("{message}");
+    }
+}
+
+/// What [`warn_floating_floors`] prints, or `None` for a part that is
+/// support-free every way up.
+fn floating_floor_message(vertices: &[f32], indices: &[u32]) -> Option<String> {
+    // The support scan below is O(floors × triangles) per orientation. On a
+    // big mesh it costs minutes (a 108-plate sheet-metal robot: ~780k
     // triangles, ~10 min) for a 3D-printing hint that rarely applies to a
     // mesh that large. Say so and skip, rather than stall the export.
     const MAX_TRIANGLES: usize = 200_000;
+    // The triangle count alone does not bound the wait: 75k triangles, many
+    // of them flat, took half a minute. So count the pairs to compare first.
+    // The count is quick, and the order of the triangles does not change it.
+    const MAX_PAIRS: usize = 2_000_000_000;
     let tri_count = indices.len() / 3;
     if tri_count > MAX_TRIANGLES {
-        eprintln!(
+        return Some(format!(
             "note[floating_floor]: print-orientation check skipped ({tri_count} triangles > \
              {MAX_TRIANGLES}); check the part you intend to print on its own"
-        );
-        return;
+        ));
     }
     // (label, index of the "up" coordinate, sign) — "down" = -sign axis.
     const ORIENTS: [(&str, usize, f64); 6] = [
@@ -3054,20 +3065,29 @@ fn warn_floating_floors(vertices: &[f32], indices: &[u32]) {
     ];
     // Below this, hanging floors are bridge-scale slivers, not shelves.
     const MIN_AREA_MM2: f64 = 3.0;
+    let scans = ORIENTS.map(|(_, up, sign)| floor_candidates(vertices, indices, up, sign));
+    let pairs: usize = scans.iter().map(|(t, floors)| t.len() * floors.len()).sum();
+    if pairs > MAX_PAIRS {
+        return Some(format!(
+            "note[floating_floor]: print-orientation check skipped (it would take too long: \
+             {tri_count} triangles, many of them flat); if you intend to print this part, \
+             check in your slicer where it needs supports"
+        ));
+    }
     let mut clean: Vec<&str> = Vec::new();
     let mut counts: Vec<(&str, f64)> = Vec::new();
-    for (label, up, sign) in ORIENTS {
-        let a = floating_floor_area(vertices, indices, up, sign);
+    for ((label, ..), (tris, floors)) in ORIENTS.into_iter().zip(&scans) {
+        let a = floating_floor_area(tris, floors);
         if a < MIN_AREA_MM2 {
             clean.push(label);
         }
         counts.push((label, a));
     }
     if clean.len() == ORIENTS.len() {
-        return; // clean every way up: nothing to say
+        return None; // clean every way up: nothing to say
     }
-    if clean.is_empty() {
-        eprintln!(
+    Some(if clean.is_empty() {
+        format!(
             "warning[floating_floor]: no support-free print orientation — \
              every axis-down choice leaves downward faces starting in \
              mid-air ({}). Re-orient a feature to a face, or plan supports.",
@@ -3076,9 +3096,9 @@ fn warn_floating_floors(vertices: &[f32], indices: &[u32]) {
                 .map(|(l, a)| format!("{l}: {a:.0} mm2"))
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
+        )
     } else {
-        eprintln!(
+        format!(
             "note[floating_floor]: support-free print orientation(s): {}. \
              Other orientations have floating floors ({}).",
             clean.join(", "),
@@ -3088,17 +3108,21 @@ fn warn_floating_floors(vertices: &[f32], indices: &[u32]) {
                 .map(|(l, a)| format!("{l}: {a:.0} mm2"))
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
-    }
+        )
+    })
 }
 
-/// Total mid-air floor AREA (mm²) with `axes[up]`·`sign` as world up.
-///
-/// Area, not count: seam tessellation leaves sub-nozzle sliver ledges
-/// (measured: a 0.18 mm annulus where a sphere hands off to a bore — 21
-/// facets, bridges trivially). A latch shelf that actually fails is
-/// hundreds of mm². The rule's threshold separates them.
-fn floating_floor_area(vertices: &[f32], indices: &[u32], up: usize, sign: f64) -> f64 {
+/// One triangle, its corners turned so that world up is +Z.
+type TurnedTriangle = ([f64; 3], [f64; 3], [f64; 3]);
+
+/// The mesh with `axes[up]`·`sign` as world up, and the centre and area (mm²)
+/// of each near-horizontal face above first-layer height.
+fn floor_candidates(
+    vertices: &[f32],
+    indices: &[u32],
+    up: usize,
+    sign: f64,
+) -> (Vec<TurnedTriangle>, Vec<([f64; 3], f64)>) {
     let v = |k: u32| {
         let i = (k as usize) * 3;
         let p = [
@@ -3116,7 +3140,7 @@ fn floating_floor_area(vertices: &[f32], indices: &[u32], up: usize, sign: f64) 
         [a, b, sign * p[up]]
     };
     let mut zmin = f64::INFINITY;
-    let mut tris: Vec<([f64; 3], [f64; 3], [f64; 3])> = Vec::new();
+    let mut tris: Vec<TurnedTriangle> = Vec::new();
     let mut floors: Vec<([f64; 3], f64)> = Vec::new();
     for t in indices.as_chunks::<3>().0 {
         let (a, b, c) = (v(t[0]), v(t[1]), v(t[2]));
@@ -3152,11 +3176,21 @@ fn floating_floor_area(vertices: &[f32], indices: &[u32], up: usize, sign: f64) 
             floors.push((mid, l * 0.5));
         }
     }
+    (tris, floors)
+}
+
+/// Total mid-air floor AREA (mm²) among the `floors` of [`floor_candidates`].
+///
+/// Area, not count: seam tessellation leaves sub-nozzle sliver ledges
+/// (measured: a 0.18 mm annulus where a sphere hands off to a bore — 21
+/// facets, bridges trivially). A latch shelf that actually fails is
+/// hundreds of mm². The rule's threshold separates them.
+fn floating_floor_area(tris: &[TurnedTriangle], floors: &[([f64; 3], f64)]) -> f64 {
     let mut hanging = 0.0f64;
-    for (mid, area) in &floors {
+    for (mid, area) in floors {
         let mut support_below = false;
         let mut solid_below = false;
-        for (a, b, c) in &tris {
+        for (a, b, c) in tris {
             let xmin = a[0].min(b[0]).min(c[0]) - 1e-6;
             let xmax = a[0].max(b[0]).max(c[0]) + 1e-6;
             let ymin = a[1].min(b[1]).min(c[1]) - 1e-6;
@@ -6748,4 +6782,48 @@ fn dedupe_copper(pcb: &mut vcad_ir::ecad::Pcb) -> Vec<vcad_ecad_pcb::input_coppe
     pcb.vias
         .retain(|v| is_input(v.source) || seen.insert(vkey(v)));
     notes
+}
+
+#[cfg(test)]
+mod floating_floor_tests {
+    use super::floating_floor_message;
+
+    /// A flat `n` × `n` grid of squares at `height`, over one triangle at 0.
+    fn shelf(n: u32, height: f32) -> (Vec<f32>, Vec<u32>) {
+        let mut vertices = vec![-9.0, -9.0, 0.0, -8.0, -9.0, 0.0, -9.0, -8.0, 0.0];
+        let mut indices = vec![0, 1, 2];
+        for y in 0..=n {
+            for x in 0..=n {
+                vertices.extend([x as f32, y as f32, height]);
+            }
+        }
+        for y in 0..n {
+            for x in 0..n {
+                let a = 3 + y * (n + 1) + x;
+                let b = a + n + 1;
+                indices.extend([a, a + 1, b, a + 1, b + 1, b]);
+            }
+        }
+        (vertices, indices)
+    }
+
+    #[test]
+    fn a_small_part_still_gets_the_full_note() {
+        let (vertices, indices) = shelf(10, 20.0);
+        assert_eq!(
+            floating_floor_message(&vertices, &indices).unwrap(),
+            "note[floating_floor]: support-free print orientation(s): -Z up, +Y up, -Y up, \
+             +X up, -X up. Other orientations have floating floors (+Z up: 100 mm2)."
+        );
+    }
+
+    /// 64,801 triangles, far below the triangle limit, but nearly all flat:
+    /// more than four thousand million pairs.
+    #[test]
+    fn many_flat_triangles_skip_the_scan() {
+        let (vertices, indices) = shelf(180, 20.0);
+        let message = floating_floor_message(&vertices, &indices).unwrap();
+        assert!(message.contains("skipped"), "{message}");
+        assert!(message.contains("64801 triangles"), "{message}");
+    }
 }
