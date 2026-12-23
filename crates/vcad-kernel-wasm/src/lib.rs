@@ -7066,7 +7066,7 @@ mod ecad_wasm {
     /// `{ pcb, warnings }` as JsValue, or error. `parseKicadPcb` drops the warnings.
     #[wasm_bindgen(js_name = parseKicadPcbWithWarnings)]
     pub fn parse_kicad_pcb_with_warnings(content: &str) -> Result<JsValue, JsError> {
-        #[derive(Serialize)]
+        #[derive(serde::Serialize)]
         struct Imported {
             pcb: Pcb,
             warnings: Vec<String>,
@@ -7307,6 +7307,7 @@ mod ecad_wasm {
         reference: &str,
         move_json: &str,
     ) -> Result<JsValue, JsError> {
+        use serde::Serialize;
         use vcad_ecad_symbols::side::{place_part, Move};
         let mut pcb: Pcb =
             serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
