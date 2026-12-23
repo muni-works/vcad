@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Shared application core for vcad — evaluation, undo/redo, camera, commands"
 
 [dependencies]
-ts-rs = { version = "10", optional = true }
+ts-rs = { version = "12", optional = true }
 vcad-ir = { path = "../vcad-ir", version = "0.11.0" }
 vcad-crdt = { path = "../vcad-crdt", version = "0.11.0" }
 vcad-kernel = { path = "../vcad-kernel", version = "0.11.0" }

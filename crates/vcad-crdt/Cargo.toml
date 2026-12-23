@@ -7,7 +7,7 @@ repository.workspace = true
 description = "CRDT document model for vcad — conflict-free replicated data types for collaborative CAD"
 
 [dependencies]
-ts-rs = { version = "10", optional = true }
+ts-rs = { version = "12", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 
