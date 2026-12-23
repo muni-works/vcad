@@ -3128,14 +3128,18 @@ mod tests {
         let slots: Vec<_> = pads.iter().filter(|p| p.number == "SH").collect();
         assert_eq!(slots.len(), 4);
         for p in slots {
-            let long = if p.position.y > 0.0 { 1.7 } else { 1.4 };
+            let (long, copper) = if p.position.y > 0.0 {
+                (1.7, 2.1)
+            } else {
+                (1.4, 1.8)
+            };
             assert_eq!(p.pad_type, PadType::THT);
             let hole = p.drill.as_ref().unwrap();
             assert!(hole.oval);
             assert_eq!((hole.diameter, hole.oval_height), (0.6, Some(long)));
             let shape = PadShape::Oval {
                 width: 1.0,
-                height: long + 0.4,
+                height: copper,
             };
             assert_eq!(p.shape, shape);
         }

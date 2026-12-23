@@ -53,7 +53,7 @@ pub struct FootprintFault {
 /// Least part of a foot's length and width that must lie on its pad.
 const COVER_LEN: f64 = 0.6;
 const COVER_WIDTH: f64 = 0.75;
-/// Below this the part still solders, but the pad is worth a note.
+/// At this or less the part still solders, but the pad is worth a note.
 const COVER_NOTE: f64 = 0.85;
 /// Least gap between a lead and another pin's pad, mm.
 const GAP: f64 = 0.1;
@@ -183,8 +183,8 @@ fn check(name: &str, pads: &[Pad]) -> Option<(String, FaultKind)> {
         Fit::Good => None,
         Fit::Poor(cover) => Some((
             format!(
-                "its pads differ from the package drawing. The part still fits and can be \
-                 soldered, but as little as {:.0} % of a lead's foot is on its pad.",
+                "the part fits and can be soldered. At the least favourable size its package \
+                 drawing allows, only {:.0} % of a lead's foot is on its pad.",
                 cover * 100.0
             ),
             FaultKind::Note,
@@ -564,7 +564,8 @@ fn fit_feet(part: &Part, lands: &[Land]) -> Fit {
             }
         }
     }
-    if least < COVER_NOTE {
+    // On the limit counts too, whichever way it is rounded.
+    if least < COVER_NOTE + 1e-6 {
         Fit::Poor(least)
     } else {
         Fit::Good
@@ -746,10 +747,31 @@ mod tests {
         ("CP_Elec_10x10.5", 2),
     ];
 
+    /// Those of them with a note, and how much of a foot is on its pad at worst.
+    /// The WSON's pads end 0.2 before its middle pad, where KiCad's end too. TI's
+    /// smallest body with the longest terminal reaches 0.05 of 0.30 further in.
+    /// Taiyo Yuden's 0603 varies by 0.3 in length and has terminals up to 0.5: 0.075
+    /// of that can lie off the pad. KiCad's pad is 0.05 shorter still.
+    const NOTED: &[(&str, &str)] = &[
+        ("WSON-6-1EP_2x2mm_P0.65mm_EP1x1.6mm_ThermalVias", "83 %"),
+        ("L_0603_1608Metric", "85 %"),
+        ("FB_0603_1608Metric", "85 %"),
+    ];
+
+    /// Nothing to say, or the one expected note.
+    fn passes(name: &str, found: &[FootprintFault]) {
+        let note = NOTED.iter().find(|(n, _)| *n == name);
+        assert_eq!(found.len(), usize::from(note.is_some()), "{found:?}");
+        for (f, (_, share)) in found.iter().zip(note) {
+            assert_eq!(f.kind, FaultKind::Note, "{name}");
+            assert!(!f.blocks && f.message.contains(share), "{}", f.message);
+        }
+    }
+
     #[test]
     fn todays_footprints_pass() {
         for (name, pins) in COMMON {
-            assert_eq!(faults(name, pads(name, *pins)), [], "{name}");
+            passes(name, &faults(name, pads(name, *pins)));
         }
     }
 
@@ -762,8 +784,12 @@ mod tests {
             let found = faults(name, wrong);
             // Two ends, or one straight row of holes.
             let symmetric = *pins == 2 || name.contains("_1x");
-            assert_eq!(found.len(), usize::from(!symmetric), "{name}: {found:?}");
-            assert!(found.iter().all(|f| f.blocks), "{name}");
+            if symmetric {
+                passes(name, &found);
+            } else {
+                assert_eq!(found.len(), 1, "{name}: {found:?}");
+                assert!(found[0].blocks, "{name}");
+            }
         }
     }
 
@@ -773,7 +799,7 @@ mod tests {
             let mut stored = pads(name, *pins);
             flip_footprint_y(&mut stored, &mut []);
             let pcb = board(&[("U1", name, stored)]);
-            assert_eq!(footprint_faults(&pcb, BoardY::Down), [], "{name}");
+            passes(name, &footprint_faults(&pcb, BoardY::Down));
         }
     }
 
