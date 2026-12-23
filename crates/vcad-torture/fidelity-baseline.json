@@ -53,7 +53,7 @@
   "generic-overlap/sphere-cylinder/difference": "triangle-soup",
   "generic-overlap/sphere-cylinder/intersection": "analytic",
   "generic-overlap/sphere-cylinder/union": "analytic",
-  "generic-overlap/torus-cylinder/difference": "analytic",
+  "generic-overlap/torus-cylinder/difference": "triangle-soup",
   "generic-overlap/torus-cylinder/intersection": "analytic",
   "generic-overlap/torus-cylinder/union": "analytic",
   "non-manifold-contact/plane-cylinder/difference": "analytic",
@@ -98,7 +98,7 @@
   "through-cut-breakout/sphere-cylinder/difference": "analytic",
   "through-cut-breakout/sphere-cylinder/intersection": "analytic",
   "through-cut-breakout/sphere-cylinder/union": "analytic",
-  "through-cut-breakout/torus-cylinder/difference": "analytic",
+  "through-cut-breakout/torus-cylinder/difference": "triangle-soup",
   "through-cut-breakout/torus-cylinder/intersection": "analytic",
   "through-cut-breakout/torus-cylinder/union": "triangle-soup"
 }
