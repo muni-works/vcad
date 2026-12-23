@@ -150,6 +150,31 @@ describe("a board made here", () => {
     expect(board(id)).toEqual(stored);
   });
 
+  it.each([
+    ["two-row header", "Connector_PinHeader_2.54mm:PinHeader_2x05_P2.54mm_Vertical", 10],
+    ["4-pad crystal", "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm", 4],
+  ])("numbers a %s in KiCad as the real part, seen from the front", async (_, footprint, count) => {
+    const id = await make([{ ref: "X1", footprint, pins: count, at: [20, 15, 0] }]);
+    const file = await written(await kicad(id));
+    expectSame(file, board(id), (y) => 40 - y);
+    const at = (n: number) => padsOf(file).get(`X1.${n}`)!;
+    expect(new Set([...padsOf(file).values()].map((p) => p.net)).size).toBe(count);
+    if (count === 10) {
+      // KiCad: odd pins left, even pins right, counting down the sheet (larger y).
+      for (let n = 1; n <= 10; n += 2) {
+        expect(at(n).x).toBeLessThan(at(n + 1).x);
+        expect(at(n).y).toBeCloseTo(at(n + 1).y, 3);
+        if (n > 1) expect(at(n).y - at(n - 2).y).toBeCloseTo(2.54, 3);
+      }
+    } else {
+      // KiCad: 1 bottom left, 2 bottom right, 3 top right, 4 top left.
+      expect(at(1).x).toBeLessThan(at(2).x);
+      expect(at(4).x).toBeLessThan(at(3).x);
+      expect(at(1).y).toBeGreaterThan(at(4).y);
+      expect(at(2).y).toBeGreaterThan(at(3).y);
+    }
+  });
+
   it("survives export, import and export again", async () => {
     const id = await soicBoard();
     const first = readFileSync(json(await kicad(id)).path as string, "utf8");
