@@ -252,7 +252,7 @@ jobs:
   # Real-KiCad verification of the .kicad_sch/.kicad_pcb exporters: the
   # ignored tests in vcad-ecad-symbols run kicad-cli (ERC gate + netlist
   # equivalence against sheet.nets). Locally: install KiCad 9 and run
-  #   cargo test -p vcad-ecad-symbols -- --ignored --nocapture
+  #   cargo test -p vcad-ecad-symbols --lib -- --ignored --nocapture
   # (kicad-cli found via PATH, $KICAD_CLI, or the macOS app bundle).
   kicad-verify:
     name: KiCad export verification
@@ -285,7 +285,9 @@ jobs:
           kicad-cli version
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p vcad-ecad-symbols -- --ignored --nocapture
+      # --lib: tests/kicad_library.rs needs KiCad 10.0.9 footprint files, which
+      # the image does not have; it is run by hand.
+      - run: cargo test -p vcad-ecad-symbols --lib -- --ignored --nocapture
 
   # Examples whose full evaluation takes tens of minutes in the current
   # boolean kernel (HEAVY in crates/vcad-ffi/tests/examples_smoke.rs). PR
