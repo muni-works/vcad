@@ -121,7 +121,7 @@ async function main() {
         {
           ref: "J1",
           value: "USB-C",
-          footprint: "USB_C_Receptacle",
+          footprint: "USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal",
           x: 30,
           y: 18,
           pins: [

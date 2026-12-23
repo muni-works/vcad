@@ -1469,12 +1469,14 @@ export async function flipBoardY(pcb: Pcb, about: number): Promise<EcadProbe<Pcb
   }
 }
 
-/** A built-in footprint on a board that doesn't fit its real part. */
+/** Something to say about a part's pads. */
 export interface FootprintFault {
   ref: string;
   footprint: string;
   /** A sentence: part, reason, way out. */
   message: string;
+  /** They don't fit, nobody has compared them with the drawing yet, or only a note. */
+  kind: "wrong" | "unchecked" | "note";
   /** False: worth a note, but the part fits. */
   blocks: boolean;
 }

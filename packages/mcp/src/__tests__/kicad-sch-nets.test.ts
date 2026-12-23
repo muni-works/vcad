@@ -130,10 +130,17 @@ const pin = (number: string, name = "~", x?: number, y?: number, type = "Passive
 const sorted = (nets: Record<string, string[]>) => Object.values(nets).map((p) => [...p].sort().join(" ")).sort();
 
 /** A dual transistor as KiCad's library draws it: both units on one spot. */
+/** Made-up parts bring their own pads. */
+const row = (n: number) =>
+  Array.from({ length: n }, (_, i) => ({
+    number: String(i + 1),
+    shape: { type: "Rect", width: 1, height: 1 },
+    position: { x: 2 * i, y: 0 },
+  }));
 const dual = {
   components: [
     {
-      ref: "Q1", value: "dual", footprint: "Made_Up:Six",
+      ref: "Q1", value: "dual", footprint: "Made_Up:Six", pads: row(6),
       pins: [
         pin("1", "S1", 2.54, -5.08), pin("2", "G1", -5.08, 0), pin("3", "D2", 2.54, 5.08),
         pin("4", "S2", 2.54, -5.08), pin("5", "G2", -5.08, 0), pin("6", "D1", 2.54, 5.08),
@@ -146,7 +153,7 @@ const dual = {
 const gate = {
   components: [
     {
-      ref: "U1", value: "timer", footprint: "Made_Up:Eight",
+      ref: "U1", value: "timer", footprint: "Made_Up:Eight", pads: row(8),
       pins: [
         pin("1", "A", -7.62, 2.54), pin("2", "B", -7.62, 0), pin("3", "CLR", 0, -7.62), pin("4", "GND", 0, -7.62),
         pin("5", "Q", 7.62, 0), pin("6", "C", 7.62, 2.54), pin("7", "RC", 7.62, 5.08), pin("8", "VCC", 0, 7.62),
@@ -158,14 +165,14 @@ const gate = {
 /** Only two of four pins have a position; the others both land on (0, 0). */
 const partial = {
   components: [
-    { ref: "U1", value: "reg", footprint: "Made_Up:Four", pins: [pin("1", "IN", -7.62, 0), pin("2", "OUT", 7.62, 0), pin("3", "EN"), pin("4", "ADJ")] },
+    { ref: "U1", value: "reg", footprint: "Made_Up:Four", pads: row(4), pins: [pin("1", "IN", -7.62, 0), pin("2", "OUT", 7.62, 0), pin("3", "EN"), pin("4", "ADJ")] },
   ],
   nets: { VA: ["U1.1"], VB: ["U1.2"], ENABLE: ["U1.3"], ADJUST: ["U1.4"] },
 };
 /** Nine parts on the default grid: one chip's GND wire ends on the +3V3 wire of the chip below. */
 const grid = (() => {
   const chip = (ref: string) => ({
-    ref, value: "chip", footprint: "Made_Up:Twelve",
+    ref, value: "chip", footprint: "Made_Up:Twelve", pads: row(12),
     pins: [
       ...Array.from({ length: 10 }, (_, i) => pin(String(i + 1), `IO${i + 1}`)),
       pin("11", "VCC", undefined, undefined, "PowerInput"), pin("12", "GND", undefined, undefined, "PowerInput"),

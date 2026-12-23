@@ -257,10 +257,21 @@ export async function boardForExport(
   const faults = await footprintFaults(pcb, direction.y);
   if (!faults.ok) return refuse(faults.message);
   const blocking = faults.value.filter((f) => f.blocks);
+  const ownPads = pcb.footprints.filter((f) => f.properties?.padSource === "inline");
   if (blocking.length > 0) {
-    return refuse(`${blocking.map((f) => f.message).join(" ")} ${ownPadsHelp(blocking[0].ref)}`);
+    // Whoever typed the pads in needs no example of how to.
+    const own = new Set(ownPads.map((f) => f.ref));
+    const builtIn = blocking.find((f) => f.ref.split(",").some((r) => !own.has(r.trim())));
+    return refuse(
+      blocking.map((f) => f.message).join(" ") + (builtIn ? ` ${ownPadsHelp(builtIn.ref)}` : ""),
+    );
   }
   notes.push(...faults.value.map((f) => f.message));
+  if (ownPads.length > 0) {
+    notes.push(
+      `${names(ownPads)}: own pads. Only the gaps between them were checked, not whether the part fits.`,
+    );
+  }
 
   if (direction.y === target) return { ok: true, value: { pcb, stored: direction.y, notes } };
   // KiCad's sheet begins at y = 0, so the board stays where it is on it. Its

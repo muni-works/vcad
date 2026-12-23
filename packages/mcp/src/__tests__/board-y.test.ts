@@ -1,7 +1,6 @@
-import { describe, expect, it, beforeAll, beforeEach } from "vitest";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, it, beforeAll, beforeEach, afterAll } from "vitest";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join, relative } from "node:path";
 import { Engine, exportKicadPcb, parseKicadPcb } from "@vcad/engine";
 import { getPcbNodeIds, getNodePcb } from "@vcad/core";
 import type { Footprint, Pcb } from "@vcad/ir";
@@ -12,6 +11,7 @@ import {
   exportGerber,
   exportKicad,
   placeComponents,
+  runDrc,
   setPlacement,
   updateSchematic,
   validateForFab,
@@ -23,6 +23,14 @@ import { documents, getSession, registerSession } from "../tools/session.js";
 beforeAll(async () => {
   await Engine.init();
 });
+
+// export_kicad writes below the working directory only.
+const made: string[] = [];
+const folder = (): string => {
+  made.push(mkdtempSync(join(process.cwd(), "tmp-board-y-")));
+  return relative(process.cwd(), made[made.length - 1]!);
+};
+afterAll(() => made.forEach((d) => rmSync(d, { recursive: true, force: true })));
 
 type Result = { isError?: boolean; content: Array<{ text?: string }> };
 const text = (r: unknown): string => (r as Result).content.map((c) => c.text ?? "").join("\n");
@@ -119,7 +127,7 @@ const kicad = async (id: string, more = {}): Promise<Result> =>
   (await exportKicad({
     document_id: id,
     filename: "b.kicad_pcb",
-    output_dir: mkdtempSync(join(tmpdir(), "board-y-")),
+    output_dir: folder(),
     ...more,
   })) as Result;
 const written = async (r: Result): Promise<Pcb> => {
@@ -131,7 +139,7 @@ const gerber = async (id: string, more = {}): Promise<Result> =>
   (await exportGerber({
     document_id: id,
     require_clean_drc: false,
-    output_dir: mkdtempSync(join(tmpdir(), "board-y-")),
+    output_dir: folder(),
     ...more,
   })) as Result;
 const positions = (r: Result): Record<string, [number, number, number, string]> => {
@@ -277,6 +285,12 @@ describe("a KiCad board with holes and pads vcad can't take over exactly", () =>
     expect((await load(pad("1"))).summary.warnings).toBeUndefined();
     const offset = await load(pad("1 (offset 0 0.5)"));
     expect(offset.summary.warnings.join(" ")).toContain("copper is in the wrong place");
+    const polygon = (width: number) =>
+      '(pad "3" smd custom (at 0 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 1 "A") (options (clearance outline) ' +
+      `(anchor circle)) (primitives (gr_poly (pts (xy -2 -2) (xy 2 -2) (xy 2 2) (xy -2 2)) (width ${width}) (fill yes))))`;
+    expect((await load(polygon(0))).summary.warnings).toBeUndefined();
+    const wide = (await load(polygon(0.2))).summary.warnings.join(" ");
+    expect(wide).toMatch(/J1 .*pad "3".*copper is wrong.*original KiCad file/s);
   });
 
   it("stops every export when a hole got lost", async () => {
@@ -374,7 +388,18 @@ describe("a part whose built-in pads stop the export", () => {
     ];
     json(await updateSchematic({ document_id: id, root: { components: [{ ...part, pads }], nets: nets(2, "J1") } }));
     json(await placeComponents(place));
-    expectSame(await written(await kicad(id)), board(id), (v) => 20 - v);
+    const exported = await kicad(id);
+    expectSame(await written(exported), board(id), (v) => 20 - v);
+    expect(json(exported).board_notes.join(" ")).toMatch(/J1: own pads.*not whether the part fits/);
+  });
+
+  it("gets no example of own pads when its own pads are too close", async () => {
+    const pad = (number: string, x: number) => ({ number, shape: { type: "Rect", width: 1, height: 1 }, position: { x, y: 0 } });
+    const id = await make([{ ref: "J1", footprint: "Mine:CLOSE", pins: 2, pads: [pad("1", 0), pad("2", 1.05)], at: [30, 20, 0] }]);
+    const refused = await kicad(id);
+    expect(refused.isError).toBe(true);
+    expect(text(refused)).toContain("J1");
+    expect(text(refused)).not.toContain('"pads":[');
   });
 
   it("on an older board is right after placing the parts again", async () => {
@@ -492,5 +517,42 @@ describe("a pin without a pad", () => {
     const id = json(await mosfet({ GATE: ["Q1.1", "R1.1"] })).document_id;
     const placed = json(await place(id));
     expect(placed.warnings.join(" ")).toContain("Q1: no pad on Package_TO_SOT_SMD:SOT-23 for pin 4, 5, 6, 7, 8");
+  });
+});
+
+describe("a USB-C receptacle with its own name", () => {
+  const USB = "USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal";
+  const contacts = ["A1", "A4", "A5", "A6", "A7", "A8", "A9", "A12", "B1", "B4", "B5", "B6", "B7", "B8", "B9", "B12", "SH"];
+  const usb = async (ground: string[]) => {
+    const id = json(
+      await createSchematic({
+        components: [{ ref: "J1", value: "x", footprint: USB, pins: contacts.map((number) => ({ number, name: number })) }],
+        nets: {
+          GND: [...ground, "SH"].map((p) => `J1.${p}`),
+          VBUS: ["A4", "A9", "B4", "B9"].map((p) => `J1.${p}`),
+          DP: ["J1.A6", "J1.B6"],
+        },
+      }),
+    ).document_id as string;
+    json(await placeComponents({ document_id: id, board_width: 40, board_height: 30 }));
+    return id;
+  };
+  const faults = async (id: string) => {
+    const { clearance, manufacturing } = json(await runDrc({ document_id: id })).categories;
+    return [clearance, manufacturing];
+  };
+
+  it("has every contact and all four shell pads on their nets", async () => {
+    const id = await usb(["A1", "A12", "B1", "B12"]);
+    const pads = board(id).footprints[0].pads;
+    const shell = pads.filter((p) => p.number === "SH");
+    expect(shell.map((p) => [p.net, p.drill?.oval])).toEqual(Array(4).fill(["GND", true]));
+    expect(pads.find((p) => p.number === "B9")!.net).toBe("VBUS");
+    expect(await faults(id)).toEqual([0, 0]);
+    expectSame(await written(await kicad(id)), board(id), (v) => 30 - v);
+  });
+
+  it("is reported when one of two contacts on one pad has no net", async () => {
+    expect((await faults(await usb(["A1", "A12", "B1"])))[0]).toBeGreaterThan(0);
   });
 });
