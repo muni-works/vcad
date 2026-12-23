@@ -336,8 +336,13 @@ fn parse_pad(node: &SExpr<'_>) -> Option<PadDef> {
             let n0 = pts.len();
             for poly in prims.find_all("gr_poly") {
                 if let Some(p) = poly.find("pts") {
-                    pts.extend(p.find_all("xy").into_iter().filter_map(|xy| {
-                        Some(vcad_ir::Vec2::new(child_f64(xy, 1)?, child_f64(xy, 2)?))
+                    // The outline is drawn with a round pen as wide as `width`, and
+                    // its outer half is copper too. KiCad's cut-corner QFN pads are
+                    // half pen.
+                    let pen = extract_stroke_width(poly) / 2.0;
+                    pts.extend(p.find_all("xy").into_iter().flat_map(|xy| {
+                        let at = child_f64(xy, 1).zip(child_f64(xy, 2));
+                        at.into_iter().flat_map(move |(x, y)| around(x, y, pen))
                     }));
                 }
             }
@@ -364,6 +369,18 @@ fn parse_pad(node: &SExpr<'_>) -> Option<PadDef> {
         rotation,
         layers,
         drill,
+    })
+}
+
+/// Points around a circle, just outside it; the one point itself for no radius.
+fn around(x: f64, y: f64, radius: f64) -> impl Iterator<Item = vcad_ir::Vec2> {
+    const N: u32 = 16;
+    let step = std::f64::consts::TAU / f64::from(N);
+    let r = radius.max(0.0) / (step / 2.0).cos();
+    (0..if r > 0.0 { N } else { 1 }).map(move |i| {
+        // Half a step on, so that flat sides face along the axes.
+        let (sin, cos) = ((f64::from(i) + 0.5) * step).sin_cos();
+        vcad_ir::Vec2::new(x + r * cos, y + r * sin)
     })
 }
 
@@ -783,6 +800,37 @@ mod tests {
             }
             other => panic!("expected Circle, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn a_polygon_pad_includes_its_outlines_width() {
+        let bounds = |width: &str| {
+            let text = format!(
+                "(footprint \"P\" (layer \"F.Cu\") (pad \"1\" smd custom (at -2 1) (size 0.2 0.2)
+                 (layers \"F.Cu\") (options (clearance outline) (anchor circle)) (primitives
+                 (gr_poly (pts (xy -0.4 -0.1) (xy 0.3 -0.1) (xy 0.4 0) (xy 0.4 0.1) (xy -0.4 0.1))
+                 {width} (fill yes)))))"
+            );
+            let lib = parse_footprint_lib(&text).unwrap();
+            let vcad_ir::ecad::PadShape::Custom { vertices } = &lib.footprints[0].pads[0].shape
+            else {
+                panic!("a polygon");
+            };
+            let all = |v: fn(&vcad_ir::Vec2) -> f64| {
+                let v: Vec<f64> = vertices.iter().map(v).collect();
+                let least = v.iter().copied().fold(f64::INFINITY, f64::min);
+                (least, v.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+            };
+            (all(|v| v.x), all(|v| v.y))
+        };
+        let near = |a: ((f64, f64), (f64, f64)), x: f64, y: f64| {
+            for (got, want) in [(a.0 .0, -x), (a.0 .1, x), (a.1 .0, -y), (a.1 .1, y)] {
+                assert!((got - want).abs() < 1e-9, "{got} instead of {want}");
+            }
+        };
+        near(bounds("(width 0)"), 0.4, 0.1);
+        near(bounds("(width 0.2)"), 0.5, 0.2);
+        near(bounds("(stroke (width 0.2) (type solid))"), 0.5, 0.2);
     }
 
     #[test]
