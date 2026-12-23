@@ -1006,11 +1006,12 @@ const MIN_CRACK_RAILS: usize = 4;
 /// Fraction of tool∩subject sample points still inside a difference's
 /// result above which the cut is judged partially skipped.
 ///
-/// Sample points sit on a grid over the TOOL's bounding box, so a missed
-/// feature is a large share of them (one dropped slot of a three-slot
-/// pattern is a third of the removed region), while hairline boundary
-/// noise on a correct result touches only grid points grazing the
-/// surface.
+/// Sample points sit on a grid over the box the tool and the subject share,
+/// so a missed feature is a large share of them (one dropped slot of a
+/// three-slot pattern is a third of the removed region), while hairline
+/// boundary noise on a correct result touches only grid points grazing the
+/// surface. Over the tool's whole box, a tool that only grazes the subject
+/// put too few points into the overlap to be judged at all.
 const MISSED_CUT_FRACTION: f64 = 0.10;
 
 /// Does `result` (of `subject − tool`) still contain material deep inside
@@ -1020,16 +1021,19 @@ fn difference_left_tool_material(
     mesh_a: &TriangleMesh,
     mesh_b: &TriangleMesh,
 ) -> bool {
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    for v in mesh_b.vertices.chunks(3) {
-        for k in 0..3 {
-            lo[k] = lo[k].min(v[k] as f64);
-            hi[k] = hi[k].max(v[k] as f64);
+    let bounds = |m: &TriangleMesh, k: usize| {
+        (m.vertices.iter().skip(k).step_by(3))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                (lo.min(f64::from(v)), hi.max(f64::from(v)))
+            })
+    };
+    let (mut lo, mut hi) = ([0.0; 3], [0.0; 3]);
+    for k in 0..3 {
+        let (a, b) = (bounds(mesh_a, k), bounds(mesh_b, k));
+        (lo[k], hi[k]) = (a.0.max(b.0), a.1.min(b.1));
+        if lo[k] >= hi[k] {
+            return false; // the boxes don't overlap, or a mesh is empty
         }
-    }
-    if lo.iter().any(|v| !v.is_finite()) || hi.iter().any(|v| !v.is_finite()) {
-        return false;
     }
     let idx_a = crate::mesh::MeshRayIndex::new(mesh_a);
     let idx_b = crate::mesh::MeshRayIndex::new(mesh_b);
@@ -1602,6 +1606,36 @@ impl QuadricCtx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Closed box from `lo` to `hi`.
+    fn block(lo: [f32; 3], hi: [f32; 3]) -> TriangleMesh {
+        let mut m = TriangleMesh::new();
+        for i in 0..8 {
+            (m.vertices).extend((0..3).map(|k| if i >> k & 1 == 0 { lo[k] } else { hi[k] }));
+        }
+        m.indices = vec![
+            0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, //
+            2, 6, 7, 2, 7, 3, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5,
+        ];
+        m
+    }
+
+    /// A tool 200 mm long that shaves 0.05 mm off a block 10 mm wide.
+    #[test]
+    fn leftover_material_is_seen_when_the_tool_only_grazes() {
+        let part = block([0.0; 3], [10.0; 3]);
+        let tool = block([9.95, -100.0, -1.0], [30.0, 100.0, 11.0]);
+        let shaved = block([0.0; 3], [9.95, 10.0, 10.0]);
+        assert!(difference_left_tool_material(&part, &part, &tool));
+        assert!(!difference_left_tool_material(&shaved, &part, &tool));
+    }
+
+    #[test]
+    fn a_tool_beside_the_part_leaves_nothing_behind() {
+        let part = block([0.0; 3], [10.0; 3]);
+        let tool = block([10.0, 0.0, 0.0], [20.0, 10.0, 10.0]);
+        assert!(!difference_left_tool_material(&part, &part, &tool));
+    }
 
     /// Wall r 20 around Z. Corners are given as (radius, angle in degrees),
     /// facets by the angle of their normal and their lean against the axis.

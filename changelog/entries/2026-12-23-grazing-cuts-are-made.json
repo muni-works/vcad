@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-grazing-cuts-are-made",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Cuts that only graze a part are no longer left out",
+  "summary": "Where a tool only grazed a part, the cut could be missing or leave an open surface, without a warning. Such a cut is now noticed and made again on the mesh.",
+  "features": ["boolean", "export"]
+}
