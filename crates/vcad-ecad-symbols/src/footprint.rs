@@ -1726,6 +1726,8 @@ fn cp_elec(base: &str) -> Option<FootprintTemplate> {
 /// - Vertical 43045-xx12/13/14: Molex SD-43045-009 rev H4 — two Ø1.02
 ///   polarization pegs 0.94 mm beyond the far row, B + 6.00 apart.
 ///
+/// SD-43045-010 rev G3 (43045-xx27…29) shows the same holes, pegs and circuit 1.
+///
 /// Numbering per both drawings (component side, rotated 180° so circuit 1 is
 /// top-left): circuits 1…n/2 along the first row, n/2+1…n along the second,
 /// each below its partner. Pin 1 is the square pad.

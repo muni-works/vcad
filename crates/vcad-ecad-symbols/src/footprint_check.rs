@@ -12,8 +12,21 @@ use crate::outline::{self, Missing, Part, Side};
 use serde::{Deserialize, Serialize};
 use vcad_ir::board_frame::{flip_footprint_y, BoardY};
 use vcad_ir::ecad::{Footprint, Pad, PadShape, PadType, Pcb, PcbLayer};
+use vcad_ir::Vec2;
 
-/// What is wrong with a built-in footprint. Parts that share a footprint and a
+/// What a [`FootprintFault`] says about the pads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FaultKind {
+    /// They don't fit the part.
+    Wrong,
+    /// Nobody has compared them with the part's drawing yet: they may be right.
+    Unchecked,
+    /// The part fits, with less copper under a lead than usual.
+    Note,
+}
+
+/// What there is to say about a part's pads. Parts that share a footprint and a
 /// fault are one entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FootprintFault {
@@ -24,9 +37,15 @@ pub struct FootprintFault {
     pub footprint: String,
     /// The part, what is wrong and what to do about it, in full sentences.
     pub message: String,
+    /// Wrong, not checked yet, or only a note.
+    pub kind: FaultKind,
     /// `true` when the board must not be exported, `false` for a note.
     pub blocks: bool,
 }
+
+// The four limits below are vcad's own numbers, picked so that parts known to
+// solder well pass and shifted, mirrored or missing pads don't. They come from no
+// standard.
 
 /// Least part of a foot's length and width that must lie on its pad.
 const COVER_LEN: f64 = 0.6;
@@ -36,26 +55,32 @@ const COVER_NOTE: f64 = 0.85;
 /// Least gap between a lead and another pin's pad, mm.
 const GAP: f64 = 0.1;
 
-/// Check the built-in footprints of a board stored with `y`.
+/// Check the footprints of a board stored with `y`.
 ///
-/// Parts whose pads were typed in or came from a library are not looked at, and
-/// neither is a part marked as on the back whose copper is still on the front.
+/// Built-in pads are compared with the part's drawing, except on a part marked as
+/// on the back whose copper is still on the front. Of pads that were typed in only
+/// the gaps between them are looked at: nothing is said about whether the part
+/// fits. Pads from a library are not looked at.
 pub fn footprint_faults(pcb: &Pcb, y: BoardY) -> Vec<FootprintFault> {
     let mut faults: Vec<(FootprintFault, Vec<&str>)> = Vec::new();
     for fp in &pcb.footprints {
-        let built = fp.properties.get("padSource").map(String::as_str) == Some("generated");
-        if !built {
-            continue;
-        }
-        let Some(pads) = pads_from_above(fp, y) else {
+        let found = match fp.properties.get("padSource").map(String::as_str) {
+            Some("generated") => {
+                pads_from_above(fp, y).and_then(|pads| check(&fp.footprint_name, &pads))
+            }
+            Some("inline") => tight_gap(&fp.pads).map(|why| (why, FaultKind::Wrong)),
+            _ => None,
+        };
+        let Some((why, kind)) = found else {
             continue;
         };
-        let Some((message, blocks)) = check(&fp.footprint_name, &pads) else {
-            continue;
+        let message = match kind {
+            FaultKind::Wrong => format!("wrong pads: {why}"),
+            FaultKind::Unchecked => format!("not checked yet: {why}"),
+            FaultKind::Note => why,
         };
-        let same = faults.iter_mut().find(|(f, _)| {
-            f.blocks == blocks && f.footprint == fp.footprint_name && f.message == message
-        });
+        let same = (faults.iter_mut())
+            .find(|(f, _)| f.footprint == fp.footprint_name && f.message == message);
         match same {
             Some((_, refs)) => refs.push(&fp.reference),
             None => faults.push((
@@ -63,7 +88,8 @@ pub fn footprint_faults(pcb: &Pcb, y: BoardY) -> Vec<FootprintFault> {
                     ref_: String::new(),
                     footprint: fp.footprint_name.clone(),
                     message,
-                    blocks,
+                    kind,
+                    blocks: kind != FaultKind::Note,
                 },
                 vec![&fp.reference],
             )),
@@ -106,8 +132,8 @@ fn pads_from_above(fp: &Footprint, y: BoardY) -> Option<Vec<Pad>> {
 const OWN_PADS: &str = "give its pads yourself, as `pads` on the part in create_schematic or \
                         update_schematic, and run place_components again";
 
-/// What is wrong with one part, and whether it stops the export.
-fn check(name: &str, pads: &[Pad]) -> Option<(String, bool)> {
+/// What there is to say about one part with built-in pads.
+fn check(name: &str, pads: &[Pad]) -> Option<(String, FaultKind)> {
     let base = name.rsplit(':').next().unwrap_or(name);
     // A pad named "EP" is the one under the body.
     let count = pads.len() as u32;
@@ -117,7 +143,7 @@ fn check(name: &str, pads: &[Pad]) -> Option<(String, bool)> {
                 "vcad doesn't know this footprint, and its pads are only placeholders. Use a \
                  footprint vcad knows (list_footprints shows them), or {OWN_PADS}."
             ),
-            true,
+            FaultKind::Unchecked,
         ));
     };
     let part = match outline::part(base, family, count) {
@@ -128,11 +154,11 @@ fn check(name: &str, pads: &[Pad]) -> Option<(String, bool)> {
                     "its pads differ from the maker's land pattern, as on boards made with an \
                      older vcad. Place the part again with place_components."
                         .into(),
-                    true,
+                    FaultKind::Wrong,
                 )
             });
         }
-        Err(why) => return Some((no_part(why), true)),
+        Err(why) => return Some(no_part(why)),
     };
     match fit(&part, pads) {
         Fit::Good => None,
@@ -142,7 +168,7 @@ fn check(name: &str, pads: &[Pad]) -> Option<(String, bool)> {
                  soldered, but as little as {:.0} % of a lead's foot is on its pad.",
                 cover * 100.0
             ),
-            false,
+            FaultKind::Note,
         )),
         Fit::Bad(why) => Some((
             format!(
@@ -150,13 +176,17 @@ fn check(name: &str, pads: &[Pad]) -> Option<(String, bool)> {
                  with place_components, or {OWN_PADS}.",
                 describe(&part, pads, &why)
             ),
-            true,
+            FaultKind::Wrong,
         )),
     }
 }
 
-fn no_part(why: Missing) -> String {
-    match why {
+fn no_part(why: Missing) -> (String, FaultKind) {
+    let kind = match why {
+        Missing::Unlike(_) => FaultKind::Wrong,
+        Missing::Drawing | Missing::InName(_) => FaultKind::Unchecked,
+    };
+    let text = match why {
         Missing::Drawing => format!(
             "its built-in pads haven't been checked against a package drawing, so vcad can't say \
              that the part fits. Take them from the part's datasheet and {OWN_PADS}."
@@ -169,7 +199,135 @@ fn no_part(why: Missing) -> String {
             "this is {what} in the built-in footprint. Take the pads from the part's datasheet \
              and {OWN_PADS}."
         ),
+    };
+    (text, kind)
+}
+
+/// Two typed-in pads of different pins that are closer than [`GAP`]. Pads joined
+/// by their net may touch.
+fn tight_gap(pads: &[Pad]) -> Option<String> {
+    let copper: Vec<(&Pad, Outline)> = (pads.iter())
+        .filter(|p| p.pad_type == PadType::THT || p.layers.iter().any(|l| l.is_copper()))
+        .filter(|p| p.pad_type != PadType::NPTH)
+        .map(|p| (p, Outline::new(p)))
+        .collect();
+    let mut least: Option<(f64, &str, &str)> = None;
+    for (i, (a, shape_a)) in copper.iter().enumerate() {
+        for (b, shape_b) in &copper[..i] {
+            let joined = a.number == b.number || (a.net.is_some() && a.net == b.net);
+            let through = a.pad_type == PadType::THT || b.pad_type == PadType::THT;
+            let same_side =
+                through || (a.layers.iter()).any(|l| l.is_copper() && b.layers.contains(l));
+            if joined || !same_side {
+                continue;
+            }
+            let gap = shape_a.gap(shape_b);
+            if gap < GAP - 1e-6 && least.is_none_or(|(g, ..)| gap < g) {
+                least = Some((gap, &b.number, &a.number));
+            }
+        }
     }
+    let (gap, a, b) = least?;
+    let how = if gap <= 1e-6 {
+        "touch".to_string()
+    } else {
+        format!("are only {gap:.3} mm apart")
+    };
+    Some(format!(
+        "pads {a} and {b} {how}. vcad wants at least {GAP} mm between the pads of two pins (its own \
+         limit, not a standard's). Correct the part's `pads` in update_schematic and run \
+         place_components again."
+    ))
+}
+
+/// A pad's true outline: everything within `round` of a point, a line or a
+/// polygon.
+struct Outline {
+    points: Vec<Vec2>,
+    round: f64,
+}
+
+impl Outline {
+    fn new(p: &Pad) -> Self {
+        let corners = |w: f64, h: f64| {
+            let (x, y) = (w.max(0.0) / 2.0, h.max(0.0) / 2.0);
+            vec![
+                Vec2::new(-x, -y),
+                Vec2::new(x, -y),
+                Vec2::new(x, y),
+                Vec2::new(-x, y),
+            ]
+        };
+        let (mut points, round) = match &p.shape {
+            PadShape::Circle { diameter } => (vec![Vec2::new(0.0, 0.0)], diameter / 2.0),
+            PadShape::Rect { width, height } => (corners(*width, *height), 0.0),
+            PadShape::Oval { width, height } => {
+                let r = width.min(*height) / 2.0;
+                (corners(width - 2.0 * r, height - 2.0 * r), r)
+            }
+            PadShape::RoundRect {
+                width,
+                height,
+                corner_ratio,
+            } => {
+                let r = width.min(*height) * corner_ratio.clamp(0.0, 0.5);
+                (corners(width - 2.0 * r, height - 2.0 * r), r)
+            }
+            PadShape::Custom { vertices } => (vertices.clone(), 0.0),
+        };
+        let (sin, cos) = p.rotation.to_radians().sin_cos();
+        for v in &mut points {
+            *v = Vec2::new(
+                p.position.x + v.x * cos - v.y * sin,
+                p.position.y + v.x * sin + v.y * cos,
+            );
+        }
+        Outline { points, round }
+    }
+
+    fn sides(&self) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
+        let n = self.points.len();
+        (0..n).map(move |i| (self.points[i], self.points[(i + 1) % n]))
+    }
+
+    fn contains(&self, p: Vec2) -> bool {
+        let crossed = self.sides().filter(|(a, b)| {
+            (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x)
+        });
+        crossed.count() % 2 == 1
+    }
+
+    /// Distance between two outlines, 0 where they touch or overlap.
+    fn gap(&self, other: &Outline) -> f64 {
+        let inside = |a: &Outline, b: &Outline| b.points.first().is_some_and(|p| a.contains(*p));
+        if inside(self, other) || inside(other, self) {
+            return 0.0;
+        }
+        let pairs = self
+            .sides()
+            .flat_map(|a| other.sides().map(move |b| side_gap(a, b)));
+        (pairs.fold(f64::INFINITY, f64::min) - self.round - other.round).max(0.0)
+    }
+}
+
+/// Distance between two straight lines from end to end.
+fn side_gap(a: (Vec2, Vec2), b: (Vec2, Vec2)) -> f64 {
+    let turn = |p: Vec2, q: Vec2, r: Vec2| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+    let split = |l: (Vec2, Vec2), m: (Vec2, Vec2)| turn(l.0, l.1, m.0) * turn(l.0, l.1, m.1) < 0.0;
+    if split(a, b) && split(b, a) {
+        return 0.0;
+    }
+    let to = |p: Vec2, l: (Vec2, Vec2)| {
+        let (dx, dy) = (l.1.x - l.0.x, l.1.y - l.0.y);
+        let long = dx * dx + dy * dy;
+        let t = if long > 0.0 {
+            (((p.x - l.0.x) * dx + (p.y - l.0.y) * dy) / long).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (p.x - l.0.x - t * dx).hypot(p.y - l.0.y - t * dy)
+    };
+    to(a.0, b).min(to(a.1, b)).min(to(b.0, a)).min(to(b.1, a))
 }
 
 /// Built-in footprints copied from the maker's own land pattern; the document
@@ -177,10 +335,25 @@ fn no_part(why: Missing) -> String {
 /// library shows to be different parts are left out.
 fn from_maker(base: &str, family: &str) -> bool {
     match family {
-        "CP_Elec" | "SMD-Inductor" | "LGA-IMU" | "TI-DGX" | "PowerSON8" | "AMASS-LCB" => true,
+        // Nichicon's own pads are 0.1 mm further in than the ones here.
+        "CP_Elec" => base != "CP_Elec_6.3x5.4_Nichicon",
+        "SMD-Inductor" | "LGA-IMU" | "TI-DGX" | "PowerSON8" | "AMASS-LCB" => true,
         "TOLL" => !["HSOF-8-2", "HSOF-8-3"].iter().any(|v| base.contains(v)),
         "TO-277A" => !base.contains("TO-277B"),
-        "Micro-Fit" => base.contains("43045") && !base.contains("-1MP") && !base.contains("SMD"),
+        // 43045-xx00…02 lie flat, 43045-xx12…14 stand up; both have holes. The
+        // other versions have clips, lugs or surface-mounted leads.
+        "Micro-Fit" => outline::micro_fit(base).is_some_and(|(pins, version)| {
+            let way = match version {
+                "00" | "01" | "02" => "Horizontal",
+                "12" | "13" | "14" => "Vertical",
+                _ => return false,
+            };
+            let other = ["Horizontal", "Vertical"]
+                .iter()
+                .any(|w| *w != way && base.contains(w));
+            let size = format!("_2x{:02}_", pins / 2);
+            !other && !base.contains("-1MP") && base.contains(&size)
+        }),
         _ => false,
     }
 }
@@ -285,7 +458,7 @@ fn fit_lands(part: &Part, lands: &[Land]) -> Fit {
     if let Some(l) = lands.iter().find(|l| !known(l)) {
         return bad(format!("pad {} belongs to no pin of the part.", l.num));
     }
-    if part.exposed.is_some() && !lands.iter().any(|l| is_middle(l)) {
+    if part.exposed.is_some() && !lands.iter().any(is_middle) {
         return bad("the pad under the body is missing.");
     }
     for (i, a) in lands.iter().enumerate() {
@@ -431,7 +604,6 @@ fn describe(part: &Part, pads: &[Pad], why: &str) -> String {
 mod tests {
     use super::*;
     use crate::footprint::resolve_footprint;
-    use vcad_ir::Vec2;
 
     fn board(parts: &[(&str, &str, Vec<Pad>)]) -> Pcb {
         let mut pcb: Pcb = serde_json::from_value(serde_json::json!({
@@ -474,7 +646,21 @@ mod tests {
         ("C_0603_1608Metric", 2),
         ("R_0805_2012Metric", 2),
         ("C_1206_3216Metric", 2),
+        ("LED_0402_1005Metric", 2),
+        ("Molex_Micro-Fit_3.0_43045-0600_2x03_P3.00mm_Horizontal", 6),
+        ("Molex_Micro-Fit_3.0_43045-0612_2x03_P3.00mm_Vertical", 6),
+        ("WSON-6-1EP_2x2mm_P0.65mm_EP1x1.6mm_ThermalVias", 7),
+        ("CP_Radial_D10.0mm_P5.00mm", 2),
         ("LED_0603_1608Metric", 2),
+        ("LED_0805_2012Metric", 2),
+        ("LED_1206_3216Metric", 2),
+        ("L_0402_1005Metric", 2),
+        ("L_0603_1608Metric", 2),
+        ("L_0805_2012Metric", 2),
+        ("FB_0603_1608Metric", 2),
+        ("Fuse_0603_1608Metric", 2),
+        ("Fuse_1206_3216Metric", 2),
+        ("LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder", 2),
         ("R_2512_6332Metric", 2),
         ("0402", 2),
         ("D_SOD-123", 2),
@@ -590,7 +776,94 @@ mod tests {
         assert_eq!(found[0].ref_, "J1");
         assert!(found[0].blocks);
         assert!(found[0].message.starts_with("J1 (PinHeader_2x05"));
-        assert!(found[0].message.contains("mirrored"));
+        assert!(found[0]
+            .message
+            .contains("wrong pads: its pads are mirrored"));
+        assert_eq!(found[0].kind, FaultKind::Wrong);
+    }
+
+    /// Typed-in pads: only the gap between two pins is judged, along the pads'
+    /// real outlines.
+    #[test]
+    fn typed_in_pads_must_keep_apart() {
+        let pad = |number: &str, x: f64, y: f64, rotation: f64, shape: PadShape| Pad {
+            number: number.into(),
+            pad_type: PadType::SMD,
+            shape,
+            position: Vec2::new(x, y),
+            rotation,
+            drill: None,
+            net: None,
+            layers: vec![PcbLayer::FCu],
+        };
+        let rect = |w: f64, h: f64| PadShape::Rect {
+            width: w,
+            height: h,
+        };
+        let judge = |pads: Vec<Pad>| {
+            let mut pcb = board(&[("U1", "Own", pads)]);
+            let from = &mut pcb.footprints[0].properties;
+            from.insert("padSource".into(), "inline".into());
+            footprint_faults(&pcb, BoardY::Up)
+        };
+        let two = |gap: f64| {
+            let b = pad("2", 1.0 + gap, 0.0, 0.0, rect(1.0, 1.0));
+            vec![pad("1", 0.0, 0.0, 0.0, rect(1.0, 1.0)), b]
+        };
+        assert_eq!(judge(two(0.1)), []);
+        let found = judge(two(0.06));
+        assert_eq!(found.len(), 1);
+        assert!(found[0].blocks && found[0].kind == FaultKind::Wrong);
+        assert!(found[0]
+            .message
+            .contains("wrong pads: pads 1 and 2 are only 0.060 mm apart"));
+        assert!(judge(two(-0.5))[0].message.contains("pads 1 and 2 touch"));
+
+        // The same number, the same net or the other side: no gap needed.
+        let mut same = two(0.0);
+        same[1].number = "1".into();
+        assert_eq!(judge(same), []);
+        let mut joined = two(0.0);
+        joined.iter_mut().for_each(|p| p.net = Some("GND".into()));
+        assert_eq!(judge(joined), []);
+        let mut apart = two(0.0);
+        apart[1].layers = vec![PcbLayer::BCu];
+        assert_eq!(judge(apart.clone()), []);
+        apart[1].pad_type = PadType::THT;
+        assert_eq!(judge(apart).len(), 1);
+
+        // Boxes around these would touch; the pads themselves don't.
+        let circles = |d: f64| {
+            let c = |n: &str, at: f64| pad(n, at, at, 0.0, PadShape::Circle { diameter: 1.0 });
+            vec![c("1", 0.0), c("2", d)]
+        };
+        assert_eq!(judge(circles(0.8)), []);
+        assert_eq!(judge(circles(0.75)).len(), 1);
+        let turned = |x: f64| {
+            vec![
+                pad("1", 0.0, 0.0, 45.0, rect(3.0, 0.3)),
+                pad("2", x, 0.0, 45.0, rect(3.0, 0.3)),
+            ]
+        };
+        assert_eq!(judge(turned(0.6)), []);
+        assert_eq!(judge(turned(0.5)).len(), 1);
+        // All of its copper is right of its position.
+        let wedge = PadShape::Custom {
+            vertices: vec![
+                Vec2::new(0.0, -0.5),
+                Vec2::new(4.0, -0.5),
+                Vec2::new(4.0, 0.5),
+                Vec2::new(0.0, 0.5),
+            ],
+        };
+        let beside = |x: f64| {
+            vec![
+                pad("1", 0.0, 0.0, 0.0, wedge.clone()),
+                pad("2", x, 0.0, 0.0, rect(1.0, 1.0)),
+            ]
+        };
+        assert_eq!(judge(beside(-1.0)), []);
+        assert!(judge(beside(2.0))[0].message.contains("touch"));
     }
 
     #[test]
@@ -622,10 +895,52 @@ mod tests {
             ),
             ("SOIC-8-N7_3.9x4.9mm_P1.27mm", 8, "package drawing"),
             ("Something_Odd", 7, "placeholders"),
+            ("LED_0201_0603Metric", 2, "package drawing"),
+            (
+                "LED_1206_3216Metric_ReverseMount_Hole1.8x2.4mm",
+                2,
+                "drawing",
+            ),
+            ("L_1206_3216Metric", 2, "package drawing"),
+            ("Fuse_0805_2012Metric", 2, "package drawing"),
+            ("D_0603_1608Metric", 2, "package drawing"),
+            (
+                "WDFN-8-1EP_2x2.2mm_P0.5mm_EP0.80x0.54",
+                9,
+                "package drawing",
+            ),
+            ("USON-10_2.5x1.0mm_P0.5mm", 10, "package drawing"),
+            ("WSON-12-1EP_3x2mm_P0.5mm_EP1x2.65", 13, "package drawing"),
+            ("WSON-10-1EP_4x3mm_P0.5mm_EP2.2x2mm", 11, "package drawing"),
+            ("VSON-8_3.3x3.3mm_P0.65mm_NexFET", 8, "package drawing"),
+            ("CP_Radial_D10.0mm_P5.00mm_P7.50mm", 2, "package drawing"),
+            ("CP_Elec_6.3x5.4_Nichicon", 2, "package drawing"),
+            (
+                "Molex_Micro-Fit_3.0_43045-0615_2x03_P3.00mm_Vertical",
+                6,
+                "surface-mounted",
+            ),
+            (
+                "Molex_Micro-Fit_3.0_43045-0612_2x03_P3.00mm_Horizontal",
+                6,
+                "package drawing",
+            ),
+            (
+                "Molex_Micro-Fit_3.0_43045-0612_2x02_P3.00mm_Vertical",
+                4,
+                "package drawing",
+            ),
         ] {
             let found = faults(name, pads(name, pins));
             assert_eq!(found.len(), 1, "{name}");
             assert!(found[0].blocks, "{name}");
+            let (kind, start) = match says {
+                "surface-mounted" => (FaultKind::Wrong, "wrong pads: "),
+                _ => (FaultKind::Unchecked, "not checked yet: "),
+            };
+            assert_eq!(found[0].kind, kind, "{name}");
+            let after = found[0].message.split_once("): ").unwrap().1;
+            assert!(after.starts_with(start), "{}", found[0].message);
             assert!(found[0].message.contains(says), "{}", found[0].message);
             assert!(found[0].message.contains("place_components"));
         }
@@ -645,6 +960,7 @@ mod tests {
         let found = faults(name, small.clone());
         assert_eq!(found.len(), 1);
         assert!(!found[0].blocks, "{found:?}");
+        assert_eq!(found[0].kind, FaultKind::Note);
         small.pop();
         assert!(faults(name, small)[0].blocks);
     }
@@ -671,6 +987,7 @@ mod tests {
         assert_eq!(found[0].ref_, "U1, U2, U3");
         let json = serde_json::to_value(&found[0]).unwrap();
         assert_eq!(json["ref"], "U1, U2, U3");
+        assert_eq!(json["kind"], "unchecked");
         for f in &mut pcb.footprints {
             f.properties.insert("padSource".into(), "inline".into());
         }
