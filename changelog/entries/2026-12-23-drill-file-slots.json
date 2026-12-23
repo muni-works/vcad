@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-23-drill-file-slots",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Drill files keep slots",
+  "summary": "vcad's own drill files wrote every slot as one round hole in its middle. Slots now have their full length and direction, and a hole that can't be drilled stops the export.",
+  "features": ["ecad", "drill", "fabrication"],
+  "mcpTools": ["export_gerber", "fab_prep"]
+}
