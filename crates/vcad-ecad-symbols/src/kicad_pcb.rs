@@ -1247,7 +1247,20 @@ fn parse_pad(node: &SExpr<'_>, ctx: &Ctx<'_>, fp_name: &str) -> Option<Pad> {
         _ => (1.0, 1.0),
     };
 
+    let hole = node.find("drill").and_then(|d| {
+        d.children()?
+            .iter()
+            .filter_map(SExpr::as_f64)
+            .reduce(f64::min)
+    });
+    let polygon = (shape_str == "custom")
+        .then(|| crate::kicad_custom_pad::single_polygon(node, (sw, sh), hole))
+        .flatten();
+
     let shape = match shape_str {
+        "custom" if polygon.is_some() => PadShape::Custom {
+            vertices: polygon.unwrap_or_default(),
+        },
         "circle" => PadShape::Circle { diameter: sw },
         "oval" => PadShape::Oval {
             width: sw,

@@ -1073,7 +1073,25 @@ fn write_pad(e: &mut Emitter, pad: &Pad, fp: &Footprint, nets: &NetTable) {
         PadType::THT => "thru_hole",
         PadType::NPTH => "np_thru_hole",
     };
-    let (shape_str, w, h, rratio) = pad_shape_fields(&pad.shape);
+    let (mut shape_str, mut w, mut h, rratio) = pad_shape_fields(&pad.shape);
+    let mut position = pad.position;
+    // A polygon is drawn around the anchor, which may have to leave the pad's
+    // position to lie on the copper.
+    let mut polygon: Option<Vec<Vec2>> = None;
+    if let PadShape::Custom { vertices } = &pad.shape {
+        let hole = pad.drill.as_ref().map(|d| match d.oval_height {
+            Some(other) if d.oval => d.diameter.min(other),
+            _ => d.diameter,
+        });
+        if let Some((at, size)) = crate::kicad_custom_pad::anchor(vertices, hole) {
+            let (sin, cos) = pad.rotation.to_radians().sin_cos();
+            position.x += at.x * cos - at.y * sin;
+            position.y += at.x * sin + at.y * cos;
+            (shape_str, w, h) = ("custom", size, size);
+            let moved = |v: &Vec2| Vec2::new(v.x - at.x, v.y - at.y);
+            polygon = Some(vertices.iter().map(moved).collect());
+        }
+    }
 
     e.line(
         2,
@@ -1087,12 +1105,12 @@ fn write_pad(e: &mut Emitter, pad: &Pad, fp: &Footprint, nets: &NetTable) {
     let at = if abs_rot != 0.0 {
         format!(
             "(at {} {} {})",
-            num(pad.position.x),
-            num(pad.position.y),
+            num(position.x),
+            num(position.y),
             num(abs_rot)
         )
     } else {
-        format!("(at {} {})", num(pad.position.x), num(pad.position.y))
+        format!("(at {} {})", num(position.x), num(position.y))
     };
     e.line(3, &at);
     e.line(3, &format!("(size {} {})", num(w), num(h)));
@@ -1110,6 +1128,19 @@ fn write_pad(e: &mut Emitter, pad: &Pad, fp: &Footprint, nets: &NetTable) {
 
     if let PadShape::RoundRect { .. } = pad.shape {
         e.line(3, &format!("(roundrect_rratio {})", num(rratio)));
+    }
+    if let Some(polygon) = &polygon {
+        e.line(3, "(options");
+        e.line(4, "(clearance outline)");
+        e.line(4, "(anchor circle)");
+        e.line(3, ")");
+        e.line(3, "(primitives");
+        e.line(4, "(gr_poly");
+        write_pts(e, 5, polygon);
+        e.line(5, "(width 0)");
+        e.line(5, "(fill yes)");
+        e.line(4, ")");
+        e.line(3, ")");
     }
 
     if let Some(n) = &pad.net {
@@ -1134,8 +1165,7 @@ fn pad_shape_fields(shape: &PadShape) -> (&'static str, f64, f64, f64) {
             corner_ratio,
         } => ("roundrect", *width, *height, *corner_ratio),
         PadShape::Custom { vertices } => {
-            // Approximate a custom polygon by its axis-aligned bounding box —
-            // valid and visible; full primitive export is not yet supported.
+            // Only for a polygon without area; `write_pad` draws the others.
             let (mut minx, mut miny, mut maxx, mut maxy) = (
                 f64::INFINITY,
                 f64::INFINITY,
