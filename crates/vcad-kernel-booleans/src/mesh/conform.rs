@@ -70,8 +70,9 @@ const IMPROVE_SWEEPS: usize = 6;
 
 /// Intersection points one input triangle may carry before the arrangement
 /// is declined: the retriangulation's edge lookups are linear scans, fine
-/// for the handful of points a crossed facet gets and quadratic beyond.
-const MAX_POINTS_PER_TRIANGLE: usize = 2048;
+/// for the handful of points a crossed facet gets and quadratic beyond. A
+/// long seam across one flat face reaches about 2600, which takes 0.1 s.
+const MAX_POINTS_PER_TRIANGLE: usize = 4096;
 
 /// The nudge applied to operand B, as a fraction of the operands' joint
 /// bounding-box diagonal (capped at a tenth of [`MIN_EDGE`]): 3 nm on a
@@ -941,6 +942,45 @@ pub fn conforming_csg(
             None,
         );
     }
+    arrange(&original, first_b, [&tris_a, &tris_b], op, nudge).or_else(|| {
+        // A flat face fanned across corners in a row holds triangles without
+        // any height, some of them turned over by rounding. The cut doubles
+        // back on itself there and the facet it crosses can't be re-cut.
+        // Flip their long edges, as is done for every export, and try again.
+        let (a, b) = (
+            without_slivers(&original, &tris_a),
+            without_slivers(&original, &tris_b),
+        );
+        if a == tris_a && b == tris_b {
+            return None;
+        }
+        arrange(&original, first_b, [&a, &b], op, nudge)
+    })
+}
+
+/// `tris` with the long edges of flat, coplanar slivers flipped.
+fn without_slivers(positions: &[[f32; 3]], tris: &[Tri]) -> Vec<Tri> {
+    let mut mesh = TriangleMesh::new();
+    mesh.vertices = positions.as_flattened().to_vec();
+    mesh.indices = tris.as_flattened().to_vec();
+    vcad_kernel_tessellate::flip_coplanar_slivers(&mut mesh);
+    let flipped = mesh.indices.as_chunks::<3>().0.to_vec();
+    if oriented_closed(&flipped) {
+        flipped
+    } else {
+        tris.to_vec()
+    }
+}
+
+/// [`conforming_csg`] on interned operands: B's vertices start at `first_b`
+/// and are moved by `nudge`.
+fn arrange(
+    original: &[[f32; 3]],
+    first_b: usize,
+    tris: [&[Tri]; 2],
+    op: BooleanOp,
+    nudge: Vec3,
+) -> Option<TriangleMesh> {
     let pos: Vec<Point3> = original
         .iter()
         .enumerate()
@@ -958,7 +998,7 @@ pub fn conforming_csg(
     let mut arr = Arrangement {
         param: vec![f64::NAN; pos.len()],
         pos,
-        tris: [tris_a, tris_b],
+        tris: tris.map(<[Tri]>::to_vec),
         edge_pts: [HashMap::new(), HashMap::new()],
         cons: [HashMap::new(), HashMap::new()],
         pierce: HashMap::new(),
@@ -986,7 +1026,13 @@ pub fn conforming_csg(
 
     // Ray parity against the operands as given: a point of A is inside the
     // nudged B exactly when, moved back by the nudge, it is inside B.
-    let (index_a, index_b) = (MeshRayIndex::new(mesh_a), MeshRayIndex::new(mesh_b));
+    let [mesh_a, mesh_b] = tris.map(|t| {
+        let mut mesh = TriangleMesh::new();
+        mesh.vertices = original.as_flattened().to_vec();
+        mesh.indices = t.as_flattened().to_vec();
+        mesh
+    });
+    let (index_a, index_b) = (MeshRayIndex::new(&mesh_a), MeshRayIndex::new(&mesh_b));
     let class_a = note(
         "A's re-cut surface is not manifold",
         classify_patches(&arr.pos, &sub[0], &barrier, &index_b, -nudge),
@@ -1202,6 +1248,70 @@ mod tests {
         let int = conforming_csg(&a, &b, BooleanOp::Intersection).expect("intersection");
         assert!(closed(&int));
         assert!((volume(&int) - 500.0).abs() < 1e-3, "{}", volume(&int));
+    }
+
+    /// Upright prism over `outline`, its flat faces fanned from the first corner.
+    fn fanned_prism(outline: &[(f64, f64)], from: f64, to: f64) -> TriangleMesh {
+        let n = outline.len() as u32;
+        let mut mesh = TriangleMesh::new();
+        for z in [from, to] {
+            for &(x, y) in outline {
+                mesh.vertices.extend([x, y, z].map(|c| c as f32));
+            }
+        }
+        for i in 0..n {
+            let j = (i + 1) % n;
+            mesh.indices.extend([i, j, n + j, i, n + j, n + i]);
+        }
+        for i in 1..n - 1 {
+            mesh.indices.extend([0, i + 1, i, n, n + i, n + i + 1]);
+        }
+        mesh
+    }
+
+    /// A slab with several corners of its flat faces in a row, turned by
+    /// `degrees` so that rounding pulls the row out of line.
+    fn fanned_slab(degrees: f64) -> TriangleMesh {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let row = [-20.0, -11.3, -6.1, -1.7, 2.9, 7.7, 13.1, 20.0];
+        let mut outline: Vec<(f64, f64)> = row.iter().map(|&x| (x, -4.0)).collect();
+        outline.extend([(20.0, 4.0), (-20.0, 4.0)]);
+        for (x, y) in &mut outline {
+            (*x, *y) = (*x * cos - *y * sin, *x * sin + *y * cos);
+        }
+        fanned_prism(&outline, -3.0, 3.0)
+    }
+
+    #[test]
+    fn a_face_fanned_across_corners_in_a_row_is_cut() {
+        let ball = tessellate_brep(&make_sphere(10.0, 32), 32);
+        let mut declined = Vec::new();
+        for i in 0..36 {
+            let slab = fanned_slab(1.3 + 10.0 * f64::from(i));
+            assert!(closed(&slab));
+            for (a, b) in [(&ball, &slab), (&slab, &ball)] {
+                match conforming_csg(a, b, BooleanOp::Difference) {
+                    Some(m) if closed(&m) => {}
+                    _ => declined.push(i),
+                }
+            }
+        }
+        assert!(declined.is_empty(), "{declined:?}");
+    }
+
+    #[test]
+    fn a_long_outline_across_one_facet_is_cut() {
+        let block = tessellate_brep(&make_cube(100.0, 100.0, 10.0), 32);
+        // 800 of its walls cross each of the two triangles of a face.
+        let outline: Vec<(f64, f64)> = (0..1600)
+            .map(|i| (f64::from(i) * std::f64::consts::TAU / 1600.0).sin_cos())
+            .map(|(sin, cos)| (50.0 + 40.0 * cos, 50.0 + 40.0 * sin))
+            .collect();
+        let bore = fanned_prism(&outline, -5.0, 15.0);
+        let dif = conforming_csg(&block, &bore, BooleanOp::Difference).expect("difference");
+        assert!(closed(&dif));
+        let left = 1e5 - std::f64::consts::PI * 40.0 * 40.0 * 10.0;
+        assert!((volume(&dif) - left).abs() < 1.0, "{}", volume(&dif));
     }
 
     #[test]
