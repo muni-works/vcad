@@ -546,6 +546,17 @@ impl Default for TessellationParams {
     }
 }
 
+/// How a narrow strip of a cylinder wall is triangulated when a fan from its
+/// middle would fold over (the strip above or below a cross hole).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoldedStrips {
+    /// The fan as it is. Booleans cut with these triangles and judge their
+    /// results by them, so changing them changes which cuts succeed.
+    Keep,
+    /// Triangles that cover the strip once. For a finished part only.
+    Unfold,
+}
+
 const ADAPTIVE_SEG_FLOOR: u32 = 3;
 const ADAPTIVE_SEG_CEIL: u32 = 256;
 
@@ -2504,7 +2515,9 @@ fn tessellate_face(
         SurfaceKind::Plane => {
             tessellate_planar_face_with_geom(topo, geom, face_id, params, reversed)
         }
-        SurfaceKind::Cylinder => tessellate_cylindrical_face(topo, geom, face_id, params, reversed),
+        SurfaceKind::Cylinder => {
+            tessellate_cylindrical_face(topo, geom, face_id, params, reversed, FoldedStrips::Keep)
+        }
         SurfaceKind::Sphere => tessellate_spherical_face(topo, geom, face_id, params, reversed),
         SurfaceKind::Cone => tessellate_conical_face(topo, geom, face_id, params, reversed),
         SurfaceKind::Bilinear => tessellate_bilinear_face(topo, geom, face_id, params, reversed),
@@ -4294,6 +4307,7 @@ fn tessellate_cylindrical_face(
     face_id: FaceId,
     params: &TessellationParams,
     reversed: bool,
+    strips: FoldedStrips,
 ) -> TriangleMesh {
     let face = &topo.faces[face_id];
     let surface = &geom.surfaces[face.surface_index];
@@ -4351,8 +4365,15 @@ fn tessellate_cylindrical_face(
         // 0.01 rad dedup, which then mistakes them for a FULL cylinder and
         // paints a 2π band. Any small-angular-span loop is near-planar —
         // fan-triangulate it verbatim instead.
-        if let Some(mesh) = tessellate_small_arc_fan(cyl, &verts, reversed) {
-            return mesh;
+        match tessellate_small_arc_fan(cyl, &verts, reversed, strips) {
+            Some(SmallArc::Flat(mesh)) => return mesh,
+            // An outline that crosses itself: the trimmed path is the only
+            // one left that doesn't fold.
+            Some(SmallArc::Folded(mesh)) => {
+                return tessellate_revolved_trimmed(topo, geom, face_id, params, reversed)
+                    .unwrap_or(mesh);
+            }
+            None => {}
         }
     }
     if let Some(mesh) = tessellate_revolved_trimmed(topo, geom, face_id, params, reversed) {
@@ -4727,17 +4748,31 @@ fn tessellate_cylindrical_face(
     mesh
 }
 
+/// What [`tessellate_small_arc_fan`] made of a narrow strip.
+enum SmallArc {
+    /// Usable as it is.
+    Flat(TriangleMesh),
+    /// The fan folds over and the outline could not be triangulated instead.
+    /// Never returned for [`FoldedStrips::Keep`].
+    Folded(TriangleMesh),
+}
+
 /// Fan-triangulate a cylinder face whose loop spans a tiny angular arc
 /// (boolean sliver leftovers). Over such a span the surface deviates from
 /// a plane by less than the chord sagitta at the span, so using the loop
 /// polygon verbatim is exact to well below tessellation tolerance — and
 /// avoids the grid path's full-cylinder misdetection when all vertex
 /// angles dedup into one bucket. Returns `None` for spans above ~11°.
+///
+/// An outline that can't be seen whole from its middle gives a fan with
+/// triangles of both windings. Their areas still sum to the outline's, but
+/// the mesh overlaps itself. `strips` says what to do then.
 fn tessellate_small_arc_fan(
     cyl: &vcad_kernel_geom::CylinderSurface,
     verts: &[Point3],
     reversed: bool,
-) -> Option<TriangleMesh> {
+    strips: FoldedStrips,
+) -> Option<SmallArc> {
     if verts.len() < 3 {
         return None;
     }
@@ -4809,6 +4844,30 @@ fn tessellate_small_arc_fan(
         mesh.indices.extend_from_slice(&[0, 1 + i, 1 + (i + 1) % n]);
     }
 
+    if strips == FoldedStrips::Unfold && fan_folds_over(&poly, &centroid, radial_normal(&centroid))
+    {
+        // Unrolled: arc length across, height up.
+        let u0 = angle_of(&poly[0]);
+        let uv: Vec<(f64, f64)> = poly
+            .iter()
+            .map(|p| {
+                let du = (angle_of(p) - u0 + PI).rem_euclid(2.0 * PI) - PI;
+                (du * cyl.radius, (*p - cyl.center).dot(axis))
+            })
+            .collect();
+        let Some(mut tris) = triangulate_outline_verbatim(&uv) else {
+            orient_strip_outward(&mut mesh, &radial_normal, reversed);
+            return Some(SmallArc::Folded(mesh));
+        };
+        shorten_across(&mut tris, &uv);
+        // The middle point is not part of the outline.
+        mesh.vertices.drain(..3);
+        mesh.normals.drain(..3);
+        mesh.indices = tris.into_iter().flatten().collect();
+        orient_strip_outward(&mut mesh, &radial_normal, reversed);
+        return Some(SmallArc::Flat(mesh));
+    }
+
     // Match triangle winding to the (possibly reversed) outward radial.
     for t in mesh.indices.clone().chunks(3) {
         let p = |i: u32| {
@@ -4835,7 +4894,86 @@ fn tessellate_small_arc_fan(
         }
         break;
     }
-    Some(mesh)
+    Some(SmallArc::Flat(mesh))
+}
+
+/// Whether a fan from `middle` over `outline` has triangles of both windings,
+/// seen along `outward`.
+fn fan_folds_over(outline: &[Point3], middle: &Point3, outward: Vec3) -> bool {
+    let (mut ccw, mut cw) = (0.0f64, 0.0f64);
+    for (i, p) in outline.iter().enumerate() {
+        let q = &outline[(i + 1) % outline.len()];
+        let area = (*p - *middle).cross(*q - *middle).dot(outward);
+        if area > 0.0 {
+            ccw += area;
+        } else {
+            cw -= area;
+        }
+    }
+    // Rounding-level areas of the other sign are collinear runs, not folds.
+    ccw.min(cw) > 1e-9 * ccw.max(cw)
+}
+
+/// Triangulate an outline using all of its points and no others. `None` when
+/// the triangles do not cover it exactly once (an outline crossing itself).
+fn triangulate_outline_verbatim(uv: &[(f64, f64)]) -> Option<Vec<[u32; 3]>> {
+    let mut tris = triangulate_polygon_2d(uv, &[])?;
+    reinsert_dropped_boundary(&mut tris, uv, &[uv.len()]);
+    let covered: f64 = tris
+        .iter()
+        .map(|t| polygon_area_2d(&t.map(|i| uv[i as usize])).abs())
+        .sum();
+    let area = polygon_area_2d(uv).abs();
+    ((covered - area).abs() <= 1e-9 * area).then_some(tris)
+}
+
+/// Flip inner edges that run further across the strip than they need to.
+///
+/// A straight edge cuts below the round wall by the square of its reach
+/// across (`uv.0`), and not at all along the axis. The outline's own points
+/// are fixed by the neighbor faces, so which of them get joined is the only
+/// freedom there is.
+fn shorten_across(tris: &mut [[u32; 3]], uv: &[(f64, f64)]) {
+    let area = |t: [u32; 3]| {
+        let [a, b, c] = t.map(|i| uv[i as usize]);
+        ((b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1)) / 2.0
+    };
+    let across = |a: u32, b: u32| (uv[a as usize].0 - uv[b as usize].0).abs();
+    let total: f64 = tris.iter().map(|&t| area(t).abs()).sum();
+    // Neither new triangle may be a sliver or wound the other way.
+    let least = 1e-9 * total;
+    // Every flip shortens the sum of all reaches, so this ends by itself;
+    // the bound only keeps a rounding tie from going round for ever.
+    for _ in 0..tris.len() {
+        let mut flipped = false;
+        for i in 0..tris.len() {
+            for j in i + 1..tris.len() {
+                let (s, t) = (tris[i], tris[j]);
+                // Edge a→b of one triangle is b→a in the other.
+                let Some((a, b, c, d)) = (0..3).find_map(|k| {
+                    let (a, b, c) = (s[k], s[(k + 1) % 3], s[(k + 2) % 3]);
+                    (0..3)
+                        .find(|&m| t[m] == b && t[(m + 1) % 3] == a)
+                        .map(|m| (a, b, c, t[(m + 2) % 3]))
+                }) else {
+                    continue;
+                };
+                if across(c, d) >= across(a, b) * (1.0 - 1e-9) {
+                    continue;
+                }
+                let (p, q) = ([a, d, c], [d, b, c]);
+                let sign = area(s).signum();
+                if area(p) * sign <= least || area(q) * sign <= least {
+                    continue;
+                }
+                (tris[i], tris[j]) = (p, q);
+                flipped = true;
+            }
+        }
+        if !flipped {
+            break;
+        }
+    }
 }
 
 /// Orient a cylinder strip so triangle normals agree with the (possibly
@@ -8945,6 +9083,7 @@ pub fn tessellate(brep: &BRepSolid, segments: u32) -> TriangleMesh {
                     face_id,
                     &params,
                     reversed,
+                    FoldedStrips::Keep,
                 );
                 mesh.merge(&face_mesh);
 
@@ -9024,7 +9163,9 @@ pub fn tessellate(brep: &BRepSolid, segments: u32) -> TriangleMesh {
 /// Tessellate a B-rep solid with special handling for cap faces that
 /// have degenerate (single-vertex) loops.
 ///
-/// This is the primary tessellation function used by the facade crate.
+/// This is what booleans cut with and judge their results by. A part that is
+/// about to be exported, shown or measured goes through
+/// [`tessellate_finished_brep`] instead.
 pub fn tessellate_brep(brep: &BRepSolid, segments: u32) -> TriangleMesh {
     tessellate_brep_with(brep, TessellationParams::from_segments(segments))
 }
@@ -9032,6 +9173,22 @@ pub fn tessellate_brep(brep: &BRepSolid, segments: u32) -> TriangleMesh {
 /// [`tessellate_brep`] with explicit parameters — e.g. a chord tolerance, so
 /// a large cylinder isn't drawn as a visible 32-gon.
 pub fn tessellate_brep_with(brep: &BRepSolid, params: TessellationParams) -> TriangleMesh {
+    tessellate_brep_strips(brep, params, FoldedStrips::Keep)
+}
+
+/// [`tessellate_brep_with`] for a finished part: the strip of wall above or
+/// below a cross hole doesn't fold over itself. Everything else gets the same
+/// triangles. Not for the operands or the checks of a boolean: those have to
+/// keep seeing the triangles their decisions were tuned on.
+pub fn tessellate_finished_brep(brep: &BRepSolid, params: TessellationParams) -> TriangleMesh {
+    tessellate_brep_strips(brep, params, FoldedStrips::Unfold)
+}
+
+fn tessellate_brep_strips(
+    brep: &BRepSolid,
+    params: TessellationParams,
+    strips: FoldedStrips,
+) -> TriangleMesh {
     // A tolerance is resolved to ONE count for the whole solid. Per-face
     // counts left cracks: a cylinder's wall went dense while its disc caps
     // kept the base count, and a cone's small cap disagreed with its rim
@@ -9111,6 +9268,7 @@ pub fn tessellate_brep_with(brep: &BRepSolid, params: TessellationParams) -> Tri
                     face_id,
                     &params,
                     reversed,
+                    strips,
                 );
                 mesh.merge(&face_mesh);
             }
@@ -9757,6 +9915,94 @@ mod tests {
                 "vertex {v} normal not unit: {n:?}"
             );
         }
+    }
+
+    /// The strip of a wall (radius 30) above a cross hole: straight top and
+    /// sides, and a bottom that follows the hole's rim up into the strip.
+    fn strip_above_a_hole() -> (vcad_kernel_geom::CylinderSurface, Vec<Point3>) {
+        let cyl = vcad_kernel_geom::CylinderSurface::new(30.0);
+        let at = |s: f64, z: f64| {
+            let u = s / 30.0;
+            Point3::new(30.0 * u.cos(), 30.0 * u.sin(), z)
+        };
+        let mut outline = vec![at(2.0, 6.0), at(2.0, 9.0), at(-2.0, 9.0), at(-2.0, 6.0)];
+        for k in 0..=12 {
+            let a = PI - PI * k as f64 / 12.0;
+            outline.push(at(1.6 * a.cos(), 6.0 + 2.8 * a.sin()));
+        }
+        (cyl, outline)
+    }
+
+    /// Areas facing out of and into the wall.
+    fn strip_areas(mesh: &TriangleMesh) -> (f64, f64) {
+        let p = |i: u32| {
+            let k = i as usize * 3;
+            Point3::new(
+                mesh.vertices[k] as f64,
+                mesh.vertices[k + 1] as f64,
+                mesh.vertices[k + 2] as f64,
+            )
+        };
+        let (mut out, mut inward) = (0.0, 0.0);
+        for t in mesh.indices.chunks(3) {
+            let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+            let m = Vec3::new(a.x + b.x + c.x, a.y + b.y + c.y, 0.0).normalize();
+            let area = (b - a).cross(c - a).dot(m) / 2.0;
+            if area > 0.0 {
+                out += area;
+            } else {
+                inward -= area;
+            }
+        }
+        (out, inward)
+    }
+
+    fn strip_mesh(strips: FoldedStrips, reversed: bool) -> TriangleMesh {
+        let (cyl, outline) = strip_above_a_hole();
+        match tessellate_small_arc_fan(&cyl, &outline, reversed, strips) {
+            Some(SmallArc::Flat(mesh)) => mesh,
+            Some(SmallArc::Folded(_)) => panic!("the outline doesn't cross itself"),
+            None => panic!("not taken for a narrow strip"),
+        }
+    }
+
+    #[test]
+    fn a_finished_strip_does_not_fold_over() {
+        let (out, inward) = strip_areas(&strip_mesh(FoldedStrips::Keep, false));
+        assert!(
+            out.min(inward) > 0.1,
+            "the fan no longer folds: {out} {inward}"
+        );
+
+        let (_, outline) = strip_above_a_hole();
+        let mesh = strip_mesh(FoldedStrips::Unfold, false);
+        // The outline's own points and no others: that is what welds.
+        assert_eq!(mesh.vertices.len(), outline.len() * 3);
+        assert_eq!(mesh.normals.len(), mesh.vertices.len());
+        assert_eq!(mesh.indices.len() / 3, outline.len() - 2);
+        let (out, inward) = strip_areas(&mesh);
+        assert!(inward < 1e-6, "{inward} mm² face into the wall");
+        // 4 x 3, less the half ellipse as the 12 chords have it.
+        let half = 1.6 * 2.8 * 6.0 * (PI / 12.0).sin();
+        assert!((out - (12.0 - half)).abs() < 0.02, "{out} mm²");
+
+        let (out, inward) = strip_areas(&strip_mesh(FoldedStrips::Unfold, true));
+        assert!(out < 1e-6 && inward > 1.0, "reversed: {out} {inward}");
+    }
+
+    /// Both ways of cutting this strip up cover it; one of them bridges the
+    /// round wall, the other runs along it.
+    #[test]
+    fn inner_edges_run_along_the_axis_where_they_can() {
+        let uv = [(0.0, 0.0), (1.0, 5.0), (0.0, 6.0), (-1.0, 1.0)];
+        let mut tris = [[0, 1, 3], [1, 2, 3]];
+        shorten_across(&mut tris, &uv);
+        for t in &tris {
+            assert!(t.contains(&0) && t.contains(&2), "{tris:?}");
+        }
+        let before = tris;
+        shorten_across(&mut tris, &uv);
+        assert_eq!(tris, before);
     }
 
     #[test]

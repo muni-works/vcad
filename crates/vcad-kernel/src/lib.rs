@@ -99,7 +99,9 @@ pub use vcad_kernel_booleans::{BooleanError, BooleanOp, BooleanReport, DegradeRe
 use vcad_kernel_math::{Point3, Transform, Vec3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_step::StepError;
-use vcad_kernel_tessellate::{mesh_clearance, tessellate_brep, TriangleMesh};
+use vcad_kernel_tessellate::{
+    mesh_clearance, tessellate_brep, tessellate_finished_brep, TessellationParams, TriangleMesh,
+};
 
 pub use vcad_kernel_tessellate::ClearanceResult;
 pub use vcad_kernel_tessellate::{compute_mesh_properties, MeshBBox, MeshProperties};
@@ -471,7 +473,7 @@ impl Solid {
     pub fn hull(solids: &[&Solid], points: &[f64]) -> Option<Self> {
         let mut cloud: Vec<[f64; 3]> = points.as_chunks::<3>().0.to_vec();
         for s in solids {
-            let mesh = s.to_mesh(s.segments);
+            let mesh = s.operand_mesh(s.segments);
             cloud.extend(
                 mesh.vertices
                     .as_chunks::<3>()
@@ -796,8 +798,8 @@ impl Solid {
                 match op {
                     BooleanOp::Union => {
                         let segments = resolve_segments(self.segments.max(other.segments));
-                        let mut combined = self.to_mesh(segments);
-                        combined.merge(&other.to_mesh(segments));
+                        let mut combined = self.operand_mesh(segments);
+                        combined.merge(&other.operand_mesh(segments));
                         Solid {
                             names: None,
                             provenance,
@@ -891,8 +893,8 @@ impl Solid {
             // For mesh-only solids, tessellate BRep first then combine meshes
             _ => {
                 let segments = resolve_segments(self.segments.max(other.segments));
-                let mesh_a = self.to_mesh(segments);
-                let mesh_b = other.to_mesh(segments);
+                let mesh_a = self.operand_mesh(segments);
+                let mesh_b = other.operand_mesh(segments);
                 // For mesh-only cases, just concatenate meshes.
                 // This is a Phase 1 limitation — proper mesh CSG comes in Phase 2.
                 let mut combined = mesh_a;
@@ -2074,7 +2076,10 @@ impl Solid {
         match &self.repr {
             SolidRepr::Empty => TriangleMesh::new(),
             SolidRepr::BRep(brep) => {
-                let mut mesh = tessellate_brep(brep.as_ref(), segments);
+                let mut mesh = tessellate_finished_brep(
+                    brep.as_ref(),
+                    TessellationParams::from_segments(segments),
+                );
                 // Export boundary: consumers of this mesh slice, print and
                 // ray-trace it, so close what the splitters left open —
                 // and keep repaired vertices on their analytic carriers.
@@ -2085,6 +2090,21 @@ impl Solid {
         }
     }
 
+    /// The mesh of a solid that is about to become part of another one. Same as
+    /// [`Solid::to_mesh`], but with the triangles booleans cut with
+    /// ([`tessellate_brep`]), so building a part doesn't depend on how a
+    /// finished one is drawn.
+    pub(crate) fn operand_mesh(&self, segments: u32) -> TriangleMesh {
+        match &self.repr {
+            SolidRepr::BRep(brep) => {
+                let mut mesh = tessellate_brep(brep.as_ref(), segments);
+                vcad_kernel_booleans::repair_export_mesh(brep.as_ref(), &mut mesh);
+                mesh
+            }
+            _ => self.to_mesh(segments),
+        }
+    }
+
     /// [`Solid::to_mesh`] with a chord (sag) tolerance in mm: curved faces
     /// get at least `segments` per circle, more where the chord would
     /// otherwise stray further than `chord_tol` from the true surface. For
@@ -2092,10 +2112,9 @@ impl Solid {
     pub fn to_mesh_with_chord(&self, segments: u32, chord_tol: f64) -> TriangleMesh {
         match &self.repr {
             SolidRepr::BRep(brep) => {
-                let mut params =
-                    vcad_kernel_tessellate::TessellationParams::from_segments(segments);
+                let mut params = TessellationParams::from_segments(segments);
                 params.chord_tolerance = Some(chord_tol);
-                let mut mesh = vcad_kernel_tessellate::tessellate_brep_with(brep.as_ref(), params);
+                let mut mesh = tessellate_finished_brep(brep.as_ref(), params);
                 vcad_kernel_booleans::repair_export_mesh(brep.as_ref(), &mut mesh);
                 thin_to_display_tolerance(&mut mesh, segments, chord_tol);
                 mesh
@@ -2112,12 +2131,11 @@ impl Solid {
     pub fn to_preview_mesh(&self, segments: u32, chord_tol: f64) -> TriangleMesh {
         match &self.repr {
             SolidRepr::BRep(brep) => {
-                let mut params =
-                    vcad_kernel_tessellate::TessellationParams::from_segments(segments);
+                let mut params = TessellationParams::from_segments(segments);
                 if chord_tol > 0.0 {
                     params.chord_tolerance = Some(chord_tol);
                 }
-                let mut mesh = vcad_kernel_tessellate::tessellate_brep_with(brep.as_ref(), params);
+                let mut mesh = tessellate_finished_brep(brep.as_ref(), params);
                 thin_to_display_tolerance(&mut mesh, segments, chord_tol);
                 mesh
             }
