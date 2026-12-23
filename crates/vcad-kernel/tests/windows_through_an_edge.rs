@@ -226,3 +226,22 @@ fn outline_ends_on_the_true_rim() {
         assert_eq!(part.to_mesh(32).boundary_edges().len(), 0, "open edges");
     }
 }
+
+/// Two blocks on one plane, a few degrees apart, where a corner of one pokes
+/// 0.008 mm out of the other's side. The top and bottom of that corner are
+/// tiny, and were dropped while its sides were kept.
+#[test]
+fn corner_just_through_a_side() {
+    let turned = |angle: f64, x: f64, y: f64| {
+        Solid::cube(2.9, 2.345, 3.5)
+            .translate(-1.45, -1.173, 0.0)
+            .rotate(0.0, 0.0, angle)
+            .translate(x, y, -14.0)
+    };
+    let both = turned(303.0, 15.168, -23.357).union(&turned(299.0, 13.502, -24.358));
+    assert_eq!(both.to_mesh(32).boundary_edges().len(), 0, "open edges");
+    assert!(
+        edge_uses(&both).values().all(|&n| n == 2),
+        "edges not shared by two faces"
+    );
+}
