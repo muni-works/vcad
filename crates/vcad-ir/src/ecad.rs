@@ -1683,7 +1683,34 @@ impl Pcb {
                 nets[..nets.len().min(5)].join(", "),
             )));
         }
-        Ok(())
+        self.check_holes()
+    }
+
+    /// Does every pad that goes through the board have a hole? A file for KiCad
+    /// or a fab would silently miss the ones that don't, so every writer asks.
+    pub fn check_holes(&self) -> Result<(), NotForFab> {
+        let through = |p: &&Pad| matches!(p.pad_type, PadType::THT | PadType::NPTH);
+        let missing: Vec<String> = (self.footprints.iter())
+            .flat_map(|f| f.pads.iter().filter(through).map(move |p| (f, p)))
+            .filter(|(_, p)| p.drill.is_none())
+            .map(|(f, p)| match p.number.as_str() {
+                "" => format!("{} (a pad without a number)", f.reference),
+                n => format!("{} pad {n}", f.reference),
+            })
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let more = match missing.len() {
+            0..=5 => String::new(),
+            n => format!(" and {} more", n - 5),
+        };
+        Err(NotForFab(format!(
+            "holes are missing on this board: {}{more}. These pads go through the board but have \
+             no hole. The board was probably imported from KiCad with an older vcad, which lost \
+             slots: import the original KiCad file again",
+            missing[..missing.len().min(5)].join(", "),
+        )))
     }
 
     /// Copper layers of this board, front to back (the full stack when the

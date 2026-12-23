@@ -32,7 +32,11 @@ Always open the exported Gerbers in a viewer before submitting to a fab house. F
 
 Drill files specify the location, diameter, and type of every hole in the board -- via holes, through-hole component holes, and mounting holes. The format is Excellon (also called NC Drill), a simple text format that CNC drill machines read directly.
 
-vcad generates two drill files: one for plated holes (vias and through-hole pads that need copper plating inside the hole for electrical connectivity) and one for non-plated holes (mounting holes and mechanical features that should not have copper in the hole).
+vcad writes one drill file for all holes that go through the whole board, and one more for each kind of blind or buried via. Holes that should stay without copper (mounting holes and locating pegs) are in the same file as the plated ones, which is marked as plated. If it matters to your part, tell the fab which holes must not be plated.
+
+Slots, such as the ones for a USB-C connector's shell, are written as `G85` slots: one line with the tool as wide as the slot and the middle of the tool at both ends. KiCad writes them the same way by default. Some fabs want another format for plated slots, so check your fab's rules when the board has any.
+
+A pad that goes through the board but has no hole stops the export. Boards imported from KiCad with an older vcad can have such pads, because the import lost slots. Import the original KiCad file again to get them back.
 
 Each file lists the drill tools (T1, T2, etc.) with their diameters, followed by the XY coordinates of each hole for each tool. The fab house loads these files into the CNC drill and processes them sequentially.
 
