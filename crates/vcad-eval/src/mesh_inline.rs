@@ -27,12 +27,15 @@ pub fn stl_to_mesh(bytes: &[u8], scale: Option<&Vec3>) -> Result<(Vec<f64>, Vec<
         .flat_map(|v| [v[0] as f64 * s[0], v[1] as f64 * s[1], v[2] as f64 * s[2]])
         .collect();
     let n = stl.vertices.len();
-    let indices = stl
+    let mut indices: Vec<u32> = stl
         .faces
         .iter()
         .filter(|f| f.vertices.iter().all(|&i| i < n))
         .flat_map(|f| f.vertices.map(|i| i as u32))
         .collect();
+    if s[0] * s[1] * s[2] < 0.0 {
+        crate::placement::turn_triangles_over(&mut indices);
+    }
     Ok((positions, indices))
 }
 
@@ -110,6 +113,23 @@ mod tests {
             },
         );
         doc
+    }
+
+    /// A mirroring scale keeps the triangle facing up (+z).
+    #[test]
+    fn a_negative_scale_keeps_triangles_facing_out() {
+        for (x, y, z, up) in [
+            (1.0, 1.0, 1.0, 1.0),
+            (1.0, -1.0, 1.0, 1.0),
+            (-1.0, -1.0, 1.0, 1.0),
+            (-1.0, -1.0, -1.0, -1.0),
+        ] {
+            let (p, i) = stl_to_mesh(ASCII.as_bytes(), Some(&Vec3::new(x, y, z))).unwrap();
+            let at = |k: usize| &p[i[k] as usize * 3..][..2];
+            let (a, b, c) = (at(0), at(1), at(2));
+            let n = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            assert!(n * up > 0.0, "scale {x} {y} {z}: {n}");
+        }
     }
 
     #[test]

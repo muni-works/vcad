@@ -63,6 +63,17 @@ pub trait Surface: Send + Sync + std::fmt::Debug {
     /// Apply an affine transform to this surface, returning a new surface.
     fn transform(&self, t: &Transform) -> Box<dyn Surface>;
 
+    /// Apply a transform that mirrors, keeping the normal on the same side of
+    /// the material: the new normal is the mirror image of the old one.
+    ///
+    /// For the surfaces whose normal points away from an axis or a centre,
+    /// [`transform`](Self::transform) already does that. Where the normal is
+    /// `∂P/∂u × ∂P/∂v`, a mirror turns it over, so those surfaces also swap
+    /// the handedness of their parameters.
+    fn transform_mirrored(&self, t: &Transform) -> Box<dyn Surface> {
+        self.transform(t)
+    }
+
     /// Create an offset surface at the given signed distance.
     ///
     /// Positive distance offsets in the direction of the surface normal.
@@ -336,6 +347,12 @@ impl Surface for Plane {
         let new_x = t.apply_vec(self.x_dir.as_ref());
         let new_y = t.apply_vec(self.y_dir.as_ref());
         Box::new(Plane::new(new_origin, new_x, new_y))
+    }
+
+    fn transform_mirrored(&self, t: &Transform) -> Box<dyn Surface> {
+        let new_x = t.apply_vec(self.x_dir.as_ref());
+        let new_y = t.apply_vec(self.y_dir.as_ref());
+        Box::new(Plane::new(t.apply_point(&self.origin), new_x, -new_y))
     }
 
     fn offset(&self, distance: f64) -> Option<Box<dyn Surface>> {
@@ -1303,6 +1320,19 @@ impl Surface for BilinearSurface {
                 .corner_normals
                 .map(|normals| normals.map(|n| Dir3::new_normalize(t.apply_vec(&n.into_inner())))),
         })
+    }
+
+    fn transform_mirrored(&self, t: &Transform) -> Box<dyn Surface> {
+        BilinearSurface {
+            p00: self.p00,
+            p10: self.p01,
+            p01: self.p10,
+            p11: self.p11,
+            corner_normals: self
+                .corner_normals
+                .map(|[n00, n10, n01, n11]| [n00, n01, n10, n11]),
+        }
+        .transform(t)
     }
 }
 

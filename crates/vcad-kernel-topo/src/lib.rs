@@ -6,7 +6,7 @@
 //! topology of B-rep solids: vertices, edges, loops, faces, shells,
 //! and solids.
 
-use slotmap::{new_key_type, SlotMap};
+use slotmap::{new_key_type, SecondaryMap, SlotMap};
 use vcad_kernel_math::Point3;
 
 new_key_type! {
@@ -394,13 +394,79 @@ impl Topology {
     }
 
     /// Destination vertex of a half-edge, or `None` when neither `next` nor a
-    /// twin resolves it.
+    /// twin resolves it. A link to a half-edge that was removed counts as none.
     pub fn half_edge_dest_opt(&self, he: HalfEdgeId) -> Option<VertexId> {
-        if let Some(next) = self.half_edges[he].next {
-            return Some(self.half_edges[next].origin);
+        let he = self.half_edges.get(he)?;
+        let next = he.next.and_then(|h| self.half_edges.get(h));
+        let twin = || he.twin.and_then(|h| self.half_edges.get(h));
+        next.or_else(twin).map(|h| h.origin)
+    }
+
+    /// Walk every loop the other way round.
+    ///
+    /// A mirror image keeps the material on the same side of each surface but
+    /// turns every boundary from counter-clockwise to clockwise; this turns
+    /// them back. Which half-edges pair up, form an edge or belong to a loop
+    /// stays the same.
+    ///
+    /// Links to half-edges that were removed are not followed: a boolean can
+    /// replace a loop and leave its vertices naming the old one.
+    pub fn reverse_loops(&mut self) {
+        let dests: Vec<(HalfEdgeId, Option<VertexId>)> = self
+            .half_edges
+            .keys()
+            .map(|he| (he, self.half_edge_dest_opt(he)))
+            .collect();
+        for (he, dest) in dests {
+            let he = &mut self.half_edges[he];
+            std::mem::swap(&mut he.next, &mut he.prev);
+            if let Some(dest) = dest {
+                he.origin = dest;
+            }
         }
-        let twin = self.half_edges[he].twin?;
-        Some(self.half_edges[twin].origin)
+        // A loop starts at its old last corner, so it is the old one read
+        // backwards: a round wall that started with a whole rim still does. A
+        // loop without neighbours starts at its old first corner instead: it is
+        // a sampled circle, sampled again from there to meet the wall.
+        let mut has_neighbour: SecondaryMap<LoopId, ()> = SecondaryMap::new();
+        for (_id, he) in &self.half_edges {
+            if let (Some(lp), Some(_)) = (he.loop_id, he.twin) {
+                has_neighbour.insert(lp, ());
+            }
+        }
+        let next = |he: HalfEdgeId| {
+            let next = self.half_edges.get(he)?.next?;
+            self.half_edges.contains_key(next).then_some(next)
+        };
+        for (id, lp) in &mut self.loops {
+            let first = next(lp.half_edge);
+            let start = if has_neighbour.contains_key(id) {
+                first.and_then(next)
+            } else {
+                first
+            };
+            lp.half_edge = start.unwrap_or(lp.half_edge);
+        }
+        // A vertex names a half-edge that starts there. The one it named now
+        // ends there, so the next one along starts there. If either is gone,
+        // take any that starts there, best one on a loop.
+        let mut starts: SecondaryMap<VertexId, HalfEdgeId> = SecondaryMap::new();
+        for (id, he) in &self.half_edges {
+            if he.loop_id.is_some() || !starts.contains_key(he.origin) {
+                starts.insert(he.origin, id);
+            }
+        }
+        for (id, vertex) in &mut self.vertices {
+            let Some(named) = vertex.half_edge else {
+                continue;
+            };
+            let along = self
+                .half_edges
+                .get(named)
+                .and_then(|he| he.next.or(he.twin))
+                .filter(|&he| self.half_edges.contains_key(he));
+            vertex.half_edge = along.or_else(|| starts.get(id).copied());
+        }
     }
 
     /// Count half-edges in a loop.
@@ -477,6 +543,60 @@ mod tests {
         let v = topo.add_vertex(Point3::new(1.0, 2.0, 3.0));
         assert_eq!(topo.vertices[v].point, Point3::new(1.0, 2.0, 3.0));
         assert!(topo.vertices[v].half_edge.is_none());
+    }
+
+    /// Reversing skips links to half-edges that were removed.
+    #[test]
+    fn reversing_loops_ignores_removed_half_edges() {
+        let mut topo = Topology::new();
+        let v: Vec<_> = (0..5)
+            .map(|i| topo.add_vertex(Point3::new(i as f64, 0.0, 0.0)))
+            .collect();
+        let h: Vec<_> = v[..3].iter().map(|&x| topo.add_half_edge(x)).collect();
+        let kept = topo.add_loop(&h);
+        // v[3] names a removed half-edge only; v[0] does too, but another
+        // half-edge still starts there.
+        for x in [v[3], v[0]] {
+            let gone = topo.add_half_edge(x);
+            topo.vertices[x].half_edge = Some(gone);
+            topo.half_edges.remove(gone);
+        }
+        // Neither next nor twin of this one is left.
+        let lone = topo.add_half_edge(v[4]);
+        let gone = topo.add_half_edge(v[4]);
+        topo.half_edges[lone].next = Some(gone);
+        topo.half_edges[lone].twin = Some(gone);
+        topo.half_edges.remove(gone);
+        assert_eq!(topo.half_edge_dest_opt(lone), None);
+
+        topo.reverse_loops();
+        // The other way round, from the same corner.
+        assert_eq!(topo.loop_vertices(kept), [v[0], v[2], v[1]]);
+        assert!(topo.vertices[v[3]].half_edge.is_none());
+        for x in [v[0], v[1], v[2], v[4]] {
+            let he = topo.vertices[x].half_edge.unwrap();
+            assert_eq!(topo.half_edges[he].origin, x);
+        }
+        topo.reverse_loops();
+        assert_eq!(topo.loop_vertices(kept), [v[0], v[1], v[2]]);
+    }
+
+    /// The wall of a cylinder: a closed rim, the seam up, the other rim, the
+    /// seam down. Reversed it is the same list of corners backwards.
+    #[test]
+    fn a_reversed_wall_is_the_old_one_backwards() {
+        let mut topo = Topology::new();
+        let low = topo.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let high = topo.add_vertex(Point3::new(1.0, 0.0, 5.0));
+        let h = [low, low, high, high].map(|v| topo.add_half_edge(v));
+        topo.add_edge(h[1], h[3]);
+        let wall = topo.add_loop(&h);
+        topo.reverse_loops();
+        let walk: Vec<_> = topo.loop_half_edges(wall).collect();
+        assert_eq!(walk, [h[2], h[1], h[0], h[3]]);
+        assert_eq!(topo.loop_vertices(wall), [high, high, low, low]);
+        topo.reverse_loops();
+        assert_eq!(topo.loop_half_edges(wall).collect::<Vec<_>>(), h);
     }
 
     /// A half-edge wired into a second loop leaves the first loop's chain

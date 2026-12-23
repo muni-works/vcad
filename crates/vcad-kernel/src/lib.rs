@@ -1997,23 +1997,20 @@ impl Solid {
                 for (_id, vertex) in &mut new_brep.topology.vertices {
                     vertex.point = transform.apply_point(&vertex.point);
                 }
-                // Transform all surface definitions
+                // A mirror (negative determinant) gives the solid that would
+                // have been built mirrored in the first place: every normal
+                // is the mirror image of the old one, so face orientations
+                // stay, and every loop runs the other way round.
+                let mirrored = transform.matrix.upper_left_3x3().determinant() < 0.0;
                 for surface in &mut new_brep.geometry.surfaces {
-                    *surface = surface.transform(transform);
+                    *surface = if mirrored {
+                        surface.transform_mirrored(transform)
+                    } else {
+                        surface.transform(transform)
+                    };
                 }
-                // If negative determinant (mirror), flip face orientations
-                let det = transform.matrix.upper_left_3x3().determinant();
-                if det < 0.0 {
-                    for (_id, face) in &mut new_brep.topology.faces {
-                        face.orientation = match face.orientation {
-                            vcad_kernel_topo::Orientation::Forward => {
-                                vcad_kernel_topo::Orientation::Reversed
-                            }
-                            vcad_kernel_topo::Orientation::Reversed => {
-                                vcad_kernel_topo::Orientation::Forward
-                            }
-                        };
-                    }
+                if mirrored {
+                    new_brep.topology.reverse_loops();
                 }
                 Solid {
                     names: self.names.clone(),

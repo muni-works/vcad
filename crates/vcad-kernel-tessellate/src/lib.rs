@@ -7674,11 +7674,13 @@ fn tessellate_toroidal_face(
         (default_u_min, default_u_max, default_v_min, default_v_max)
     };
 
-    // Scale n_u / n_v by the fraction of the full torus the face covers.
+    // Scale n_u / n_v by the fraction of the full torus the face covers. A
+    // whole turn can come out a rounding error above 1; without the 1e-9 the
+    // face would get one segment more than the wall beside it and leave a gap.
     let u_frac = (u_max - u_min) / (2.0 * PI);
     let v_frac = (v_max - v_min) / (2.0 * PI);
-    let n_u = ((n_circ as f64 * u_frac).ceil() as usize).max(2);
-    let n_v = ((n_circ as f64 * v_frac).ceil() as usize).max(2);
+    let n_u = ((n_circ as f64 * u_frac - 1e-9).ceil() as usize).max(2);
+    let n_v = ((n_circ as f64 * v_frac - 1e-9).ceil() as usize).max(2);
 
     // Generate grid of vertices with analytical normals
     for j in 0..=n_v {
@@ -10600,6 +10602,66 @@ mod tests {
         assert_eq!(mesh.indices, before.indices);
         assert_eq!(mesh.vertices, before.vertices);
     }
+    /// A rounded edge that runs all the way round gets as many segments as the
+    /// wall beside it, wherever its seam lies. For many seams the whole turn
+    /// comes out a rounding error above 1, which used to add a segment.
+    #[test]
+    fn a_whole_turn_of_a_rounded_edge_matches_its_wall() {
+        let params = TessellationParams::from_segments(32);
+        let wall = vcad_kernel_primitives::make_cylinder(10.0, 20.0, 32);
+        let side = wall
+            .topology
+            .faces
+            .iter()
+            .find(|(_, f)| {
+                let s = &wall.geometry.surfaces[f.surface_index];
+                s.surface_type() == SurfaceKind::Cylinder
+            })
+            .unwrap()
+            .0;
+        let triangles = |b: &BRepSolid| {
+            tessellate_face(&b.topology, &b.geometry, side, &params)
+                .indices
+                .len()
+                / 3
+        };
+        let around = triangles(&wall) / 2;
+        assert_eq!(around, 32);
+
+        let torus = vcad_kernel_geom::TorusSurface {
+            center: Point3::new(1.0, 2.0, 3.0),
+            axis: vcad_kernel_math::Dir3::new_normalize(Vec3::new(0.0, 0.0, 1.0)),
+            ref_dir: vcad_kernel_math::Dir3::new_normalize(Vec3::new(1.0, 0.0, 0.0)),
+            major_radius: 8.0,
+            minor_radius: 2.0,
+        };
+        let ends: Vec<_> = wall
+            .topology
+            .loop_vertices(wall.topology.faces[side].outer_loop);
+        let mut above_one = [0, 0];
+        for i in 0..1000 {
+            // The same loop, two rims and a seam, on a quarter of a torus.
+            let u = 2.0 * PI * f64::from(i) / 1000.0;
+            let mut edge = wall.clone();
+            let surface = edge.topology.faces[side].surface_index;
+            edge.geometry.surfaces[surface] = Box::new(torus.clone());
+            for &v in &ends {
+                let up = if wall.topology.vertices[v].point.z > 10.0 {
+                    PI / 2.0
+                } else {
+                    0.0
+                };
+                edge.topology.vertices[v].point = torus.evaluate(Point2::new(u, up));
+            }
+            let (u0, u1, v0, v1) =
+                torus_seam_band_range(&edge.topology, &edge.topology.faces[side], &torus).unwrap();
+            above_one[0] += usize::from((u1 - u0) / (2.0 * PI) > 1.0);
+            above_one[1] += usize::from((v1 - v0) / (2.0 * PI) > 0.25);
+            assert_eq!(triangles(&edge), 2 * around * 8, "seam at {u}");
+        }
+        assert!(above_one.iter().all(|&n| n > 0), "{above_one:?}");
+    }
+
     /// A torus must actually mesh, and to the right size.
     ///
     /// `tessellate_brep` used to have no `Torus` arm, so torus faces fell

@@ -1,0 +1,20 @@
+{
+  "id": "2026-12-22-mirrored-parts-inside-out",
+  "version": "0.11.0",
+  "date": "2026-12-22",
+  "category": "fix",
+  "title": "Mirrored parts with round faces came out inside out",
+  "summary": "Mirroring a part, scaling by -1 or placing a mirrored assembly part turned round faces inside out in STL, GLB and STEP, and cuts on it could fail. Export such parts again.",
+  "features": [
+    "mirror",
+    "kernel",
+    "stl",
+    "step",
+    "assembly"
+  ],
+  "mcpTools": [
+    "create_cad_loon",
+    "export_cad",
+    "inspect_cad"
+  ]
+}

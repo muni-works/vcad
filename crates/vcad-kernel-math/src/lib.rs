@@ -96,12 +96,12 @@ impl Transform {
     /// the plane and a `plane_normal` (not necessarily unit — it is
     /// normalised internally).
     ///
-    /// Composed entirely from existing primitives:
-    /// `T(p0) · R⁻¹ · Scale(1, 1, −1) · R · T(−p0)`, where `R` rotates
-    /// `plane_normal` onto `+Z`. The determinant of the upper-left 3×3 is
-    /// −1, so callers like `Solid::apply_transform` will detect the
-    /// orientation flip and reverse face / triangle winding to preserve
-    /// outward normals.
+    /// The matrix is `I − 2·n·nᵀ` with the shift `2·(n·p0)·n`, so a mirror in
+    /// a coordinate plane is exact: only signs change. Built from rotations it
+    /// would tilt every direction by about 1e-16, and cutting such a part can
+    /// leave it open. The determinant of the upper-left 3×3 is −1, so callers
+    /// like `Solid::apply_transform` detect the flip and reverse the winding to
+    /// keep normals facing out.
     pub fn reflection(plane_origin: Point3, plane_normal: Vec3) -> Self {
         let len = plane_normal.norm();
         // Degenerate normal → identity (the caller asked for reflection across
@@ -110,37 +110,17 @@ impl Transform {
             return Self::identity();
         }
         let n = plane_normal / len;
-        let z = Vec3::new(0.0, 0.0, 1.0);
-        let dot = n.dot(z).clamp(-1.0, 1.0);
-
-        // Rotation that takes `n` onto `+Z`. Three cases by dot:
-        //   dot ≈  1: n is already +Z — no rotation needed.
-        //   dot ≈ −1: n is −Z — flip 180° around X (any horizontal axis works).
-        //   otherwise: rotate around (n × +Z), angle = acos(dot).
-        let r = if dot > 1.0 - 1e-12 {
-            Self::identity()
-        } else if dot < -1.0 + 1e-12 {
-            Self::rotation_x(std::f64::consts::PI)
-        } else {
-            let axis_vec = n.cross(z);
-            let axis = Dir3::new_normalize(axis_vec);
-            Self::rotation_about_axis(&axis, dot.acos())
-        };
-        let r_inv = r
-            .inverse()
-            .expect("rotation matrix is always invertible (det = ±1)");
-
-        let to_origin = Self::translation(-plane_origin.x, -plane_origin.y, -plane_origin.z);
-        let from_origin = Self::translation(plane_origin.x, plane_origin.y, plane_origin.z);
-        let flip_z = Self::scale(1.0, 1.0, -1.0);
-
-        // Apply in order: shift plane to origin → rotate n to +Z → flip Z →
-        // rotate back → shift back.
-        from_origin
-            .then(&r_inv)
-            .then(&flip_z)
-            .then(&r)
-            .then(&to_origin)
+        let d = 2.0 * (n.x * plane_origin.x + n.y * plane_origin.y + n.z * plane_origin.z);
+        let (xy, xz, yz) = (-2.0 * n.x * n.y, -2.0 * n.x * n.z, -2.0 * n.y * n.z);
+        let [xx, yy, zz] = [n.x, n.y, n.z].map(|c| 1.0 - 2.0 * c * c);
+        #[rustfmt::skip]
+        let matrix = tang::Mat4::new(
+            xx, xy, xz, d * n.x,
+            xy, yy, yz, d * n.y,
+            xz, yz, zz, d * n.z,
+            0.0, 0.0, 0.0, 1.0,
+        );
+        Self { matrix }
     }
 
     /// Compose: `self` then `other` (self * other).
@@ -268,6 +248,42 @@ impl Default for Tolerance {
 mod tests {
     use super::*;
     use std::f64::consts::PI;
+
+    /// Only signs change: the rounding of a mirror built from rotations was
+    /// enough to leave a drilled and mirrored rod open after the next cut.
+    #[test]
+    fn a_mirror_in_a_coordinate_plane_is_exact() {
+        let o = Point3::new(3.0, -5.0, 7.0);
+        let p = Point3::new(0.1, 0.7, -0.3);
+        for (n, dir, point) in [
+            ([2.0, 0.0, 0.0], [-0.1, 0.7, -0.3], [6.0 - 0.1, 0.7, -0.3]),
+            (
+                [0.0, -3.0, 0.0],
+                [0.1, -0.7, -0.3],
+                [0.1, -10.0 - 0.7, -0.3],
+            ),
+            ([0.0, 0.0, 0.5], [0.1, 0.7, 0.3], [0.1, 0.7, 14.0 + 0.3]),
+        ] {
+            let t = Transform::reflection(o, Vec3::new(n[0], n[1], n[2]));
+            let v = t.apply_vec(&Vec3::new(p.x, p.y, p.z));
+            assert_eq!([v.x, v.y, v.z], dir);
+            let q = t.apply_point(&p);
+            assert_eq!([q.x, q.y, q.z], point);
+        }
+    }
+
+    /// A slanted mirror keeps the plane, turns its normal over and undoes itself.
+    #[test]
+    fn a_slanted_mirror_is_a_mirror() {
+        let (o, n) = (Point3::new(4.0, -5.0, 6.0), Vec3::new(1.0, 2.0, -0.7));
+        let t = Transform::reflection(o, n);
+        assert!((t.apply_point(&o) - o).norm() < 1e-12);
+        assert!((t.apply_vec(&n) + n).norm() < 1e-12);
+        let along = Vec3::new(2.0, -1.0, 0.0);
+        assert!((t.apply_vec(&along) - along).norm() < 1e-12);
+        let p = Point3::new(0.1, 0.7, -0.3);
+        assert!((t.apply_point(&t.apply_point(&p)) - p).norm() < 1e-12);
+    }
 
     #[test]
     fn test_identity_transform() {
