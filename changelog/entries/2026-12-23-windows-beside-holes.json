@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-windows-beside-holes",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Windows through a plate's edge no longer lose corners",
+  "summary": "Plates with windows through an edge and flat-sided holes beside them could come out with missing corners, doubled edges or gaps. Fixed; they also need far fewer triangles.",
+  "features": ["boolean", "export", "step"]
+}

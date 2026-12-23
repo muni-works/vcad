@@ -2427,10 +2427,35 @@ mod frozen_chain_tests {
     }
 }
 
+/// The part of a closed (u, v) loop with `side * (u - at) >= 0`, closed along
+/// `u = at` where the loop reaches past it. A loop that stays on its side
+/// comes back as it is.
+fn clip_loop_at_u(pts: &[(f64, f64)], at: f64, side: f64) -> Chain {
+    let past = |p: &(f64, f64)| side * (p.0 - at) < -U_EPS;
+    if !pts.iter().any(past) {
+        return pts.to_vec();
+    }
+    let mut out = Chain::with_capacity(pts.len() + 2);
+    for (i, p) in pts.iter().enumerate() {
+        let q = &pts[(i + 1) % pts.len()];
+        if !past(p) {
+            out.push(*p);
+        }
+        // No corner of its own where the loop already has one on the line.
+        let on_line = |p: &(f64, f64)| (p.0 - at).abs() <= U_EPS;
+        if past(p) != past(q) && !on_line(p) && !on_line(q) {
+            let t = (at - p.0) / (q.0 - p.0);
+            out.push((at, p.1 + t * (q.1 - p.1)));
+        }
+    }
+    out
+}
+
 /// Split a cylindrical band face by a closed loop lying wholly inside it
 /// that does NOT wind around the axis — where a smaller perpendicular
-/// cylinder enters this one (a radial hole or boss). Returns `None` when
-/// the face is outside the band family or the loop is not contained in it.
+/// cylinder enters this one (a radial hole or boss). A loop that reaches over
+/// the side of the band is cut off there. Returns `None` when the face is
+/// outside the band family or the loop meets its other two boundaries.
 ///
 /// The loop's u-extremes `P_a`, `P_b` cut it into a lower and an upper
 /// chain. The face becomes the lens between them (the patch) plus the bands
@@ -2493,13 +2518,6 @@ pub(crate) fn split_cylindrical_face_by_patch(
         .zip(&uv)
         .map(|(&u, &(_, v))| (u + shift, v))
         .collect();
-    let n = pts.len();
-    let ia = (0..n)
-        .min_by(|&i, &j| pts[i].0.total_cmp(&pts[j].0))
-        .unwrap();
-    let ib = (0..n)
-        .max_by(|&i, &j| pts[i].0.total_cmp(&pts[j].0))
-        .unwrap();
     let margin = 1e-6;
     // A loop wholly outside this face (the far loop of a through-cylinder,
     // or one landing on a sibling face) is a legitimate no-op.
@@ -2539,12 +2557,23 @@ pub(crate) fn split_cylindrical_face_by_patch(
     } else {
         pts
     };
-    let (ua, ub) = (pts[ia].0, pts[ib].0);
     if !pts.iter().any(inside) {
         return Some(SplitResult {
             sub_faces: vec![face_id],
         });
     }
+    // A hole over the line where two walls of the same cylinder meet is cut
+    // from each of them: this wall takes the part of the loop on its side,
+    // which then ends in an edge along that line.
+    let pts = if band.full_wrap {
+        pts
+    } else {
+        clip_loop_at_u(&clip_loop_at_u(&pts, u_start, 1.0), u_end, -1.0)
+    };
+    let n = pts.len();
+    let ia = (0..n).min_by(|&i, &j| pts[i].0.total_cmp(&pts[j].0))?;
+    let ib = (0..n).max_by(|&i, &j| pts[i].0.total_cmp(&pts[j].0))?;
+    let (ua, ub) = (pts[ia].0, pts[ib].0);
     // A strip left between two holes is exactly as wide as a third one in
     // line with them: its loop then touches the strip's sides, and nothing
     // is left beside it there.
