@@ -76,6 +76,8 @@ pub(crate) struct Part {
     pub pins: Vec<Pin>,
     /// Width and height of the pad under the body.
     pub exposed: Option<(f64, f64)>,
+    /// The body's left, bottom, right and top edge, where it isn't centred.
+    pub body: Option<(f64, f64, f64, f64)>,
     kind: Kind,
     /// How close to the axis the pads of a quad part may come before they meet
     /// the next side's.
@@ -298,6 +300,71 @@ const TAIL_254: f64 = 0.89;
 /// A 1.27 mm header's post, 0.41 square (Samtec FTSH) or 0.51 round (TMS).
 const POST_127: f64 = 0.58;
 
+/// A single-row JST header with holes, and the pin counts it is made with.
+struct Jst {
+    /// Maker's part number around the pin count, as in `B4B-PH-K`.
+    number: (&'static str, &'static str),
+    way: &'static str,
+    pins: fn(u32) -> bool,
+    pitch: f64,
+    /// The square post's corner to corner.
+    post: f64,
+    /// Body past the end pins, in front of the row and behind it.
+    body: [f64; 3],
+}
+
+/// JST's catalogue pages, read as a distributor's copy each: PH "2.0mm pitch
+/// Disconnectable Crimp style connectors" (SparkFun, file of 2009-04-29), p. 21–22,
+/// and XH eXH (MIT, file of 2021-04-07), p. 1–3. The pages carry no revision. They
+/// show the holes from the soldering side; here they are seen from above. The
+/// versions with a locating boss (`-AM`) aren't here.
+const JST: &[Jst] = &[
+    Jst {
+        number: ("B", "B-PH-K"),
+        way: "Vertical",
+        pins: |n| (2..=16).contains(&n),
+        pitch: 2.0,
+        post: POST_PH,
+        body: [1.95, 1.7, 2.8],
+    },
+    Jst {
+        number: ("S", "B-PH-K"),
+        way: "Horizontal",
+        pins: |n| (2..=16).contains(&n),
+        pitch: 2.0,
+        post: POST_PH,
+        body: [1.95, 1.35, 6.25],
+    },
+    Jst {
+        number: ("B", "B-XH-A"),
+        way: "Vertical",
+        pins: |n| (2..=16).contains(&n) || n == 20,
+        pitch: 2.5,
+        post: POST_XH,
+        body: [2.45, 2.35, 3.4],
+    },
+    Jst {
+        number: ("S", "B-XH-A"),
+        way: "Horizontal",
+        pins: |n| (2..=16).contains(&n),
+        pitch: 2.5,
+        post: POST_XH,
+        body: [2.45, 2.3, 9.2],
+    },
+    Jst {
+        number: ("S", "B-XH-A-1"),
+        way: "Horizontal",
+        pins: |n| (2..=15).contains(&n),
+        pitch: 2.5,
+        post: POST_XH,
+        body: [2.45, 3.9, 7.6],
+    },
+];
+
+/// Posts 0.50 and 0.64 square, corner to corner.
+const POST_PH: f64 = 0.707;
+const POST_XH: f64 = 0.905;
+
 /// Smallest gap between a no-lead part's terminals and its own middle pad:
 /// dimension K on the Microchip drawings above.
 const NO_LEAD_GAP: f64 = 0.20;
@@ -430,6 +497,7 @@ fn surface(kind: Kind, leads: Vec<Lead>) -> Part {
         leads,
         pins: Vec::new(),
         exposed: None,
+        body: None,
         kind,
         corner: 0.0,
     }
@@ -467,6 +535,7 @@ pub(crate) fn part(base: &str, family: &str, pins: u32) -> Result<Part, Missing>
         "DIP" => dip(&name),
         "PinHeader" => header(&name),
         "Electrolytic" => radial(&name),
+        "JST-PH" | "JST-XH" => jst(&name),
         // Molex SD-43045-006 rev G4: these solder to the surface. The sheets of
         // 43045-xx00 (SD-43045-001) and -xx12 (SD-43045-005) weren't at hand; for
         // those SD-43045-010 rev G3 and KiCad's library agree with `microfit_dual`.
@@ -938,6 +1007,70 @@ fn header(name: &Name) -> Result<Part, Missing> {
         }
     }
     Ok(through(pins))
+}
+
+/// `JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical`.
+fn jst(name: &Name) -> Result<Part, Missing> {
+    let [_, number, rest @ ..] = &name.rest[..] else {
+        return Err(Missing::InName(
+            "the maker's part number (`JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical`)",
+        ));
+    };
+    if number.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Missing::InName(
+            "the maker's part number (`JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical`)",
+        ));
+    }
+    if number.contains("-SM") {
+        return Err(Missing::Unlike("a surface-mounted header, and gets holes"));
+    }
+    // JST writes `B4B-PH-K-S` on the lead-free one.
+    let number = match number.strip_suffix("-S") {
+        Some(plain) if plain.ends_with("-K") => plain,
+        _ => number,
+    };
+    let count = |j: &Jst| -> Option<u32> {
+        let n = number.strip_prefix(j.number.0)?.strip_suffix(j.number.1)?;
+        n.parse().ok().filter(|n| (j.pins)(*n))
+    };
+    let (j, n) = (JST.iter())
+        .find_map(|j| Some((j, count(j)?)))
+        .ok_or(Missing::Drawing)?;
+    // What else the name says must be the same part.
+    let agrees = |t: &&str| {
+        size(t).is_some_and(|(rows, pins)| near(rows, 1.0) && near(pins, n.into()))
+            || *t == j.way
+            || (t.strip_prefix('P').and_then(|p| p.strip_suffix("mm")))
+                .and_then(crate::outline::number)
+                .is_some_and(|p| near(p, j.pitch))
+    };
+    if !rest.iter().all(agrees) {
+        return Err(Missing::Drawing);
+    }
+    let (drill, pad) = match (j.number, n) {
+        // JST: 0.7 +0.1/0. The top of that, because a square post of 0.50 is 0.707
+        // across. JST asks for larger holes in hard boards, FR-4 is one. A 1.4 pad
+        // leaves a ring of 0.3.
+        ((_, "B-PH-K"), _) => (0.8, 1.4),
+        // JST: 1.0 ± 0.05 for the upright one with 2 pins, 0.9 +0.1/0 for all
+        // others. The middle of both; the post is 0.905 across.
+        (("B", _), 2) => (1.0, 1.6),
+        _ => (0.95, 1.6),
+    };
+    let end = (n as f64 - 1.0) / 2.0 * j.pitch;
+    let pin = |i: u32| Pin {
+        num: (i + 1).to_string(),
+        x: i as f64 * j.pitch - end,
+        y: 0.0,
+        across: j.post,
+        drill,
+        pad,
+    };
+    let [side, front, back] = j.body;
+    Ok(Part {
+        body: Some((-end - side, -back, end + side, front)),
+        ..through((0..n).map(pin).collect())
+    })
 }
 
 fn radial(name: &Name) -> Result<Part, Missing> {

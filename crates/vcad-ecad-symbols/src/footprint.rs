@@ -2023,16 +2023,15 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
 
     // --- Single-row wire-to-board: JST PH/XH/EH (THT), SH/GH (SMD) ----------
     for (marker, count_marker, pitch_default, pad, label) in [
-        // JST PH posts are ~0.5mm round, XH/EH ~0.6mm — drill the IPC gap over
-        // the lead (0.7 / 0.8mm) instead of a flat oversized 1.0mm, which had
-        // hole edges crowding neighbours once the placer packed connectors in.
+        // PH and XH: the sizes JST gives, see `outline::JST`; a name without the
+        // maker's part number ends up here. EH: the post plus 0.2.
         (
             "JST_PH",
             "JST_PH_",
             2.0,
             ConnPad::Tht {
-                pad: tht_pad(tht_drill(0.5), 0.3),
-                drill: tht_drill(0.5),
+                pad: 1.4,
+                drill: 0.8,
             },
             "JST-PH",
         ),
@@ -2041,8 +2040,8 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
             "JST_XH_",
             2.5,
             ConnPad::Tht {
-                pad: tht_pad(tht_drill(0.6), 0.3),
-                drill: tht_drill(0.6),
+                pad: 1.6,
+                drill: 1.0,
             },
             "JST-XH",
         ),
@@ -2420,7 +2419,14 @@ pub(crate) fn built_in(
         return Some((template, exposed_pad, family));
     };
     template.pads = part.pads();
-    fit_courtyard(&mut template);
+    match part.body {
+        // The dot stands in front of pin 1.
+        Some(body) => {
+            let x = template.pads.first().map_or(0.0, |p| p.position.x);
+            template.graphics = outlined_graphics(&template.pads, body, (x, body.3 + 0.4));
+        }
+        None => fit_courtyard(&mut template),
+    }
     Some((
         template,
         part.exposed.map(|_| part.exposed_number()),
@@ -3144,8 +3150,8 @@ mod tests {
         // pre-fix value, so a regression to the old oversized drill trips this.
         let cases = [
             ("PinHeader_1x04_P2.54mm", 4, 1.0),   // was 1.016
-            ("JST_PH_2", 2, 0.7),                 // was 1.0
-            ("JST_XH_3", 3, 0.8),                 // was 1.0
+            ("JST_PH_2", 2, 0.8),                 // JST: 0.7 +0.1/0
+            ("JST_XH_3", 3, 1.0),                 // JST: 0.9 +0.1/0
             ("CP_Radial_D6.3mm_P2.50mm", 2, 0.8), // was 1.0
             ("Vendor:Mystery4PinXtal", 4, 0.8),   // grid fallback, was 0.9
         ];

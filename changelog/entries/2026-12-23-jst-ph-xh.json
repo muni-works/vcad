@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-jst-ph-xh",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "feat",
+  "title": "JST PH and XH headers from JST's drawing",
+  "summary": "Named with JST's part number, like JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical, straight and angled through-hole headers get JST's hole sizes and the right body, and can be exported.",
+  "features": ["ecad", "footprints", "connectors"]
+}
