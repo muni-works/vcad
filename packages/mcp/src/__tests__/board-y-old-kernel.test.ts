@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 
 // A kernel from before boards could be turned: the engine reports "unavailable".
-const old = async () => ({ ok: false, reason: "unavailable", message: "this vcad kernel is too old" });
+const old = vi.hoisted(() => async () => ({
+  ok: false,
+  reason: "unavailable",
+  message: "this vcad kernel is too old",
+}));
 vi.mock("@vcad/engine", async (original) => ({
   ...(await original<typeof import("@vcad/engine")>()),
   flipBoardY: old,

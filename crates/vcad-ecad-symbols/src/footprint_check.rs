@@ -440,7 +440,7 @@ mod tests {
             "rules": {"defaultRules": {
                 "name": "Default", "traceWidth": 0.25, "clearance": 0.2,
                 "viaDiameter": 0.8, "viaDrill": 0.4
-            }}
+            }, "edgeClearance": 0.3, "holeToHole": 0.25, "minAnnularRing": 0.13, "minDrill": 0.2}
         }))
         .expect("a small board");
         for (reference, name, pads) in parts {

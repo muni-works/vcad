@@ -349,6 +349,7 @@ mod tests {
             "stackup": {"layers": []},
             "rules": {
                 "defaultRules": {"name":"Default","traceWidth":0.25,"clearance":0.2,"viaDiameter":0.8,"viaDrill":0.4},
+                "edgeClearance":0.3,"holeToHole":0.25,"minAnnularRing":0.13,"minDrill":0.2,
                 "ruleAreas": [{"name":"a","outline":[{"x":1.0,"y":2.0},{"x":4.0,"y":2.0},{"x":4.0,"y":7.0}],"minTraceWidth":0.1}]
             },
             "footprints": [{
