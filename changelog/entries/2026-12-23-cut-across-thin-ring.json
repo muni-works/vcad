@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-cut-across-thin-ring",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Cuts across thin rings no longer lose a flat face",
+  "summary": "Cutting a wedge out of a narrow ring could leave out its flat faces without a warning, giving an open part with the wrong volume. Such cuts are now found at every angle.",
+  "features": ["boolean", "export"]
+}

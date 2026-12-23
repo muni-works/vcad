@@ -813,15 +813,34 @@ const T_JUNCTION_MAX_PASSES: usize = 8;
 /// the STEP writer. The centroid lies strictly inside, so every fan triangle
 /// has area; it inherits the interpolated normal and the face-kind tag of the
 /// triangle it replaces.
+///
+/// A triangle with a corner on its own opposite edge has no area, so it has no
+/// inside to fan from, and its fan doubles edges. If edges are still open at
+/// the end, the stitch is tried again with such triangles dropped: once the
+/// neighbour across that edge is split at the corner, the neighbours pair with
+/// each other directly. That try counts only if it closes the mesh.
 fn heal_t_junctions(mesh: &mut TriangleMesh) {
+    let mut flat = false;
+    if stitch_t_junctions(mesh, false, &mut flat) == 0 || !flat {
+        return;
+    }
+    let mut dropped = mesh.clone();
+    if stitch_t_junctions(&mut dropped, true, &mut flat) == 0 {
+        *mesh = dropped;
+    }
+}
+
+/// The passes of [`heal_t_junctions`], as long as each one helps. Returns the
+/// number of edges still open; `flat` is set if a triangle without area was met.
+fn stitch_t_junctions(mesh: &mut TriangleMesh, drop_flat: bool, flat: &mut bool) -> usize {
     let mut before = defective_edge_count(mesh);
     for _ in 0..T_JUNCTION_MAX_PASSES {
         if before == 0 {
-            return;
+            break;
         }
         let snapshot = mesh.clone();
-        if !heal_t_junctions_pass(mesh) {
-            return;
+        if !heal_t_junctions_pass(mesh, drop_flat, flat) {
+            break;
         }
         let after = defective_edge_count(mesh);
         // Never hand back a mesh worse than the one handed in. The pass is a
@@ -831,10 +850,11 @@ fn heal_t_junctions(mesh: &mut TriangleMesh) {
         // ends the loop instead of compounding.
         if after >= before {
             *mesh = snapshot;
-            return;
+            break;
         }
         before = after;
     }
+    before
 }
 
 /// Undirected edges used by a number of triangles other than two — the
@@ -993,7 +1013,7 @@ fn defective_edge_count(mesh: &TriangleMesh) -> usize {
 }
 
 /// One stitch pass. Returns whether anything changed.
-fn heal_t_junctions_pass(mesh: &mut TriangleMesh) -> bool {
+fn heal_t_junctions_pass(mesh: &mut TriangleMesh, drop_flat: bool, met_flat: &mut bool) -> bool {
     if mesh.indices.is_empty() {
         return false;
     }
@@ -1134,6 +1154,7 @@ fn heal_t_junctions_pass(mesh: &mut TriangleMesh) -> bool {
         };
         let mut loop_idx: Vec<u32> = Vec::with_capacity(3);
         let mut inserted = false;
+        let mut flat = false;
 
         for e in 0..3 {
             let (ai, bi) = (corners[e], corners[(e + 1) % 3]);
@@ -1142,6 +1163,7 @@ fn heal_t_junctions_pass(mesh: &mut TriangleMesh) -> bool {
             let Some(pts) = splits.get(&key) else {
                 continue;
             };
+            flat |= pts.contains(&corners[(e + 2) % 3]);
             inserted = true;
             if ai < bi {
                 loop_idx.extend(pts.iter().copied());
@@ -1161,6 +1183,10 @@ fn heal_t_junctions_pass(mesh: &mut TriangleMesh) -> bool {
             continue;
         }
         healed += 1;
+        *met_flat |= flat;
+        if flat && drop_flat {
+            continue;
+        }
 
         // Centroid of the original triangle: strictly interior, so every fan
         // triangle has area.
@@ -10798,6 +10824,39 @@ mod tests {
             "stitching inserts points that already lie on their edge, so no \
              volume may move"
         );
+    }
+
+    /// A triangle without area between the two sides of an edge used to be
+    /// split like any other, which doubled its edges, so the pass took itself
+    /// back and the edge stayed open.
+    #[test]
+    fn heal_t_junctions_drops_a_triangle_without_area() {
+        let mut mesh = mesh_from(
+            &[
+                [0.0, 0.0, 0.0], // a
+                [8.0, 0.0, 0.0], // b
+                [6.0, 0.0, 0.0], // corner of the flat triangle, on a-b
+                [7.0, 0.0, 0.0], // known to one side only
+                [4.0, 4.0, 0.0],
+                [4.0, 0.0, 4.0],
+            ],
+            &[
+                [0, 4, 1], // one side, with a-b whole
+                [0, 1, 2], // no area
+                [0, 2, 5], // the other side, split twice
+                [2, 3, 5],
+                [3, 1, 5],
+                [0, 5, 4], // the rest of the tetrahedron
+                [1, 4, 5],
+            ],
+        );
+        assert_eq!(defective_edge_count(&mesh), 3);
+        let volume = signed_volume(&mesh);
+
+        heal_t_junctions(&mut mesh);
+
+        assert_eq!(defective_edge_count(&mesh), 0);
+        assert!((signed_volume(&mesh) - volume).abs() < 1e-5);
     }
 
     /// Regression for the defect that made the first version of this pass
