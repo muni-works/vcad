@@ -141,8 +141,10 @@ fn inner_points(polygon: &[Vec2]) -> Vec<Vec2> {
                 .collect();
             xs.sort_by(f64::total_cmp);
             out.extend(
-                xs.chunks_exact(2)
-                    .map(|x| Vec2::new((x[0] + x[1]) / 2.0, y)),
+                xs.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[left, right]| Vec2::new((left + right) / 2.0, y)),
             );
         }
     }

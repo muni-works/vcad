@@ -2101,12 +2101,12 @@ describe("ecad session flow", () => {
       expect(Math.abs(p.position.y)).toBeLessThan(4);
     }
 
-    // DPAK: the tab (pad "2") is the largest pad.
+    // DPAK: the tab is the largest pad, and has the number of the middle lead.
     const q1 = fp("Q1");
     const area = (p: (typeof q1.pads)[number]) =>
       p.shape.type === "Rect" ? p.shape.width * p.shape.height : 0;
-    const tab = q1.pads.find((p) => p.number === "2")!;
-    expect(area(tab)).toBe(Math.max(...q1.pads.map(area)));
+    const largest = Math.max(...q1.pads.map(area));
+    expect(q1.pads.find((p) => area(p) === largest)!.number).toBe("2");
 
     // Unknown part: compact grid placeholder, on-board, one pad per pin.
     const x1 = fp("X1");

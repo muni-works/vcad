@@ -310,9 +310,10 @@ pub struct Placement {
     pub back: bool,
 }
 
-/// A footprint's local point as it lies on the back side.
+/// A footprint's local point as it lies on the back side. `0.0 - y` keeps
+/// zero at zero instead of minus zero, here and below.
 fn mirrored(p: Vec2) -> Vec2 {
-    Vec2::new(p.x, -p.y)
+    Vec2::new(p.x, 0.0 - p.y)
 }
 
 /// Flip a placed footprint to the other side the way KiCad does: every front
@@ -326,7 +327,7 @@ pub fn flip_side(fp: &mut Footprint, copper_layers: usize) {
     let m = mirrored;
     for pad in &mut fp.pads {
         pad.position = m(pad.position);
-        pad.rotation = -pad.rotation;
+        pad.rotation = 0.0 - pad.rotation;
         if let PadShape::Custom { vertices } = &mut pad.shape {
             vertices.iter_mut().for_each(|v| *v = m(*v));
         }
@@ -362,7 +363,7 @@ pub fn flip_side(fp: &mut Footprint, copper_layers: usize) {
                 ..
             } => {
                 *position = m(*position);
-                *rotation = -*rotation;
+                *rotation = 0.0 - *rotation;
                 *layer = layer.flipped(copper_layers);
             }
             FootprintGraphic::Arc {
@@ -373,7 +374,7 @@ pub fn flip_side(fp: &mut Footprint, copper_layers: usize) {
                 ..
             } => {
                 *center = m(*center);
-                (*start_angle, *end_angle) = (-*end_angle, -*start_angle);
+                (*start_angle, *end_angle) = (0.0 - *end_angle, 0.0 - *start_angle);
                 *layer = layer.flipped(copper_layers);
             }
             FootprintGraphic::Rect {
