@@ -1839,7 +1839,7 @@ mod tests {
         let input = FOUR_LAYER_THT.replacen("thru_hole circle", "thru_hole trapezoid", 1);
         let (_, warnings) = parse_kicad_pcb_with_warnings(&input).unwrap();
         let said = |w: &String| {
-            w.starts_with("R1 (")
+            w.starts_with("J1 (")
                 && w.contains("pad \"1\"")
                 && w.contains("trapezoid")
                 && w.contains("copper is wrong")
