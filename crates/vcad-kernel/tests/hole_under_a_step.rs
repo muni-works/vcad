@@ -28,7 +28,10 @@ fn check(name: &str, holes: &[(f64, f64)], exact: bool) {
         .reduce(|all, next| all.union(&next))
         .expect("a hole");
     let at_once = stepped_plate().difference(&tool);
-    let volume = 80.0 * 80.0 * 10.0 + 60.0 * 36.0 * 10.0 - holes.len() as f64 * PI * R * R * 10.0;
+    let drilled = holes.len() as f64 * PI * R * R * 10.0;
+    let volume = 80.0 * 80.0 * 10.0 + 60.0 * 36.0 * 10.0 - drilled;
+    // Cut as triangles, a hole has 32 sides and is 0.6 % smaller.
+    let tolerance = if exact { 1.0 } else { 0.01 * drilled };
     for (way, part) in [("one by one", one_by_one), ("at once", at_once)] {
         let faces = part.as_brep().expect("a solid").topology.faces.len();
         assert!(
@@ -40,7 +43,7 @@ fn check(name: &str, holes: &[(f64, f64)], exact: bool) {
             assert_eq!(open, 0, "{name}, {way}: open edges");
             let got = merged.volume();
             assert!(
-                (got - volume).abs() < 1.0,
+                (got - volume).abs() < tolerance,
                 "{name}, {way}: volume {got}, expected {volume}"
             );
         }
