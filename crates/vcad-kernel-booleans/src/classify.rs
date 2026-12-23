@@ -158,6 +158,16 @@ fn interior_point_2d(polygon: &[(f64, f64)]) -> Option<(f64, f64)> {
     best.map(|(_, p)| p)
 }
 
+/// The normal of a planar outline, from all its corners: the first three can
+/// lie in line.
+fn outline_normal(vertices: &[Point3]) -> Vec3 {
+    let origin = vertices[0];
+    vertices
+        .windows(2)
+        .map(|w| (w[0] - origin).cross(w[1] - origin))
+        .fold(Vec3::zeros(), |sum, n| sum + n)
+}
+
 /// Compute a sample point in the interior of a face.
 ///
 /// Returns a 3D point that lies on the face's surface, inside its boundary
@@ -328,10 +338,8 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
             // Build 2D coordinate system from the plane
             let v0 = vertices[0];
             let v1 = vertices[1];
-            let v2 = vertices[2];
             let e1 = v1 - v0;
-            let e2 = v2 - v0;
-            let normal = e1.cross(e2);
+            let normal = outline_normal(&vertices);
             let normal_len = normal.norm();
 
             if normal_len > 1e-12 {
@@ -536,10 +544,8 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
         // Build 2D coordinate system from the plane
         let v0 = vertices[0];
         let v1 = vertices[1];
-        let v2 = vertices[2];
         let e1 = v1 - v0;
-        let e2 = v2 - v0;
-        let normal = e1.cross(e2);
+        let normal = outline_normal(&vertices);
         let normal_len = normal.norm();
 
         if normal_len > 1e-12 {

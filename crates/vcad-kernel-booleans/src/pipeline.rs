@@ -678,10 +678,12 @@ fn loop_edges(loops: &[Vec<Point3>]) -> impl Iterator<Item = (Point3, Point3)> +
 }
 
 /// The edges of open vertex chains.
-fn chain_edges(chains: &[Vec<Point3>]) -> impl Iterator<Item = (Point3, Point3)> + '_ {
+fn chain_edges(
+    chains: &[(vcad_kernel_topo::LoopId, Vec<Point3>)],
+) -> impl Iterator<Item = (Point3, Point3)> + '_ {
     chains
         .iter()
-        .flat_map(|c| c.windows(2).map(|w| (w[0], w[1])))
+        .flat_map(|(_, c)| c.windows(2).map(|w| (w[0], w[1])))
 }
 
 /// Whether two segments have the same ends.
@@ -772,32 +774,37 @@ fn clip_to_face(
     inside
 }
 
-/// Where `segments` cross a planar face from boundary to boundary with at
-/// least one corner on the way. Each chain runs from one end to the other.
+/// Where `segments` cross a planar face with at least one corner on the way,
+/// starting and ending on its outer boundary or on the same hole. Each comes
+/// with that loop.
 fn chains_across(
     solid: &BRepSolid,
     face_id: FaceId,
     segments: &[(Point3, Point3)],
-) -> Vec<Vec<Point3>> {
+) -> Vec<(vcad_kernel_topo::LoopId, Vec<Point3>)> {
     const TOL: f64 = 1e-5;
     let (position, neighbors) = vertex_graph(segments);
-    let outer = loop_edges_of(solid, solid.topology.faces[face_id].outer_loop);
-    let boundary = face_boundary(solid, face_id);
-    let near = |edges: &[(Point3, Point3)], p: &Point3| {
-        edges.iter().any(|(r, s)| point_to_segment(p, r, s) < TOL)
-    };
-    let mut ends: Vec<[i64; 3]> = neighbors
-        .keys()
-        .copied()
-        .filter(|k| near(&outer, &position[k]))
+    let face = &solid.topology.faces[face_id];
+    let rims: Vec<_> = std::iter::once(face.outer_loop)
+        .chain(face.inner_loops.iter().copied())
+        .map(|lp| (lp, loop_edges_of(solid, lp)))
         .collect();
-    ends.sort();
+    let mut ends: Vec<([i64; 3], vcad_kernel_topo::LoopId)> = position
+        .iter()
+        .filter_map(|(k, p)| {
+            rims.iter()
+                .find(|(_, edges)| edges.iter().any(|(r, s)| point_to_segment(p, r, s) < TOL))
+                .map(|(lp, _)| (*k, *lp))
+        })
+        .collect();
+    ends.sort_by_key(|(k, _)| *k);
+    let rim_of: HashMap<_, _> = ends.iter().copied().collect();
     let mut chains = Vec::new();
-    for start in &ends {
+    for (start, rim) in &ends {
         for first in &neighbors[start] {
             let mut chain = vec![position[start]];
             let (mut prev, mut at) = (*start, *first);
-            while !near(&boundary, &position[&at]) && neighbors[&at].len() == 2 {
+            while !rim_of.contains_key(&at) && neighbors[&at].len() == 2 {
                 chain.push(position[&at]);
                 let n = &neighbors[&at];
                 let next = if n[0] != prev { n[0] } else { n[1] };
@@ -805,9 +812,9 @@ fn chains_across(
                 at = next;
             }
             // Every chain is met from both of its ends.
-            if chain.len() > 1 && at > *start && ends.contains(&at) {
+            if chain.len() > 1 && at > *start && rim_of.get(&at) == Some(rim) {
                 chain.push(position[&at]);
-                chains.push(chain);
+                chains.push((*rim, chain));
             }
         }
     }
@@ -816,7 +823,8 @@ fn chains_across(
 
 /// Move the cuts that are outlines on a planar face out of `splits`: holes
 /// lying wholly inside it, where other cuts cross the same face, and
-/// notches running from boundary to boundary around a corner.
+/// notches running around a corner from the boundary, or from a hole, back to
+/// where they came from.
 ///
 /// One tool can do both at once: a window through a plate's edge and, beside
 /// it, a flat-walled hole. Cut chord by chord either one shatters the face,
@@ -906,9 +914,9 @@ fn imprint_partial_sections(
     while let Some(piece) = open.pop() {
         let clipped = clip_to_face(solid, piece, &segments);
         let mut parts = None;
-        for chain in chains_across(solid, piece, &clipped) {
-            let edges: Vec<_> = chain_edges(std::slice::from_ref(&chain)).collect();
-            let faces = split::split_planar_face_along(solid, piece, chain).sub_faces;
+        for (rim, chain) in chains_across(solid, piece, &clipped) {
+            let edges: Vec<_> = chain.windows(2).map(|w| (w[0], w[1])).collect();
+            let faces = split::split_planar_face_along(solid, piece, rim, chain).sub_faces;
             if faces.len() > 1 {
                 done.extend(edges);
                 parts = Some(faces);

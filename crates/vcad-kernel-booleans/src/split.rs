@@ -1447,24 +1447,25 @@ fn crossing_on_rim_circle(
     crossing
 }
 
-/// Split a planar face along a polyline running from boundary to boundary.
+/// Split a planar face along a polyline that starts and ends on `rim`, its
+/// outer boundary or one of its holes.
 ///
-/// Its ends are read off the face's polygon, so they are moved onto the true
+/// The ends are read off the loop's polygon, so they are moved onto the true
 /// circle where they meet a round rim, as for a straight cut.
 pub(crate) fn split_planar_face_along(
     brep: &mut BRepSolid,
     face_id: FaceId,
+    rim: LoopId,
     mut chain: Vec<Point3>,
 ) -> SplitResult {
-    let polygon: Vec<Point3> = brep
-        .topology
-        .loop_half_edges(brep.topology.faces[face_id].outer_loop)
-        .map(|he| brep.topology.vertices[brep.topology.half_edges[he].origin].point)
-        .collect();
+    let polygon = loop_points(brep, rim);
     let last = chain.len() - 1;
     for (end, next) in [(0, 1), (last, last - 1)] {
         let line = vcad_kernel_geom::Line3d::from_points(chain[end], chain[next]);
         chain[end] = crossing_on_rim_circle(brep, &polygon, &line, chain[end]);
+    }
+    if rim != brep.topology.faces[face_id].outer_loop {
+        return split_planar_face_beside_hole(brep, face_id, rim, &chain);
     }
     let (from, to) = (chain[0], chain[last]);
     split_face_by_curve(
@@ -1474,6 +1475,127 @@ pub(crate) fn split_planar_face_along(
         &from,
         &to,
     )
+}
+
+/// The vertices of a loop, in order.
+fn loop_points(brep: &BRepSolid, lp: LoopId) -> Vec<Point3> {
+    brep.topology
+        .loop_half_edges(lp)
+        .map(|he| brep.topology.vertices[brep.topology.half_edges[he].origin].point)
+        .collect()
+}
+
+/// Cut the piece between a hole and a polyline from one point of its rim to
+/// another off a planar face. The hole grows by that piece.
+fn split_planar_face_beside_hole(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    hole: LoopId,
+    chain: &[Point3],
+) -> SplitResult {
+    const TOL: f64 = 1e-6;
+    let whole = SplitResult {
+        sub_faces: vec![face_id],
+    };
+    // The rim with the ends of the chain among its corners.
+    let mut rim = loop_points(brep, hole);
+    let mut corner = |p: &Point3| {
+        if let Some(i) = rim.iter().position(|q| (*q - *p).norm() < TOL) {
+            return rim[i];
+        }
+        let (edge, _) = find_closest_edge_with_dist(&rim, p);
+        rim.insert(edge + 1, *p);
+        *p
+    };
+    let (from, to) = (corner(&chain[0]), corner(&chain[chain.len() - 1]));
+    let at = |p: Point3| rim.iter().position(|q| *q == p);
+    let (Some(i), Some(j)) = (at(from), at(to)) else {
+        return whole;
+    };
+    if i == j {
+        return whole;
+    }
+    let walk = |start: usize, end: usize| {
+        let steps = (end + rim.len() - start) % rim.len();
+        (0..=steps)
+            .map(|k| rim[(start + k) % rim.len()])
+            .collect::<Vec<_>>()
+    };
+    // Either way round the rim closes with the chain. The smaller outline is
+    // the piece, the larger one the piece and the hole together.
+    let inner = &chain[1..chain.len() - 1];
+    let one: Vec<Point3> = walk(i, j)
+        .into_iter()
+        .chain(inner.iter().rev().copied())
+        .collect();
+    let other: Vec<Point3> = walk(j, i)
+        .into_iter()
+        .chain(inner.iter().copied())
+        .collect();
+    let winding = |pts: &[Point3]| {
+        (1..pts.len() - 1)
+            .map(|i| (pts[i] - pts[0]).cross(pts[i + 1] - pts[0]))
+            .fold(Vec3::zeros(), |sum, n| sum + n)
+    };
+    let (mut piece, mut grown) = if winding(&one).norm() < winding(&other).norm() {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    let face = &brep.topology.faces[face_id];
+    let (surface_index, orientation, shell) = (face.surface_index, face.orientation, face.shell);
+    let holes = face.inner_loops.clone();
+    let outer = loop_points(brep, face.outer_loop);
+    let normal = winding(&outer);
+    if winding(&piece).norm() < 1e-3 || normal.norm() < 1e-12 {
+        return whole;
+    }
+    // The piece winds like its parent, a hole the other way.
+    if winding(&piece).dot(normal) < 0.0 {
+        piece.reverse();
+    }
+    if winding(&grown).dot(normal) > 0.0 {
+        grown.reverse();
+    }
+
+    let add_hole = |brep: &mut BRepSolid, to: FaceId, points: &[Point3]| {
+        let hes: Vec<_> = points
+            .iter()
+            .map(|p| {
+                let vertex = find_or_create_vertex(brep, p, TOL);
+                brep.topology.add_half_edge(vertex)
+            })
+            .collect();
+        let lp = brep.topology.add_loop(&hes);
+        brep.topology.loops[lp].face = Some(to);
+        brep.topology.faces[to].inner_loops.push(lp);
+    };
+    let u = (outer[1] - outer[0]).normalize();
+    let v = normal.normalize().cross(u);
+    let flat = |p: &Point3| ((*p - outer[0]).dot(u), (*p - outer[0]).dot(v));
+    let outline: Vec<(f64, f64)> = piece.iter().map(&flat).collect();
+    let cut_off = create_face_from_points(brep, &piece, surface_index, orientation);
+    let kept = create_face_from_points(brep, &outer, surface_index, orientation);
+    add_hole(brep, kept, &grown);
+    for lp in holes.into_iter().filter(|&lp| lp != hole) {
+        let points = loop_points(brep, lp);
+        let inside = points.first().is_some_and(|p| {
+            let (x, y) = flat(p);
+            point_in_polygon_2d(x, y, &outline)
+        });
+        add_hole(brep, if inside { cut_off } else { kept }, &points);
+    }
+    if let Some(shell) = shell {
+        let faces = &mut brep.topology.shells[shell].faces;
+        faces.retain(|&f| f != face_id);
+        faces.extend([cut_off, kept]);
+        brep.topology.faces[cut_off].shell = Some(shell);
+        brep.topology.faces[kept].shell = Some(shell);
+    }
+    brep.topology.faces.remove(face_id);
+    SplitResult {
+        sub_faces: vec![cut_off, kept],
+    }
 }
 
 /// Create a new face in the BRep from a set of 3D points.
