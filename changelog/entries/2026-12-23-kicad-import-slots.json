@@ -1,0 +1,16 @@
+{
+  "id": "2026-12-23-kicad-import-slots",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "KiCad import keeps slots",
+  "summary": "Importing a KiCad board dropped the hole of every slotted pad, such as a USB-C shell's. Slots are now read with their size and direction, and unreadable or offset holes give a warning.",
+  "features": [
+    "ecad",
+    "kicad",
+    "import"
+  ],
+  "mcpTools": [
+    "import_kicad"
+  ]
+}

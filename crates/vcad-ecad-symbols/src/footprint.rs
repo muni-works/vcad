@@ -20,7 +20,7 @@
 //! pin headers/sockets, screw terminals, radial electrolytic caps, and
 //! wire-to-board / programming / USB connectors: JST PH/XH/EH (THT) and SH/GH
 //! (SMD), Molex Pico-Blade (SMD), Tag-Connect TC2030/TC2050 spring-pin pads,
-//! a USB micro-B receptacle, and a simplified USB-C receptacle. Anything
+//! a USB micro-B receptacle, GCT's USB4105 and a simplified USB-C receptacle. Anything
 //! else falls back to a *compact grid* of pads sized to stay on the board,
 //! flagged `matched: false`.
 
@@ -195,6 +195,22 @@ fn circle_tht(num: &str, x: f64, y: f64, pad_dia: f64, drill_dia: f64) -> Pad {
             PcbLayer::FMask,
             PcbLayer::BMask,
         ],
+    }
+}
+
+/// Plated slot, both sizes as width and height.
+fn slot_tht(num: &str, x: f64, y: f64, copper: (f64, f64), slot: (f64, f64)) -> Pad {
+    Pad {
+        shape: PadShape::Oval {
+            width: copper.0,
+            height: copper.1,
+        },
+        drill: Some(DrillSpec {
+            diameter: slot.0,
+            oval: true,
+            oval_height: Some(slot.1),
+        }),
+        ..circle_tht(num, x, y, copper.0, slot.0)
     }
 }
 
@@ -992,6 +1008,56 @@ fn usb_c(signal: u32) -> FootprintTemplate {
     }
 }
 
+/// GCT USB4105, the 16-contact USB 2.0 receptacle: "Recommended PCB Layout" on
+/// GCT's drawing USB4105 rev B of 29/04/21, sheet 1, read as a distributor's copy.
+/// Seen from the component side with y up. The plug goes in at the bottom, and the
+/// board's edge belongs at y −3.675.
+///
+/// A1 and B12, A4 and B9, B4 and A9, B1 and A12 share a contact, so two pads lie
+/// on each other there, as in KiCad. All four shell stakes are pad "SH".
+fn usb4105() -> FootprintTemplate {
+    const EDGE: f64 = -3.675;
+    let front = EDGE + 2.60;
+    let contacts = [
+        ("A1", -3.2),
+        ("B12", -3.2),
+        ("A4", -2.4),
+        ("B9", -2.4),
+        ("B8", -1.75),
+        ("A5", -1.25),
+        ("B7", -0.75),
+        ("A6", -0.25),
+        ("A7", 0.25),
+        ("B6", 0.75),
+        ("A8", 1.25),
+        ("B5", 1.75),
+        ("B4", 2.4),
+        ("A9", 2.4),
+        ("B1", 3.2),
+        ("A12", 3.2),
+    ];
+    let row = front + 4.18 + 1.15 / 2.0;
+    let mut pads: Vec<Pad> = contacts
+        .iter()
+        .map(|&(num, x)| rect_smd(num, x, row, if x.abs() > 2.0 { 0.6 } else { 0.3 }, 1.15))
+        .collect();
+    for (y, copper, slot) in [(front + 4.18, 2.1, 1.7), (front, 1.8, 1.4)] {
+        for x in [-4.32, 4.32] {
+            pads.push(slot_tht("SH", x, y, (1.0, copper), (0.6, slot)));
+        }
+    }
+    for x in [-2.89, 2.89] {
+        pads.push(npth(x, front + 3.68, 0.65, 0.65));
+    }
+    let body = (-4.47, EDGE, 4.47, EDGE + 7.35);
+    let graphics = outlined_graphics(&pads, body, (-3.2, row + 1.0));
+    FootprintTemplate {
+        name: "USB4105".to_string(),
+        pads,
+        graphics,
+    }
+}
+
 // ============================================================================
 // Generic compact fallback (replaces the off-board single-column placeholder)
 // ============================================================================
@@ -1241,7 +1307,7 @@ fn npth(x: f64, y: f64, w: f64, h: f64) -> Pad {
 /// Axis-aligned extent of a pad's copper (or hole, for NPTH).
 fn pad_extent(p: &Pad) -> (f64, f64, f64, f64) {
     let (w, h) = match p.shape {
-        PadShape::Rect { width, height } => (width, height),
+        PadShape::Rect { width, height } | PadShape::Oval { width, height } => (width, height),
         PadShape::Circle { diameter } => (diameter, diameter),
         _ => (0.0, 0.0),
     };
@@ -1726,6 +1792,8 @@ fn cp_elec(base: &str) -> Option<FootprintTemplate> {
 /// - Vertical 43045-xx12/13/14: Molex SD-43045-009 rev H4 — two Ø1.02
 ///   polarization pegs 0.94 mm beyond the far row, B + 6.00 apart.
 ///
+/// SD-43045-010 rev G3 (43045-xx27…29) shows the same holes, pegs and circuit 1.
+///
 /// Numbering per both drawings (component side, rotated 180° so circuit 1 is
 /// top-left): circuits 1…n/2 along the first row, n/2+1…n along the second,
 /// each below its partner. Pin 1 is the square pad.
@@ -1984,6 +2052,10 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
         return Some((usb_micro_b(), "USB-Micro-B"));
     }
 
+    if base.contains("USB4105") {
+        return Some((usb4105(), "USB4105"));
+    }
+
     // --- USB-C receptacle (simplified) -------------------------------------
     // Matched before the IC families so a "..._SO..."-ish vendor token can't
     // hijack it; geometry is approximate (see `usb_c`).
@@ -2021,16 +2093,15 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
 
     // --- Single-row wire-to-board: JST PH/XH/EH (THT), SH/GH (SMD) ----------
     for (marker, count_marker, pitch_default, pad, label) in [
-        // JST PH posts are ~0.5mm round, XH/EH ~0.6mm — drill the IPC gap over
-        // the lead (0.7 / 0.8mm) instead of a flat oversized 1.0mm, which had
-        // hole edges crowding neighbours once the placer packed connectors in.
+        // PH and XH: the sizes JST gives, see `outline::JST`; a name without the
+        // maker's part number ends up here. EH: the post plus 0.2.
         (
             "JST_PH",
             "JST_PH_",
             2.0,
             ConnPad::Tht {
-                pad: tht_pad(tht_drill(0.5), 0.3),
-                drill: tht_drill(0.5),
+                pad: 1.4,
+                drill: 0.8,
             },
             "JST-PH",
         ),
@@ -2039,8 +2110,8 @@ fn match_family(base: &str, pin_count: u32) -> Option<(FootprintTemplate, &'stat
             "JST_XH_",
             2.5,
             ConnPad::Tht {
-                pad: tht_pad(tht_drill(0.6), 0.3),
-                drill: tht_drill(0.6),
+                pad: 1.6,
+                drill: 1.0,
             },
             "JST-XH",
         ),
@@ -2418,7 +2489,14 @@ pub(crate) fn built_in(
         return Some((template, exposed_pad, family));
     };
     template.pads = part.pads();
-    fit_courtyard(&mut template);
+    match part.body {
+        // The dot stands in front of pin 1.
+        Some(body) => {
+            let x = template.pads.first().map_or(0.0, |p| p.position.x);
+            template.graphics = outlined_graphics(&template.pads, body, (x, body.3 + 0.4));
+        }
+        None => fit_courtyard(&mut template),
+    }
     Some((
         template,
         part.exposed.map(|_| part.exposed_number()),
@@ -3024,6 +3102,51 @@ mod tests {
     }
 
     #[test]
+    fn usb4105_has_every_contact_and_its_slots() {
+        let r = resolve_footprint(
+            "Connector_USB:USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal",
+            17,
+        );
+        assert_eq!(r.family.as_deref(), Some("USB4105"));
+        let pads = r.template.unwrap().pads;
+        let at = |num: &str| {
+            let hit: Vec<_> = pads.iter().filter(|p| p.number == num).collect();
+            assert_eq!(hit.len(), 1, "{num}");
+            hit[0].position
+        };
+        // Both faces of the plug: the contact with the same job is one pad.
+        for (a, b) in [("A1", "B12"), ("A4", "B9"), ("B4", "A9"), ("B1", "A12")] {
+            assert_eq!(at(a), at(b));
+        }
+        // Along the board's inner side, A1 on the left as GCT draws it.
+        let order = [
+            "A1", "A4", "B8", "A5", "B7", "A6", "A7", "B6", "A8", "B5", "B4", "B1",
+        ];
+        for two in order.windows(2) {
+            assert!(at(two[0]).x < at(two[1]).x && at(two[0]).y > 3.0);
+        }
+        let slots: Vec<_> = pads.iter().filter(|p| p.number == "SH").collect();
+        assert_eq!(slots.len(), 4);
+        for p in slots {
+            let long = if p.position.y > 0.0 { 1.7 } else { 1.4 };
+            assert_eq!(p.pad_type, PadType::THT);
+            let hole = p.drill.as_ref().unwrap();
+            assert!(hole.oval);
+            assert_eq!((hole.diameter, hole.oval_height), (0.6, Some(long)));
+            let shape = PadShape::Oval {
+                width: 1.0,
+                height: long + 0.4,
+            };
+            assert_eq!(p.shape, shape);
+        }
+        assert_eq!(
+            pads.iter().filter(|p| p.pad_type == PadType::NPTH).count(),
+            2
+        );
+        assert_eq!(pads.len(), 22);
+    }
+
+    #[test]
     fn usb_c_signal_rows_plus_shield_posts() {
         for (signal, pitch) in [(6u32, 1.0), (16, 0.8), (24, 0.5)] {
             let r = resolve_footprint("Connector_USB:USB_C_Receptacle_Simplified", signal);
@@ -3142,8 +3265,8 @@ mod tests {
         // pre-fix value, so a regression to the old oversized drill trips this.
         let cases = [
             ("PinHeader_1x04_P2.54mm", 4, 1.0),   // was 1.016
-            ("JST_PH_2", 2, 0.7),                 // was 1.0
-            ("JST_XH_3", 3, 0.8),                 // was 1.0
+            ("JST_PH_2", 2, 0.8),                 // JST: 0.7 +0.1/0
+            ("JST_XH_3", 3, 1.0),                 // JST: 0.9 +0.1/0
             ("CP_Radial_D6.3mm_P2.50mm", 2, 0.8), // was 1.0
             ("Vendor:Mystery4PinXtal", 4, 0.8),   // grid fallback, was 0.9
         ];

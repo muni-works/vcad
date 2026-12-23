@@ -237,8 +237,10 @@ fn parse_pad_shape(
     }
 }
 
-/// Parse a `(drill ...)` node into a DrillSpec.
-fn parse_drill(node: &SExpr<'_>) -> Option<vcad_ir::ecad::DrillSpec> {
+/// Parse a `(drill ...)` node into a DrillSpec. `None` without a usable size.
+///
+/// `(drill oval 0.6 1.7)` is a slot. With one number KiCad drills a round hole.
+pub(crate) fn parse_drill(node: &SExpr<'_>) -> Option<vcad_ir::ecad::DrillSpec> {
     if node.tag_name() != Some("drill") {
         return None;
     }
@@ -250,22 +252,45 @@ fn parse_drill(node: &SExpr<'_>) -> Option<vcad_ir::ecad::DrillSpec> {
     // Collect numeric values (skip "drill" keyword and "oval" keyword)
     let nums: Vec<f64> = children.iter().skip(1).filter_map(|c| c.as_f64()).collect();
 
-    if nums.is_empty() {
-        return None;
-    }
-
-    let diameter = nums[0];
-    let oval_height = if has_oval && nums.len() > 1 {
-        Some(nums[1])
-    } else {
-        None
+    let real = |v: &f64| v.is_finite() && *v > 0.0;
+    let diameter = nums.first().copied().filter(real)?;
+    let oval_height = match nums.get(1) {
+        Some(h) if has_oval => Some(real(h).then_some(*h)?),
+        _ => None,
     };
 
     Some(vcad_ir::ecad::DrillSpec {
         diameter,
-        oval: has_oval,
+        oval: oval_height.is_some(),
         oval_height,
     })
+}
+
+/// What `(pad ...)` says about its hole and vcad can't keep. `part` names the
+/// part in the message.
+pub(crate) fn hole_warnings(pad: &SExpr<'_>, part: &str) -> Vec<String> {
+    let number = child_str(pad, 1).unwrap_or_default();
+    let through = child_str(pad, 2).is_some_and(|t| t.ends_with("thru_hole"));
+    let drill = pad.find("drill");
+    let mut warnings = Vec::new();
+    if through && drill.and_then(|d| parse_drill(d)).is_none() {
+        warnings.push(format!(
+            "{part} pad {number:?}: its hole could not be read and is missing, so a board with it \
+             can't be exported"
+        ));
+    }
+    // The copper is moved off the hole. A pad without a hole can have it too.
+    let offset = drill.and_then(|d| d.find("offset"));
+    let by = |i| offset.and_then(|o| child_f64(o, i)).unwrap_or(0.0);
+    let (x, y) = (by(1), by(2));
+    if x != 0.0 || y != 0.0 {
+        warnings.push(format!(
+            "{part} pad {number:?}: KiCad draws its copper {x} mm, {y} mm (x, y) off the pad's \
+             position. vcad can't store that yet, so this copper is in the wrong place. Don't \
+             make fabrication files from it, use the original KiCad file"
+        ));
+    }
+    warnings
 }
 
 /// Parse a `(pad ...)` node.
@@ -311,8 +336,13 @@ fn parse_pad(node: &SExpr<'_>) -> Option<PadDef> {
             let n0 = pts.len();
             for poly in prims.find_all("gr_poly") {
                 if let Some(p) = poly.find("pts") {
-                    pts.extend(p.find_all("xy").into_iter().filter_map(|xy| {
-                        Some(vcad_ir::Vec2::new(child_f64(xy, 1)?, child_f64(xy, 2)?))
+                    // The outline is drawn with a round pen as wide as `width`, and
+                    // its outer half is copper too. KiCad's cut-corner QFN pads are
+                    // half pen.
+                    let pen = extract_stroke_width(poly) / 2.0;
+                    pts.extend(p.find_all("xy").into_iter().flat_map(|xy| {
+                        let at = child_f64(xy, 1).zip(child_f64(xy, 2));
+                        at.into_iter().flat_map(move |(x, y)| around(x, y, pen))
                     }));
                 }
             }
@@ -339,6 +369,18 @@ fn parse_pad(node: &SExpr<'_>) -> Option<PadDef> {
         rotation,
         layers,
         drill,
+    })
+}
+
+/// Points around a circle, just outside it; the one point itself for no radius.
+fn around(x: f64, y: f64, radius: f64) -> impl Iterator<Item = vcad_ir::Vec2> {
+    const N: u32 = 16;
+    let step = std::f64::consts::TAU / f64::from(N);
+    let r = radius.max(0.0) / (step / 2.0).cos();
+    (0..if r > 0.0 { N } else { 1 }).map(move |i| {
+        // Half a step on, so that flat sides face along the axes.
+        let (sin, cos) = ((f64::from(i) + 0.5) * step).sin_cos();
+        vcad_ir::Vec2::new(x + r * cos, y + r * sin)
     })
 }
 
@@ -524,6 +566,9 @@ fn parse_single_footprint(node: &SExpr<'_>) -> Option<FootprintDef> {
 ///
 /// Returns [`ParseError`] if the input is not valid KiCad S-expression format
 /// or does not start with a `footprint` root node.
+///
+/// A hole vcad can't represent is reported on stderr, as [`crate::parse_kicad_pcb`]
+/// does.
 pub fn parse_footprint_lib(input: &str) -> Result<FootprintLib, ParseError> {
     let (rest, root) = parse_sexpr(input)?;
     if !rest.trim().is_empty() {
@@ -532,6 +577,11 @@ pub fn parse_footprint_lib(input: &str) -> Result<FootprintLib, ParseError> {
 
     let footprint = parse_single_footprint(&root)
         .ok_or_else(|| ParseError::Nom("expected root node 'footprint' or 'module'".to_string()))?;
+    for pad in root.find_all("pad") {
+        for w in hole_warnings(pad, &footprint.name) {
+            eprintln!("kicad_mod import warning: {w}");
+        }
+    }
 
     Ok(FootprintLib {
         footprints: vec![footprint],
@@ -749,6 +799,69 @@ mod tests {
                 assert!((diameter - 1.6).abs() < 1e-9);
             }
             other => panic!("expected Circle, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_polygon_pad_includes_its_outlines_width() {
+        let bounds = |width: &str| {
+            let text = format!(
+                "(footprint \"P\" (layer \"F.Cu\") (pad \"1\" smd custom (at -2 1) (size 0.2 0.2)
+                 (layers \"F.Cu\") (options (clearance outline) (anchor circle)) (primitives
+                 (gr_poly (pts (xy -0.4 -0.1) (xy 0.3 -0.1) (xy 0.4 0) (xy 0.4 0.1) (xy -0.4 0.1))
+                 {width} (fill yes)))))"
+            );
+            let lib = parse_footprint_lib(&text).unwrap();
+            let vcad_ir::ecad::PadShape::Custom { vertices } = &lib.footprints[0].pads[0].shape
+            else {
+                panic!("a polygon");
+            };
+            let all = |v: fn(&vcad_ir::Vec2) -> f64| {
+                let v: Vec<f64> = vertices.iter().map(v).collect();
+                let least = v.iter().copied().fold(f64::INFINITY, f64::min);
+                (least, v.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+            };
+            (all(|v| v.x), all(|v| v.y))
+        };
+        let near = |a: ((f64, f64), (f64, f64)), x: f64, y: f64| {
+            for (got, want) in [(a.0 .0, -x), (a.0 .1, x), (a.1 .0, -y), (a.1 .1, y)] {
+                assert!((got - want).abs() < 1e-9, "{got} instead of {want}");
+            }
+        };
+        near(bounds("(width 0)"), 0.4, 0.1);
+        near(bounds("(width 0.2)"), 0.5, 0.2);
+        near(bounds("(stroke (width 0.2) (type solid))"), 0.5, 0.2);
+    }
+
+    #[test]
+    fn what_a_hole_loses_is_said() {
+        let said = |kind: &str, drill: &str| {
+            let input = format!(r#"(pad "7" {kind} rect (at 0 0) (size 3 2) {drill})"#);
+            let (_, pad) = parse_sexpr(&input).unwrap();
+            hole_warnings(&pad, "J1")
+        };
+        let missing = said("thru_hole", "");
+        assert!(missing[0].contains("missing"), "{missing:?}");
+        assert_eq!(said("thru_hole", "(drill 0)").len(), 1);
+        assert_eq!(said("np_thru_hole", "(drill oval 0.6 0)").len(), 1);
+        for good in [
+            "(drill 1)",
+            "(drill oval 0.6 1.7)",
+            "(drill 1 (offset 0 0))",
+        ] {
+            assert_eq!(said("thru_hole", good), [""; 0], "{good}");
+        }
+        assert_eq!(said("smd", ""), [""; 0]);
+        // A surface pad's copper can be offset too; it has no hole to miss.
+        for (kind, drill) in [
+            ("smd", "(drill (offset 0.5 -0.25))"),
+            ("thru_hole", "(drill oval 1 1.5 (offset 0.5 -0.25))"),
+        ] {
+            let warnings = said(kind, drill);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            for part in ["J1 pad \"7\"", "0.5 mm, -0.25 mm", "in the wrong place"] {
+                assert!(warnings[0].contains(part), "{warnings:?}");
+            }
         }
     }
 

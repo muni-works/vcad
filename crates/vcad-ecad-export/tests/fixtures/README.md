@@ -19,3 +19,13 @@ Made up for `pours.rs`. The same size, with a pour on both layers and keepouts: 
 hole and one with an arc, some that forbid pours on one layer or on both, one that forbids
 only tracks and vias, and one inside a turned part on each side. The `.gbr` files were made
 the same way, with `--layers F.Cu,B.Cu`.
+
+## `slots`
+
+Made up for `slots.rs`. Four copies of one part, turned by 0, 90 and 25 degrees and once on
+the back. Each has two plated slots, one of them with a turn of its own, an unplated slot, a
+round hole and an "oval" hole with equal sides. `slots.drl` is KiCad 10.0.9's drill file:
+
+```sh
+kicad-cli pcb export drill slots.kicad_pcb
+```

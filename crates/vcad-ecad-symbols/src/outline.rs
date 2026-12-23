@@ -76,6 +76,8 @@ pub(crate) struct Part {
     pub pins: Vec<Pin>,
     /// Width and height of the pad under the body.
     pub exposed: Option<(f64, f64)>,
+    /// The body's left, bottom, right and top edge, where it isn't centred.
+    pub body: Option<(f64, f64, f64, f64)>,
     kind: Kind,
     /// How close to the axis the pads of a quad part may come before they meet
     /// the next side's.
@@ -91,6 +93,10 @@ pub(crate) enum Missing {
     InName(&'static str),
     /// vcad's built-in pads are of another kind than the part's.
     Unlike(&'static str),
+    /// vcad numbers the pads another way than the datasheet and KiCad; this is how.
+    Numbers(&'static str),
+    /// The drawing doesn't say which pad is + and which is −.
+    Polarity,
 }
 
 // ---------------------------------------------------------------------------
@@ -212,8 +218,8 @@ const DFN: &[(f64, Range, Range)] = &[
     (0.65, [0.20, 0.55], [0.25, 0.35]),
 ];
 
-/// Resistors, capacitors and other two-ended chips: Yageo RC_L (2015) table 1,
-/// terminal length on the underside.
+/// Resistors and capacitors: Yageo RC_L (2015) table 1, terminal length on the
+/// underside.
 const CHIPS: &[(&str, Foot)] = &[
     ("0201", foot([0.57, 0.63], [0.10, 0.20], [0.27, 0.33])),
     ("0402", foot([0.95, 1.05], [0.15, 0.35], [0.45, 0.55])),
@@ -223,6 +229,34 @@ const CHIPS: &[(&str, Foot)] = &[
     ("1210", foot([3.00, 3.20], [0.30, 0.70], [2.45, 2.75])),
     ("2010", foot([4.90, 5.10], [0.30, 0.70], [2.35, 2.65])),
     ("2512", foot([6.25, 6.45], [0.30, 0.70], [2.95, 3.25])),
+];
+
+/// Chip LEDs: Kingbright APHHS1005SURCK rev V.18A, APT1608SURCK V.22A,
+/// APT2012SURCK V.21A, APT3216SURCK V.16A. Lite-On's 0603 and 0805 have
+/// terminals 0.1 longer, which is included. The 0402's terminal is given as
+/// 0.4 ± 0.1; at 0.5 the two would meet, so it counts up to 0.4 here, which also
+/// keeps Kingbright's own gap of 0.2 between the pads.
+const LEDS: &[(&str, Foot)] = &[
+    ("0402", foot([0.90, 1.10], [0.30, 0.40], [0.40, 0.60])),
+    ("0603", foot([1.50, 1.70], [0.20, 0.50], [0.70, 0.90])),
+    ("0805", foot([1.90, 2.10], [0.30, 0.60], [1.15, 1.35])),
+    ("1206", foot([3.00, 3.40], [0.30, 0.70], [1.40, 1.80])),
+];
+
+/// Chip inductors and ferrite beads: Taiyo Yuden HK and BK series; Bourns
+/// CV201210 lies within. Larger ones differ too much between makers.
+const INDUCTORS: &[(&str, Foot)] = &[
+    ("0201", foot([0.57, 0.63], [0.10, 0.20], [0.27, 0.33])),
+    ("0402", foot([0.95, 1.05], [0.15, 0.35], [0.45, 0.55])),
+    ("0603", foot([1.45, 1.75], [0.10, 0.50], [0.65, 0.95])),
+    ("0805", foot([1.90, 2.30], [0.20, 0.80], [1.05, 1.45])),
+];
+
+/// Chip fuses. 0603: Littelfuse 438 (2009) and 467 (2008-02-13). 1206:
+/// Littelfuse 466 (2015-05-18), Bourns SF-1206F.
+const FUSES: &[(&str, Foot)] = &[
+    ("0603", foot([1.39, 1.73], [0.15, 0.58], [0.69, 1.00])),
+    ("1206", foot([3.00, 3.30], [0.20, 0.80], [1.40, 1.65])),
 ];
 
 /// Diodes Incorporated package drawings: SOD123 and SOD323 (2017-03-16),
@@ -265,6 +299,71 @@ const POST_254: f64 = 0.976;
 const TAIL_254: f64 = 0.89;
 /// A 1.27 mm header's post, 0.41 square (Samtec FTSH) or 0.51 round (TMS).
 const POST_127: f64 = 0.58;
+
+/// A single-row JST header with holes, and the pin counts it is made with.
+struct Jst {
+    /// Maker's part number around the pin count, as in `B4B-PH-K`.
+    number: (&'static str, &'static str),
+    way: &'static str,
+    pins: fn(u32) -> bool,
+    pitch: f64,
+    /// The square post's corner to corner.
+    post: f64,
+    /// Body past the end pins, in front of the row and behind it.
+    body: [f64; 3],
+}
+
+/// JST's catalogue pages, read as a distributor's copy each: PH "2.0mm pitch
+/// Disconnectable Crimp style connectors" (SparkFun, file of 2009-04-29), p. 21–22,
+/// and XH eXH (MIT, file of 2021-04-07), p. 1–3. The pages carry no revision. They
+/// show the holes from the soldering side; here they are seen from above. The
+/// versions with a locating boss (`-AM`) aren't here.
+const JST: &[Jst] = &[
+    Jst {
+        number: ("B", "B-PH-K"),
+        way: "Vertical",
+        pins: |n| (2..=16).contains(&n),
+        pitch: 2.0,
+        post: POST_PH,
+        body: [1.95, 1.7, 2.8],
+    },
+    Jst {
+        number: ("S", "B-PH-K"),
+        way: "Horizontal",
+        pins: |n| (2..=16).contains(&n),
+        pitch: 2.0,
+        post: POST_PH,
+        body: [1.95, 1.35, 6.25],
+    },
+    Jst {
+        number: ("B", "B-XH-A"),
+        way: "Vertical",
+        pins: |n| (2..=16).contains(&n) || n == 20,
+        pitch: 2.5,
+        post: POST_XH,
+        body: [2.45, 2.35, 3.4],
+    },
+    Jst {
+        number: ("S", "B-XH-A"),
+        way: "Horizontal",
+        pins: |n| (2..=16).contains(&n),
+        pitch: 2.5,
+        post: POST_XH,
+        body: [2.45, 2.3, 9.2],
+    },
+    Jst {
+        number: ("S", "B-XH-A-1"),
+        way: "Horizontal",
+        pins: |n| (2..=15).contains(&n),
+        pitch: 2.5,
+        post: POST_XH,
+        body: [2.45, 3.9, 7.6],
+    },
+];
+
+/// Posts 0.50 and 0.64 square, corner to corner.
+const POST_PH: f64 = 0.707;
+const POST_XH: f64 = 0.905;
 
 /// Smallest gap between a no-lead part's terminals and its own middle pad:
 /// dimension K on the Microchip drawings above.
@@ -398,6 +497,7 @@ fn surface(kind: Kind, leads: Vec<Lead>) -> Part {
         leads,
         pins: Vec::new(),
         exposed: None,
+        body: None,
         kind,
         corner: 0.0,
     }
@@ -435,8 +535,27 @@ pub(crate) fn part(base: &str, family: &str, pins: u32) -> Result<Part, Missing>
         "DIP" => dip(&name),
         "PinHeader" => header(&name),
         "Electrolytic" => radial(&name),
+        "JST-PH" | "JST-XH" => jst(&name),
+        // Molex SD-43045-006 rev G4: these solder to the surface. The sheets of
+        // 43045-xx00 (SD-43045-001) and -xx12 (SD-43045-005) weren't at hand; for
+        // those SD-43045-010 rev G3 and KiCad's library agree with `microfit_dual`.
+        "Micro-Fit" if matches!(micro_fit(base), Some((_, "15" | "16" | "17"))) => {
+            Err(Missing::Unlike("a surface-mounted part, and gets holes"))
+        }
+        // Infineon and KiCad: 1–3 source, 4 gate, 5–8 drain.
+        "PowerSON8" => Err(Missing::Numbers("1 gate, 2 source, 3 drain")),
+        // Vishay and KiCad: 1 and 2 anode, 3 cathode.
+        "TO-277A" => Err(Missing::Numbers("1 cathode, 2 anode")),
+        "AMASS-LCB" => Err(Missing::Polarity),
         _ => Err(Missing::Drawing),
     }
+}
+
+/// Circuits and version of a dual-row Micro-Fit: `43045-0612` → (6, `12`).
+pub(crate) fn micro_fit(base: &str) -> Option<(u32, &str)> {
+    let code = base.split("43045-").nth(1)?.split('_').next()?;
+    let digits = code.len() == 4 && code.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| Some((code[..2].parse().ok()?, &code[2..])))?
 }
 
 fn so(name: &Name) -> Result<Part, Missing> {
@@ -674,14 +793,23 @@ fn qfn(name: &Name) -> Result<Part, Missing> {
     })
 }
 
+/// Body and middle pad of two TI parts whose terminals end inside the body: KiCad's
+/// library has them so, and the names don't say it.
+const SET_BACK: &[[f64; 4]] = &[[4.0, 3.0, 2.2, 2.0], [4.0, 4.0, 2.2, 3.0]];
+
 fn dfn(name: &Name) -> Result<Part, Missing> {
     let (kind, n, _, ep) = counted(name.head).ok_or(Missing::Drawing)?;
-    let pulled_back = name.rest.iter().any(|t| t.contains("PullBack"));
+    // Another word (`PullBack`, `NexFET`) means another part.
+    let same = |t: &&str| {
+        let size_of = |key: &str| t.strip_prefix(key).is_some_and(|s| size(s).is_some());
+        let pitch = t.strip_prefix('P').and_then(|p| p.strip_suffix("mm"));
+        size_of("") || size_of("EP") || pitch.and_then(number).is_some() || *t == "ThermalVias"
+    };
     let known = is_no_lead(kind, "DFN") || is_no_lead(kind, "SON");
-    if !known || n < 4 || n % 2 != 0 || pulled_back {
+    if !known || n < 4 || n % 2 != 0 || !name.rest.iter().all(same) {
         return Err(Missing::Drawing);
     }
-    let (w, _) = name.body().ok_or(Missing::InName("the body size"))?;
+    let (w, h) = name.body().ok_or(Missing::InName("the body size"))?;
     let pitch = name.pitch().ok_or(Missing::InName("the pin pitch"))?;
     let dims = DFN.iter().chain(QFN).find(|(p, ..)| near(*p, pitch));
     let (true, Some((_, len, width))) = (w >= 1.95, dims) else {
@@ -695,7 +823,17 @@ fn dfn(name: &Name) -> Result<Part, Missing> {
     if let Some((ep_w, _)) = exposed {
         f = keep_clear(f, ep_w / 2.0 + NO_LEAD_GAP);
     }
-    if f.len[1] < 0.2 {
+    // A row longer than the side it should be on: the name gives the body's sides
+    // the other way round. TI's DQA0010B is a `2.5x1.0` with its rows 1.0 apart.
+    let row_end = (n as f64 / 2.0 - 1.0) / 2.0 * pitch + width[1] / 2.0;
+    // Bodies in odd sizes are one maker's own. KiCad's 2.0 × 2.2 from onsemi, for
+    // one, has longer terminals and its middle pad off centre.
+    let odd = |v: f64| !near((v * 2.0).round() / 2.0, v);
+    let set_back = exposed.is_some_and(|(ew, eh)| {
+        let is = |b: &[f64; 4]| near(b[0], w) && near(b[1], h) && near(b[2], ew) && near(b[3], eh);
+        kind == "WSON" && SET_BACK.iter().any(is)
+    });
+    if f.len[1] < 0.2 || row_end > h / 2.0 || odd(w) || odd(h) || set_back {
         return Err(Missing::Drawing);
     }
     Ok(Part {
@@ -712,11 +850,25 @@ fn two_ends(kind: Kind, f: Foot) -> Part {
 }
 
 fn chip(name: &Name) -> Result<Part, Missing> {
-    let code = match name.head {
-        "R" | "C" | "L" | "D" | "LED" | "Fuse" | "FB" => name.rest.first().copied(),
-        bare => Some(bare),
+    // What the letters stand for decides whose drawing it is. A bare code is a
+    // resistor or a capacitor.
+    let first = name.rest.first().copied();
+    let (table, code) = match name.head {
+        "R" | "C" => (CHIPS, first),
+        "LED" => (LEDS, first),
+        "L" | "FB" => (INDUCTORS, first),
+        "Fuse" => (FUSES, first),
+        bare => (CHIPS, Some(bare)),
     };
-    let hit = CHIPS.iter().find(|(c, _)| Some(*c) == code);
+    // `_1608Metric_Pad1.05x0.95mm_HandSolder` is the same part;
+    // `_ReverseMount_Hole1.8x2.4mm` is not.
+    let same = |t: &&str| {
+        Some(*t) == code || t.ends_with("Metric") || t.starts_with("Pad") || *t == "HandSolder"
+    };
+    if !name.rest.iter().all(same) {
+        return Err(Missing::Drawing);
+    }
+    let hit = table.iter().find(|(c, _)| Some(*c) == code);
     hit.map(|(_, f)| two_ends(Kind::Chip, *f))
         .ok_or(Missing::Drawing)
 }
@@ -762,7 +914,7 @@ fn crystal(name: &Name, pins: u32) -> Result<Part, Missing> {
 
 fn diode(name: &Name) -> Result<Part, Missing> {
     let (head, rest) = match (name.head, name.rest.split_first()) {
-        ("D" | "LED", Some((first, rest))) => (*first, rest),
+        ("D", Some((first, rest))) => (*first, rest),
         _ => (name.head, &name.rest[..]),
     };
     let head = match head {
@@ -837,7 +989,7 @@ fn header(name: &Name) -> Result<Part, Missing> {
         return Err(Missing::Drawing);
     };
     // Which row pin 1 of a two-row socket is in depends on the maker.
-    let plain = name.rest.iter().all(|t| known(&t));
+    let plain = name.rest.iter().all(known);
     if !plain || rows == 0 || cols == 0 || rows > if socket { 1 } else { 2 } {
         return Err(Missing::Drawing);
     }
@@ -857,11 +1009,80 @@ fn header(name: &Name) -> Result<Part, Missing> {
     Ok(through(pins))
 }
 
+/// `JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical`.
+fn jst(name: &Name) -> Result<Part, Missing> {
+    let [_, number, rest @ ..] = &name.rest[..] else {
+        return Err(Missing::InName(
+            "the maker's part number (`JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical`)",
+        ));
+    };
+    if number.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Missing::InName(
+            "the maker's part number (`JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical`)",
+        ));
+    }
+    if number.contains("-SM") {
+        return Err(Missing::Unlike("a surface-mounted header, and gets holes"));
+    }
+    // JST writes `B4B-PH-K-S` on the lead-free one.
+    let number = match number.strip_suffix("-S") {
+        Some(plain) if plain.ends_with("-K") => plain,
+        _ => number,
+    };
+    let count = |j: &Jst| -> Option<u32> {
+        let n = number.strip_prefix(j.number.0)?.strip_suffix(j.number.1)?;
+        n.parse().ok().filter(|n| (j.pins)(*n))
+    };
+    let (j, n) = (JST.iter())
+        .find_map(|j| Some((j, count(j)?)))
+        .ok_or(Missing::Drawing)?;
+    // What else the name says must be the same part.
+    let agrees = |t: &&str| {
+        size(t).is_some_and(|(rows, pins)| near(rows, 1.0) && near(pins, n.into()))
+            || *t == j.way
+            || (t.strip_prefix('P').and_then(|p| p.strip_suffix("mm")))
+                .and_then(crate::outline::number)
+                .is_some_and(|p| near(p, j.pitch))
+    };
+    if !rest.iter().all(agrees) {
+        return Err(Missing::Drawing);
+    }
+    let (drill, pad) = match (j.number, n) {
+        // JST: 0.7 +0.1/0. The top of that, because a square post of 0.50 is 0.707
+        // across. JST asks for larger holes in hard boards, FR-4 is one. A 1.4 pad
+        // leaves a ring of 0.3.
+        ((_, "B-PH-K"), _) => (0.8, 1.4),
+        // JST: 1.0 ± 0.05 for the upright one with 2 pins, 0.9 +0.1/0 for all
+        // others. The middle of both; the post is 0.905 across.
+        (("B", _), 2) => (1.0, 1.6),
+        _ => (0.95, 1.6),
+    };
+    let end = (n as f64 - 1.0) / 2.0 * j.pitch;
+    let pin = |i: u32| Pin {
+        num: (i + 1).to_string(),
+        x: i as f64 * j.pitch - end,
+        y: 0.0,
+        across: j.post,
+        drill,
+        pad,
+    };
+    let [side, front, back] = j.body;
+    Ok(Part {
+        body: Some((-end - side, -back, end + side, front)),
+        ..through((0..n).map(pin).collect())
+    })
+}
+
 fn radial(name: &Name) -> Result<Part, Missing> {
     let sizes = (name.after("D"), name.after("P"));
     let (Some(can), Some(pitch)) = sizes else {
         return Err(Missing::InName("the can's diameter and the pin pitch"));
     };
+    // Holes for two pitches (`_P5.00mm_P7.50mm`) are another footprint.
+    let pitches = name.rest.iter().filter(|t| t.starts_with('P')).count();
+    if pitches != 1 {
+        return Err(Missing::Drawing);
+    }
     let hit = RADIAL
         .iter()
         .find(|(d, p, _)| near(*d, can) && near(*p, pitch));

@@ -62,14 +62,20 @@ fn size(p: &Pad) -> (f64, f64) {
     )
 }
 
-fn overlap(a: &Pad, b: &Pad) -> bool {
+/// Share of the smaller of two pads that lies on the other; `None` when they
+/// don't meet.
+fn overlap(a: &Pad, b: &Pad) -> Option<f64> {
     let ((aw, ah), (bw, bh)) = (size(a), size(b));
-    (a.position.x - b.position.x).abs() < (aw + bw) / 2.0
-        && (a.position.y - b.position.y).abs() < (ah + bh) / 2.0
+    let shared = |d: f64, p: f64, q: f64| ((p + q) / 2.0 - d.abs()).min(p).min(q);
+    let w = shared(a.position.x - b.position.x, aw, bw);
+    let h = shared(a.position.y - b.position.y, ah, bh);
+    let smaller = (aw * ah).min(bw * bh);
+    (w > 0.0 && h > 0.0).then(|| if smaller > 0.0 { w * h / smaller } else { 1.0 })
 }
 
-/// Every one of our pads lies on KiCad's pad of the same number, and on no
-/// other. Pins through the board may have another origin.
+/// Every one of our pads and pegs has KiCad's of the same number and kind under at
+/// least half of it, and touches no other, except where KiCad too has two pads on
+/// each other. Pins through the board may have another origin.
 fn same_places(ours: &[Pad], kicad: &[Pad]) -> bool {
     let through = ours.iter().any(|p| p.pad_type == PadType::THT);
     let shift = match (ours.first(), kicad.iter().find(|p| p.number == "1")) {
@@ -80,8 +86,12 @@ fn same_places(ours: &[Pad], kicad: &[Pad]) -> bool {
         let mut p = p.clone();
         p.position.x += shift.0;
         p.position.y += shift.1;
-        let hits = || kicad.iter().filter(|k| overlap(&p, k));
-        hits().any(|k| k.number == p.number) && hits().all(|k| k.number == p.number)
+        let hits = || kicad.iter().filter_map(|k| Some((k, overlap(&p, k)?)));
+        hits().any(|(k, on)| k.number == p.number && k.pad_type == p.pad_type && on >= 0.5)
+            && hits().all(|(k, _)| {
+                let on_it = |o: &Pad| o.number == p.number && o.position == k.position;
+                kicad.iter().any(on_it)
+            })
     })
 }
 
@@ -91,7 +101,7 @@ fn built_in_footprints_match_kicads() {
     let root = std::env::var("VCAD_KICAD_FOOTPRINTS").expect("VCAD_KICAD_FOOTPRINTS is set");
     // family → [ours passes, ours stops, passes and KiCad's stops, elsewhere]
     let mut count: BTreeMap<String, [usize; 4]> = BTreeMap::new();
-    let (mut elsewhere, mut kicad_stops) = (Vec::new(), Vec::new());
+    let (mut elsewhere, mut kicad_stops, mut passes) = (Vec::new(), Vec::new(), Vec::new());
     for dir in std::fs::read_dir(root).expect("the library") {
         let dir = dir.expect("an entry").path();
         if dir.extension().is_none_or(|e| e != "pretty") {
@@ -111,7 +121,7 @@ fn built_in_footprints_match_kicads() {
             let mut kicad: Vec<Pad> = def
                 .pads
                 .iter()
-                .filter(|p| p.pad_type != PadType::NPTH && !p.number.is_empty())
+                .filter(|p| p.pad_type == PadType::NPTH || !p.number.is_empty())
                 .filter(|p| !p.layers.iter().all(|l| l.starts_with("B.")))
                 .map(|p| Pad {
                     number: p.number.clone(),
@@ -124,7 +134,8 @@ fn built_in_footprints_match_kicads() {
                     layers: Vec::new(),
                 })
                 .collect();
-            let numbers: std::collections::BTreeSet<_> = kicad.iter().map(|p| &p.number).collect();
+            let pins = kicad.iter().filter(|p| p.pad_type != PadType::NPTH);
+            let numbers: std::collections::BTreeSet<_> = pins.map(|p| &p.number).collect();
             let found = resolve_footprint(name, numbers.len() as u32);
             let (true, Some(family), Some(t)) = (found.matched, found.family, found.template)
             else {
@@ -136,14 +147,15 @@ fn built_in_footprints_match_kicads() {
                 continue;
             }
             row[0] += 1;
+            passes.push(format!("{family} {name}"));
             if let Some(why) = stops(name, kicad.clone(), BoardY::Down) {
                 row[2] += 1;
                 kicad_stops.push(format!("{family}: {why}"));
             }
             flip_footprint_y(&mut kicad, &mut []);
-            // These number their pads by terminal: 1 = gate, 2 = source, 3 = drain.
-            let by_terminal = ["TOLL", "PowerSON8", "TO-277A"].contains(&family.as_str());
-            if !by_terminal && !same_places(&t.pads, &kicad) {
+            // Same numbers in KiCad, but shapes with fingers that boxes can't compare.
+            let fingers = family == "TOLL";
+            if !fingers && !same_places(&t.pads, &kicad) {
                 row[3] += 1;
                 elsewhere.push(format!("{family}: {name}"));
             }
@@ -153,6 +165,8 @@ fn built_in_footprints_match_kicads() {
     for (family, n) in &count {
         eprintln!("{family}: {n:?}");
     }
+    passes.sort();
+    eprintln!("passes:\n  {}", passes.join("\n  "));
     eprintln!("KiCad's own pads stop:\n  {}", kicad_stops.join("\n  "));
     assert!(
         elsewhere.is_empty(),
