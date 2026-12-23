@@ -7239,6 +7239,25 @@ mod ecad_wasm {
         serde_json::to_string(&pcb).map_err(|e| JsError::new(&e.to_string()))
     }
 
+    /// Check the built-in footprints on a board stored with `y` ("up" or
+    /// "down") against the real parts
+    /// (`vcad_ecad_symbols::footprint_check::footprint_faults`).
+    ///
+    /// # Returns
+    /// JSON array of `{ ref, footprint, message, blocks }`; empty when all fit.
+    #[wasm_bindgen(js_name = ecadFootprintFaults)]
+    pub fn ecad_footprint_faults(pcb_json: &str, y: &str) -> Result<String, JsError> {
+        use vcad_ir::board_frame::BoardY;
+        let pcb: Pcb = serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let y = match y {
+            "up" => BoardY::Up,
+            "down" => BoardY::Down,
+            other => return Err(JsError::new(&format!("y must be up or down, not {other:?}"))),
+        };
+        let faults = vcad_ecad_symbols::footprint_check::footprint_faults(&pcb, y);
+        serde_json::to_string(&faults).map_err(|e| JsError::new(&e.to_string()))
+    }
+
     /// Move a placed part: position, rotation and side
     /// (`vcad_ecad_symbols::side::place_part`). A part that changes sides is
     /// mirrored and changes layers as in KiCad.

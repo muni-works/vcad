@@ -8,6 +8,7 @@ import type { Footprint, Pcb } from "@vcad/ir";
 import {
   createSchematic,
   describePcb,
+  listFootprints,
   exportGerber,
   exportKicad,
   placeComponents,
@@ -300,6 +301,45 @@ describe("what can't be exported", () => {
     expect(json(await validateForFab({ document_id: id })).verdict).not.toBe("ready");
     expect(text(await validateForFab({ document_id: id }))).toContain("another program");
     expect(json(await describePcb({ document_id: id })).exportability.gerber_exportable).toBe(false);
+  });
+});
+
+describe("list_footprints", () => {
+  const families = json(listFootprints({})).families as Array<Record<string, any>>;
+
+  it.each(families.map((f) => [f.family, f] as const))("says whether %s can be exported", async (_, f) => {
+    const id = await make([{ ref: "X1", footprint: f.example, pins: f.example_pins, at: [30, 20, 0] }]);
+    const result = await kicad(id);
+    expect(result.isError ?? false, text(result)).toBe(f.needs_own_pads === true);
+  });
+});
+
+describe("a pin called EP", () => {
+  const middle = (extra: string[]) =>
+    createSchematic({
+      components: [
+        {
+          ref: "U1",
+          value: "x",
+          footprint: "QFN-16-1EP_3x3mm_P0.5mm_EP1.7x1.7mm",
+          pins: [...pins(16), ...extra.map((number) => ({ number, name: "GND" }))],
+        },
+      ],
+      nets: { GND: ["U1.EP"], A: ["U1.1"] },
+    });
+
+  it("gets the middle pad under its number, and the result says so", async () => {
+    const id = json(await middle(["EP"])).document_id;
+    const placed = json(await placeComponents({ document_id: id, board_width: 30, board_height: 20 }));
+    expect(placed.warnings.join(" ")).toContain("U1: pin EP connected to pad 17");
+    expect(padsOf(board(id)).get("U1.17")!.net).toBe("GND");
+  });
+
+  it("is refused next to a pin with that number", async () => {
+    const id = json(await middle(["EP", "17"])).document_id;
+    const refused = await placeComponents({ document_id: id, board_width: 30, board_height: 20 });
+    expect((refused as Result).isError).toBe(true);
+    expect(text(refused)).toMatch(/U1.*"EP".*"17"/s);
   });
 });
 

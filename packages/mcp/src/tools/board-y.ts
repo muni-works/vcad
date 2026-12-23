@@ -242,7 +242,12 @@ export async function boardForExport(
   const faults = await footprintFaults(pcb, direction.y);
   if (!faults.ok) return refuse(faults.message);
   const blocking = faults.value.filter((f) => f.blocks);
-  if (blocking.length > 0) return refuse(blocking.map((f) => f.message).join(" "));
+  if (blocking.length > 0) {
+    return refuse(
+      `${blocking.map((f) => f.message).join(" ")} Note that place_components lays the whole board out ` +
+        "again, so positions and tracks have to be made again",
+    );
+  }
   notes.push(...faults.value.map((f) => f.message));
 
   if (direction.y === target) return { ok: true, value: { pcb, stored: direction.y, notes } };

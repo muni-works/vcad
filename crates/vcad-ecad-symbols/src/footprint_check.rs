@@ -103,7 +103,8 @@ fn pads_from_above(fp: &Footprint, y: BoardY) -> Option<Vec<Pad>> {
     Some(pads)
 }
 
-const OWN_PADS: &str = "give its pads yourself, as `pads` on the part in place_components";
+const OWN_PADS: &str = "give its pads yourself, as `pads` on the part in create_schematic or \
+                        update_schematic, and run place_components again";
 
 /// What is wrong with one part, and whether it stops the export.
 fn check(name: &str, pads: &[Pad]) -> Option<(String, bool)> {

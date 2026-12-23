@@ -9109,7 +9109,15 @@ interface FootprintFamily {
   pitch_mm: string;
   example: string;
   example_pins: number;
+  /** The built-in pads aren't checked against a drawing, so exports refuse them. */
+  needs_own_pads?: true;
 }
+
+const OWN_PADS_NOTE =
+  "needs_own_pads: these families place and route, but export_kicad and export_gerber refuse their " +
+  "built-in pads, because they aren't checked against a package drawing. Give the part's own `pads` in " +
+  "create_schematic, from its datasheet. For ICs use the full KiCad name with body size and pitch, as in " +
+  "the examples; short names are refused too when they fit several parts.";
 
 /**
  * Discovery catalog mirroring the parametric footprint engine
@@ -9123,34 +9131,34 @@ const FOOTPRINT_FAMILIES: FootprintFamily[] = [
   { family: "SOT-23", label: "Small-outline transistor", aliases: ["SOT-23", "SOT-23-3", "SOT-23-5", "SOT-23-6", "SOT-23-8", "TSOT-23"], kind: "transistor", pins: "3, 5, 6, 8", pitch_mm: "0.95", example: "SOT-23", example_pins: 3 },
   { family: "SOT-223", label: "SOT-223 power package (tab)", aliases: ["SOT-223", "SOT-223-3", "SOT-223-5"], kind: "power", pins: "4, 5, 8", pitch_mm: "2.3", example: "SOT-223", example_pins: 4 },
   { family: "SC-70", label: "SC-70 / SOT-353 / SOT-363", aliases: ["SC-70", "SC-70-5", "SOT-353", "SOT-363"], kind: "transistor", pins: "3, 5, 6", pitch_mm: "0.65", example: "SC-70-5", example_pins: 5 },
-  { family: "SOT-89", label: "SOT-89 power transistor", aliases: ["SOT-89"], kind: "power", pins: "3", pitch_mm: "1.5", example: "SOT-89", example_pins: 3 },
+  { family: "SOT-89", label: "SOT-89 power transistor", aliases: ["SOT-89"], kind: "power", pins: "3", pitch_mm: "1.5", example: "SOT-89", example_pins: 3, needs_own_pads: true },
   { family: "SOD", label: "Small-outline diode", aliases: ["SOD-123", "SOD-323", "SOD-523", "SOD-882"], kind: "diode", pins: "2", pitch_mm: "n/a", example: "SOD-123", example_pins: 2 },
   { family: "DO-214", label: "DO-214 SMD diode (SMA/SMB/SMC)", aliases: ["D_SMA", "D_SMB", "D_SMC", "DO-214AC", "DO-214AA", "DO-214AB", "SMA", "SMB", "SMC"], kind: "diode", pins: "2", pitch_mm: "n/a", example: "D_SMA", example_pins: 2 },
-  { family: "QFN", label: "Quad flat no-lead (thermal pad)", aliases: ["QFN", "VQFN", "UQFN", "WQFN", "TQFN", "DHVQFN"], kind: "ic", pins: "multiple of 4", pitch_mm: "0.4–0.5", example: "QFN-16", example_pins: 16 },
-  { family: "DFN", label: "Dual flat no-lead / SON", aliases: ["DFN", "SON", "WSON"], kind: "ic", pins: "even", pitch_mm: "0.4–0.5", example: "DFN-8", example_pins: 8 },
-  { family: "QFP", label: "Quad flat package (LQFP/TQFP/PQFP)", aliases: ["QFP", "LQFP", "TQFP", "PQFP", "CQFP"], kind: "ic", pins: "multiple of 4, ≥8", pitch_mm: "0.4–0.8", example: "LQFP-48", example_pins: 48 },
+  { family: "QFN", label: "Quad flat no-lead (thermal pad)", aliases: ["QFN", "VQFN", "UQFN", "WQFN", "TQFN", "DHVQFN"], kind: "ic", pins: "multiple of 4", pitch_mm: "0.4–0.5", example: "QFN-16-1EP_3x3mm_P0.5mm_EP1.7x1.7mm", example_pins: 16 },
+  { family: "DFN", label: "Dual flat no-lead / SON", aliases: ["DFN", "SON", "WSON"], kind: "ic", pins: "even", pitch_mm: "0.4–0.5", example: "DFN-8-1EP_3x3mm_P0.65mm_EP1.7x2.05mm", example_pins: 8 },
+  { family: "QFP", label: "Quad flat package (LQFP/TQFP/PQFP)", aliases: ["QFP", "LQFP", "TQFP", "PQFP", "CQFP"], kind: "ic", pins: "multiple of 4, ≥8", pitch_mm: "0.4–0.8", example: "LQFP-48_7x7mm_P0.5mm", example_pins: 48 },
   { family: "SOIC", label: "Small-outline IC (SO/SOP)", aliases: ["SOIC", "SO", "SOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "1.27", example: "SOIC-8", example_pins: 8 },
-  { family: "SSOP", label: "Shrink small-outline (QSOP)", aliases: ["SSOP", "QSOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "0.635–0.65", example: "SSOP-16", example_pins: 16 },
+  { family: "SSOP", label: "Shrink small-outline (QSOP)", aliases: ["SSOP", "QSOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "0.635–0.65", example: "SSOP-16_5.3x6.2mm_P0.65mm", example_pins: 16 },
   { family: "TSSOP", label: "Thin shrink small-outline", aliases: ["TSSOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "0.65", example: "TSSOP-20", example_pins: 20 },
   { family: "HTSSOP", label: "TSSOP with exposed thermal pad (PowerPad)", aliases: ["HTSSOP", "PowerPad", "PowerPAD", "TSSOP-EP", "HTSSOP-16", "PWP"], kind: "ic", pins: "even, ≥4 (+EP)", pitch_mm: "0.65", example: "HTSSOP-16-1EP_4.4x5mm_P0.65mm_EP3.4x5mm", example_pins: 16 },
   { family: "MSOP", label: "Mini small-outline", aliases: ["MSOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "0.65", example: "MSOP-8", example_pins: 8 },
   { family: "VSSOP", label: "Very-thin shrink small-outline", aliases: ["VSSOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "0.5", example: "VSSOP-8", example_pins: 8 },
   { family: "DIP", label: "Dual in-line (through-hole)", aliases: ["DIP", "PDIP"], kind: "ic", pins: "even, ≥4", pitch_mm: "2.54", example: "DIP-8", example_pins: 8 },
   { family: "DPAK", label: "DPAK / TO-252 power tab", aliases: ["DPAK", "TO-252"], kind: "power", pins: "2, 3", pitch_mm: "2.28", example: "TO-252", example_pins: 3 },
-  { family: "D2PAK", label: "D2PAK / TO-263 power tab", aliases: ["D2PAK", "DDPAK", "TO-263"], kind: "power", pins: "2, 3", pitch_mm: "2.54", example: "TO-263", example_pins: 3 },
-  { family: "TO-220", label: "TO-220 / TO-247 (through-hole)", aliases: ["TO-220", "TO-247"], kind: "power", pins: "2, 3", pitch_mm: "2.54", example: "TO-220", example_pins: 3 },
+  { family: "D2PAK", label: "D2PAK / TO-263 power tab", aliases: ["D2PAK", "DDPAK", "TO-263"], kind: "power", pins: "2, 3", pitch_mm: "2.54", example: "TO-263", example_pins: 3, needs_own_pads: true },
+  { family: "TO-220", label: "TO-220 / TO-247 (through-hole)", aliases: ["TO-220", "TO-247"], kind: "power", pins: "2, 3", pitch_mm: "2.54", example: "TO-220", example_pins: 3, needs_own_pads: true },
   { family: "PinHeader", label: "Pin header / socket (RxC grid)", aliases: ["PinHeader", "PinSocket", "Socket_Strip", "IDC-Header"], kind: "connector", pins: "rows × cols", pitch_mm: "2.54 (default)", example: "PinHeader_2x05_P2.54mm", example_pins: 10 },
-  { family: "ScrewTerminal", label: "Screw terminal block", aliases: ["TerminalBlock", "Screw_Terminal"], kind: "connector", pins: "positions", pitch_mm: "5.08 (default)", example: "TerminalBlock_1x02_P5.08mm", example_pins: 2 },
+  { family: "ScrewTerminal", label: "Screw terminal block", aliases: ["TerminalBlock", "Screw_Terminal"], kind: "connector", pins: "positions", pitch_mm: "5.08 (default)", example: "TerminalBlock_1x02_P5.08mm", example_pins: 2, needs_own_pads: true },
   { family: "Electrolytic", label: "Radial electrolytic capacitor", aliases: ["CP_Radial", "C_Radial"], kind: "passive", pins: "2", pitch_mm: "2.0–5.0", example: "CP_Radial_D6.3mm_P2.50mm", example_pins: 2 },
-  { family: "JST-PH", label: "JST PH wire-to-board (2.0mm THT)", aliases: ["JST_PH", "JST-PH"], kind: "connector", pins: "2+", pitch_mm: "2.0", example: "JST_PH_2", example_pins: 2 },
-  { family: "JST-XH", label: "JST XH wire-to-board (2.5mm THT)", aliases: ["JST_XH", "JST-XH"], kind: "connector", pins: "2+", pitch_mm: "2.5", example: "JST_XH_3", example_pins: 3 },
-  { family: "JST-EH", label: "JST EH wire-to-board (2.5mm THT)", aliases: ["JST_EH", "JST-EH"], kind: "connector", pins: "2+", pitch_mm: "2.5", example: "JST_EH_2", example_pins: 2 },
-  { family: "JST-SH", label: "JST SH wire-to-board (1.0mm SMD)", aliases: ["JST_SH", "JST-SH"], kind: "connector", pins: "2+", pitch_mm: "1.0", example: "JST_SH_4", example_pins: 4 },
-  { family: "JST-GH", label: "JST GH wire-to-board (1.25mm SMD)", aliases: ["JST_GH", "JST-GH"], kind: "connector", pins: "2+", pitch_mm: "1.25", example: "JST_GH_4", example_pins: 4 },
-  { family: "Molex-PicoBlade", label: "Molex Pico-Blade (1.25mm SMD)", aliases: ["PicoBlade", "Pico-Blade", "53048", "53261"], kind: "connector", pins: "2+", pitch_mm: "1.25", example: "Molex_PicoBlade_1x04_P1.25mm", example_pins: 4 },
-  { family: "Tag-Connect", label: "Tag-Connect spring-pin programming pads", aliases: ["Tag-Connect", "TagConnect", "TC2030", "TC2050"], kind: "connector", pins: "6 (TC2030), 10 (TC2050)", pitch_mm: "1.27", example: "TC2030", example_pins: 6 },
-  { family: "USB-C", label: "USB-C receptacle (simplified; 16-pin USB 2.0 subset or full 24)", aliases: ["USB_C", "USB-C", "Type-C", "TypeC", "USB-C-16"], kind: "connector", pins: "up to 24 (+4 shield posts)", pitch_mm: "0.5–1.0", example: "USB-C", example_pins: 24 },
-  { family: "USB-Micro-B", label: "USB micro-B receptacle (5 contacts + shield posts)", aliases: ["USB_Micro-B", "USB-Micro", "USB Micro", "MicroUSB", "Micro_USB", "Micro-B"], kind: "connector", pins: "5 (+4 shield posts)", pitch_mm: "0.65", example: "USB_Micro-B_Molex-105017-0001", example_pins: 5 },
+  { family: "JST-PH", label: "JST PH wire-to-board (2.0mm THT)", aliases: ["JST_PH", "JST-PH"], kind: "connector", pins: "2+", pitch_mm: "2.0", example: "JST_PH_2", example_pins: 2, needs_own_pads: true },
+  { family: "JST-XH", label: "JST XH wire-to-board (2.5mm THT)", aliases: ["JST_XH", "JST-XH"], kind: "connector", pins: "2+", pitch_mm: "2.5", example: "JST_XH_3", example_pins: 3, needs_own_pads: true },
+  { family: "JST-EH", label: "JST EH wire-to-board (2.5mm THT)", aliases: ["JST_EH", "JST-EH"], kind: "connector", pins: "2+", pitch_mm: "2.5", example: "JST_EH_2", example_pins: 2, needs_own_pads: true },
+  { family: "JST-SH", label: "JST SH wire-to-board (1.0mm SMD)", aliases: ["JST_SH", "JST-SH"], kind: "connector", pins: "2+", pitch_mm: "1.0", example: "JST_SH_4", example_pins: 4, needs_own_pads: true },
+  { family: "JST-GH", label: "JST GH wire-to-board (1.25mm SMD)", aliases: ["JST_GH", "JST-GH"], kind: "connector", pins: "2+", pitch_mm: "1.25", example: "JST_GH_4", example_pins: 4, needs_own_pads: true },
+  { family: "Molex-PicoBlade", label: "Molex Pico-Blade (1.25mm SMD)", aliases: ["PicoBlade", "Pico-Blade", "53048", "53261"], kind: "connector", pins: "2+", pitch_mm: "1.25", example: "Molex_PicoBlade_1x04_P1.25mm", example_pins: 4, needs_own_pads: true },
+  { family: "Tag-Connect", label: "Tag-Connect spring-pin programming pads", aliases: ["Tag-Connect", "TagConnect", "TC2030", "TC2050"], kind: "connector", pins: "6 (TC2030), 10 (TC2050)", pitch_mm: "1.27", example: "TC2030", example_pins: 6, needs_own_pads: true },
+  { family: "USB-C", label: "USB-C receptacle (simplified; 16-pin USB 2.0 subset or full 24)", aliases: ["USB_C", "USB-C", "Type-C", "TypeC", "USB-C-16"], kind: "connector", pins: "up to 24 (+4 shield posts)", pitch_mm: "0.5–1.0", example: "USB-C", example_pins: 24, needs_own_pads: true },
+  { family: "USB-Micro-B", label: "USB micro-B receptacle (5 contacts + shield posts)", aliases: ["USB_Micro-B", "USB-Micro", "USB Micro", "MicroUSB", "Micro_USB", "Micro-B"], kind: "connector", pins: "5 (+4 shield posts)", pitch_mm: "0.65", example: "USB_Micro-B_Molex-105017-0001", example_pins: 5, needs_own_pads: true },
   { family: "Crystal", label: "SMD crystal (2-pad 5032/6035/7050, 4-pad 3225/2520/2016/1612)", aliases: ["Crystal", "Crystal_SMD", "3225", "2520", "2016", "1612", "5032", "6035", "7050", "XTAL"], kind: "passive", pins: "2 or 4", pitch_mm: "n/a", example: "Crystal_SMD_3225-4Pin_3.2x2.5mm", example_pins: 4 },
 ];
 
@@ -9202,6 +9210,8 @@ export function listFootprints(args: Record<string, unknown>) {
     pins: f.pins,
     pitch_mm: f.pitch_mm,
     example: f.example,
+    example_pins: f.example_pins,
+    ...(f.needs_own_pads ? { needs_own_pads: true } : {}),
   }));
   return {
     content: [
@@ -9211,6 +9221,7 @@ export function listFootprints(args: Record<string, unknown>) {
           success: true,
           count: families.length,
           ...(kind ? { kind } : {}),
+          note: OWN_PADS_NOTE,
           families,
         }),
       },
@@ -9253,13 +9264,14 @@ export function searchFootprints(args: Record<string, unknown>) {
       pins: r.f.pins,
       pitch_mm: r.f.pitch_mm,
       example: r.f.example,
+      ...(r.f.needs_own_pads ? { needs_own_pads: true } : {}),
       score: Math.round(r.score * 100) / 100,
     }));
   return {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify({ success: true, query, count: ranked.length, matches: ranked }),
+        text: JSON.stringify({ success: true, query, count: ranked.length, note: OWN_PADS_NOTE, matches: ranked }),
       },
     ],
   };
