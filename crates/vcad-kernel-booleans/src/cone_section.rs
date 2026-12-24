@@ -190,13 +190,13 @@ pub(crate) fn section(
         let qb = s.dot(e) - k2 * sh * eh;
         let qc = s.norm_squared() - k2 * sh * sh;
         let roots = if qa.abs() < 1e-12 * e.norm_squared().max(1e-12) {
-            [(qb.abs() > 1e-15).then(|| -qc / (2.0 * qb)), None]
+            [(qb.abs() > 1e-15).then_some(-qc / (2.0 * qb)), None]
         } else {
             let disc = qb * qb - qa * qc;
             let root = disc.max(0.0).sqrt();
             [
-                (disc >= 0.0).then(|| (-qb - root) / qa),
-                (disc >= 0.0).then(|| (-qb + root) / qa),
+                (disc >= 0.0).then_some((-qb - root) / qa),
+                (disc >= 0.0).then_some((-qb + root) / qa),
             ]
         };
         let slack = SAME / e.norm().max(SAME);

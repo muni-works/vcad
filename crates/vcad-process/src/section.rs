@@ -22,7 +22,7 @@ fn edge_crossing(axis: Axis, pos: f64, a: geo::Coord<f64>, b: geo::Coord<f64>) -
         Axis::Y => (a.x, a.y, b.x, b.y),
     };
     let crosses = (a_across <= pos && pos < b_across) || (b_across <= pos && pos < a_across);
-    crosses.then(|| a_along + (pos - a_across) * (b_along - a_along) / (b_across - a_across))
+    crosses.then_some(a_along + (pos - a_across) * (b_along - a_along) / (b_across - a_across))
 }
 
 /// Intervals of a single polygon (with holes) along the cut, via even-odd
