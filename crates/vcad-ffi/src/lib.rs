@@ -1565,6 +1565,7 @@ fn is_sheet_metal_op(op: &CsgOp) -> bool {
             | CsgOp::SheetMetalEdgeFlange { .. }
             | CsgOp::SheetMetalHem { .. }
             | CsgOp::SheetMetalJog { .. }
+            | CsgOp::SheetMetalCut { .. }
             | CsgOp::SheetMetalBendRelief { .. }
     )
 }
@@ -1586,6 +1587,7 @@ fn op_child_ids(op: &CsgOp) -> Vec<u64> {
         CsgOp::SheetMetalEdgeFlange { parent, .. }
         | CsgOp::SheetMetalHem { parent, .. }
         | CsgOp::SheetMetalJog { parent, .. }
+        | CsgOp::SheetMetalCut { parent, .. }
         | CsgOp::SheetMetalBendRelief { parent, .. } => vec![*parent],
         _ => vec![],
     }

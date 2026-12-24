@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-24-sheet-cuts",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "feat",
+  "title": "Sheet metal: holes and shaped ends on every flange",
+  "summary": "Cut round holes and closed outlines of lines and arcs out of any panel. Round holes are true circles in the DXF and cylinders in the folded part. A cut that reaches a bend is an error.",
+  "features": ["sheet-metal", "flat-pattern", "dxf", "loon"],
+  "mcpTools": ["sheet_metal_create", "create_cad_loon", "flat_pattern_from_solid"]
+}

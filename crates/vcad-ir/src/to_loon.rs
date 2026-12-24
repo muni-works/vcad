@@ -851,6 +851,33 @@ fn op_to_loon(op: &CsgOp, doc: &Document) -> OpResult {
             node_ref(*parent, doc)
         )),
 
+        CsgOp::SheetMetalCut {
+            parent,
+            panel_id,
+            shape: crate::SheetMetalCutShape::Circle { center, radius },
+        } => OpResult::Ok(format!(
+            "[sheet-hole {} {} {} {} {}]",
+            panel_id,
+            fmt_f64(center.x),
+            fmt_f64(center.y),
+            fmt_f64(2.0 * radius),
+            node_ref(*parent, doc)
+        )),
+
+        CsgOp::SheetMetalCut {
+            parent,
+            panel_id,
+            shape: crate::SheetMetalCutShape::Outline { segments },
+        } => {
+            let segments: Vec<String> = segments.iter().map(fmt_segment).collect();
+            OpResult::Ok(format!(
+                "[sheet-cut {} #[{}] {}]",
+                panel_id,
+                segments.join(" "),
+                node_ref(*parent, doc)
+            ))
+        }
+
         CsgOp::SheetMetalBendRelief {
             parent,
             width,
@@ -861,6 +888,25 @@ fn op_to_loon(op: &CsgOp, doc: &Document) -> OpResult {
             fmt_f64(depth.unwrap_or(0.0)),
             node_ref(*parent, doc)
         )),
+    }
+}
+
+/// One piece of an outline as `[line …]` or `[arc …]`.
+fn fmt_segment(segment: &SketchSegment2D) -> String {
+    let numbers = |v: &[f64]| v.iter().map(|&x| fmt_f64(x)).collect::<Vec<_>>().join(" ");
+    match segment {
+        SketchSegment2D::Line { start, end } => {
+            format!("[line {}]", numbers(&[start.x, start.y, end.x, end.y]))
+        }
+        SketchSegment2D::Arc {
+            start,
+            end,
+            center,
+            ccw,
+        } => format!(
+            "[arc {} {ccw}]",
+            numbers(&[start.x, start.y, end.x, end.y, center.x, center.y])
+        ),
     }
 }
 
@@ -946,6 +992,7 @@ fn get_child_ids(op: &CsgOp) -> Vec<NodeId> {
         CsgOp::SheetMetalEdgeFlange { parent, .. }
         | CsgOp::SheetMetalJog { parent, .. }
         | CsgOp::SheetMetalHem { parent, .. }
+        | CsgOp::SheetMetalCut { parent, .. }
         | CsgOp::SheetMetalBendRelief { parent, .. } => vec![*parent],
 
         _ => vec![],

@@ -150,6 +150,37 @@ export const sheetMetalCreateSchema = {
         required: ["edge_index", "length"],
       },
     },
+    cuts: {
+      type: "array" as const,
+      description:
+        "Optional holes and cut-outs in any panel, square through the sheet, applied after all flanges. Coordinates (mm) are the panel's own: on the base (panel 0) those of its outline; on a flange x runs along the bend, from the start of the edge it was folded off (edges run CCW), and y away from the bend, starting where the bend ends. A round hole is `{panel_id, x, y, diameter}` and a true CIRCLE in the DXF. Any other shape is `{panel_id, outline: [[x, y], ...]}`, or with arcs `{panel_id, segments: [{type: \"Line\", start: {x,y}, end: {x,y}}, {type: \"Arc\", start, end, center, ccw}, ...]}` end to end and closed. Shape a flange's end by cutting away what is not wanted; the outline may reach past the panel. A cut that reaches a bend, misses its panel or divides it is an error.",
+      items: {
+        type: "object" as const,
+        properties: {
+          panel_id: {
+            type: "number" as const,
+            description:
+              "Panel to cut: 0 = base (default), then one per flange in order.",
+          },
+          x: { type: "number" as const, description: "Centre of a round hole (mm)." },
+          y: { type: "number" as const, description: "Centre of a round hole (mm)." },
+          diameter: {
+            type: "number" as const,
+            description: "Diameter of a round hole (mm).",
+          },
+          outline: {
+            type: "array" as const,
+            description: "Closed polygon to cut out, `[x, y]` or `{x, y}` points.",
+            items: { type: "array" as const },
+          },
+          segments: {
+            type: "array" as const,
+            description: "Closed outline of lines and arcs to cut out.",
+            items: { type: "object" as const },
+          },
+        },
+      },
+    },
     jogs: {
       type: "array" as const,
       description:
@@ -287,7 +318,7 @@ export function sheetMetalUnfold(
   return textResult({
     flat_pattern: rendered.flatPattern,
     ...(includeDxf ? { dxf: rendered.dxf } : {}),
-    note: "The DXF is a fab-ready merged silhouette: one closed exterior LWPOLYLINE plus hole loops on CUT, DASHED bend centerlines (on the allowance midline) on BEND_UP/BEND_DOWN, and any surface markings as open polylines on ENGRAVE (select the laser-marking/engraving service for that layer in the fab's UI). DXF carries no bend angles — you enter those in the fab's UI. For zero data entry, export the folded body as STEP instead (export_cad with a .step filename); bends are auto-detected by the shop, but radii/K must match their tooling at model time (use shop_profile in sheet_metal_create).",
+    note: "The DXF is a fab-ready merged silhouette: one closed exterior LWPOLYLINE plus the holes on CUT (round ones as CIRCLE), DASHED bend centerlines (on the allowance midline) on BEND_UP/BEND_DOWN, and any surface markings as open polylines on ENGRAVE (select the laser-marking/engraving service for that layer in the fab's UI). DXF carries no bend angles — you enter those in the fab's UI. For zero data entry, export the folded body as STEP instead (export_cad with a .step filename); bends are auto-detected by the shop, but radii/K must match their tooling at model time (use shop_profile in sheet_metal_create).",
   });
 }
 
@@ -728,7 +759,7 @@ export const toolDefs: ToolDef[] = [
     name: "sheet_metal_create",
     pack: "sheet_metal",
     description:
-      "Create a sheet-metal part: a rectangular or polygon base flange plus an ordered chain of edge flanges (hems and jogs are refused for now). Supports `shop_profile` (e.g. \"sendcutsend\") to resolve bend radii/K-factors from the fab's published catalog, `bend_relief` to cut relief notches at bend ends, and `engravings` (text labels via a built-in single-stroke font, or raw polylines) surface-marked on the base flange — no material removal, exempt from min-feature DFM, emitted on the DXF ENGRAVE layer. Returns a `document_id` (usable with sheet_metal_unfold/check, inspect_cad, export_cad, open_in_app), the panel/bend model summary, flat bbox + area, and DFM violations. In `model.bends`, `direction` is what the author set and `drawn_direction` is the label in the flat pattern and DXF (Up = toward you as drawn); the shop bends by `drawn_direction`.",
+      "Create a sheet-metal part: a rectangular or polygon base flange plus an ordered chain of edge flanges (hems and jogs are refused for now), with `cuts` for holes and shaped ends on any panel. Supports `shop_profile` (e.g. \"sendcutsend\") to resolve bend radii/K-factors from the fab's published catalog, `bend_relief` to cut relief notches at bend ends, and `engravings` (text labels via a built-in single-stroke font, or raw polylines) surface-marked on the base flange — no material removal, exempt from min-feature DFM, emitted on the DXF ENGRAVE layer. Returns a `document_id` (usable with sheet_metal_unfold/check, inspect_cad, export_cad, open_in_app), the panel/bend model summary, flat bbox + area, and DFM violations. In `model.bends`, `direction` is what the author set and `drawn_direction` is the label in the flat pattern and DXF (Up = toward you as drawn); the shop bends by `drawn_direction`.",
     inputSchema: sheetMetalCreateSchema,
     handler: (a, c) => sheetMetalCreate(a, c.engine),
     behavior: behavior({ writesDoc: true, geometry: true, mount: true }),

@@ -28,6 +28,7 @@
 pub mod base_flange;
 pub mod bend_table;
 pub mod cost;
+pub mod cut;
 pub mod dxf;
 pub mod edge_flange;
 pub mod flatten;
@@ -52,6 +53,7 @@ pub use base_flange::{
 };
 pub use bend_table::{BendAllowance, BendTable, KFactorSource};
 pub use cost::{estimate_cost, CostBreakdown, CostRates};
+pub use cut::{cut_panel, round_hole, CutError, CutSegment, CutShape};
 pub use dxf::{
     flat_pattern_to_dxf, flat_pattern_to_dxf_with, nested_dxf, DxfOptions, NestedPlacement,
 };

@@ -813,6 +813,47 @@ describe("sheet-metal tools", () => {
     ).toThrow(/no engraving glyph/);
   });
 
+  it("sheet_metal_create cuts holes and shapes into every panel", () => {
+    const part = (cuts: unknown[]) =>
+      sheetMetalCreate(
+        {
+          width: 100,
+          depth: 60,
+          thickness: 2,
+          material: "Al-soft",
+          flanges: [{ edge_index: 1, length: 40, radius: 2, manual_k: 0.44 }],
+          cuts,
+        },
+        engine,
+      ).content[0].text;
+    const created = JSON.parse(
+      part([
+        { x: 30, y: 20, diameter: 8 },
+        { panel_id: 1, x: 15, y: 18, diameter: 5 },
+        { panel_id: 1, outline: [[-1, 41], [-1, 30], [10, 41]] },
+      ]),
+    );
+    const { dxf } = JSON.parse(
+      sheetMetalUnfold({ document_id: created.document_id }, engine).content[0].text,
+    );
+    const circles = [
+      ...dxf.matchAll(/0\nCIRCLE\n8\nCUT\n10\n(\S+)\n20\n(\S+)\n40\n(\S+)/g),
+    ].map((m: RegExpMatchArray) => m.slice(1).map(Number));
+    // On the flange x runs along the edge at x = 100, and y starts one bend
+    // allowance past it.
+    const allowance = (Math.PI / 2) * (2 + 0.44 * 2);
+    expect(circles).toHaveLength(2);
+    [[30, 20, 4], [100 + allowance + 18, 15, 2.5]].forEach((hand, i) =>
+      hand.forEach((x, k) => expect(circles[i][k]).toBeCloseTo(x, 2)),
+    );
+    expect(dxf.match(/0\nLWPOLYLINE\n8\nCUT\n/g)).toHaveLength(1);
+
+    expect(() => part([{ panel_id: 1, x: 30, y: 2, diameter: 5 }])).toThrow(
+      /reaches into bend 0/,
+    );
+    expect(() => part([{ panel_id: 1, x: 30 }])).toThrow(/diameter/);
+  });
+
   it("inspect_cad center of mass stays inside the bounding box", () => {
     // Regression: this flange chain tessellates to a non-watertight mesh
     // whose signed-volume integral partially cancels, which used to throw

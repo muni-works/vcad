@@ -1539,6 +1539,24 @@ pub enum CsgOp {
     },
 
     #[tool(hidden)]
+    /// Sheet-metal cut — cuts a round hole or a closed outline out of any
+    /// panel, square through the sheet: holes, windows, shaped edges. Given in
+    /// the panel's own flat coordinates: on the base flange those of its
+    /// outline; on a flange X runs along the bend, from the start of the edge
+    /// it was folded off, and Y away from the bend, starting where the bend
+    /// ends. A cut that reaches a bend is refused. Fold a panel's flanges
+    /// before cutting its outline.
+    SheetMetalCut {
+        /// Parent node (must produce a sheet-metal model).
+        #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
+        parent: NodeId,
+        /// Panel to cut (0 = base, then one per flange in order).
+        panel_id: usize,
+        /// What to cut out.
+        shape: SheetMetalCutShape,
+    },
+
+    #[tool(hidden)]
     /// Sheet-metal bend relief — cuts relief notches at the ends of every
     /// bend whose parent material sits in the deformation zone. Applied
     /// after all other ops in the chain; affects the 3D body, the flat
@@ -1594,6 +1612,7 @@ impl CsgOp {
             CsgOp::SheetMetalEdgeFlange { parent, .. }
             | CsgOp::SheetMetalJog { parent, .. }
             | CsgOp::SheetMetalHem { parent, .. }
+            | CsgOp::SheetMetalCut { parent, .. }
             | CsgOp::SheetMetalBendRelief { parent, .. } => vec![*parent],
             CsgOp::Cube { .. }
             | CsgOp::Cylinder { .. }
@@ -1646,6 +1665,7 @@ impl CsgOp {
             CsgOp::SheetMetalEdgeFlange { parent, .. }
             | CsgOp::SheetMetalJog { parent, .. }
             | CsgOp::SheetMetalHem { parent, .. }
+            | CsgOp::SheetMetalCut { parent, .. }
             | CsgOp::SheetMetalBendRelief { parent, .. } => vec![parent],
             CsgOp::Cube { .. }
             | CsgOp::Cylinder { .. }
@@ -1721,6 +1741,7 @@ impl CsgOp {
             | CsgOp::SheetMetalEdgeFlange { .. }
             | CsgOp::SheetMetalJog { .. }
             | CsgOp::SheetMetalHem { .. }
+            | CsgOp::SheetMetalCut { .. }
             | CsgOp::SheetMetalBendRelief { .. } => false,
         }
     }
@@ -1756,6 +1777,27 @@ pub enum SheetMetalEngraving {
         /// Baseline rotation (radians CCW from +X). Default 0.
         #[serde(default)]
         angle: f64,
+    },
+}
+
+/// What a [`CsgOp::SheetMetalCut`] takes out of its panel (mm, in the panel's
+/// own flat coordinates).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-rs", ts(export, export_to = "bindings/"))]
+#[serde(tag = "type")]
+pub enum SheetMetalCutShape {
+    /// A round hole. A true circle in the DXF.
+    Circle {
+        /// Centre.
+        center: Vec2,
+        /// Radius (mm).
+        radius: f64,
+    },
+    /// A closed outline of lines and arcs, end to end, in either direction.
+    Outline {
+        /// The pieces, each starting where the one before ends.
+        segments: Vec<SketchSegment2D>,
     },
 }
 

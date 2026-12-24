@@ -32,6 +32,7 @@
 use vcad_kernel_math::{Point2, Point3, Transform, Vec3};
 use vcad_kernel_sheet::model::{Bend, Frame, SheetMetalModel};
 use vcad_kernel_sheet::poly2d::{self, Poly};
+use vcad_kernel_sheet::round_hole;
 use vcad_kernel_sketch::{SketchProfile, SketchSegment};
 
 use crate::Solid;
@@ -318,17 +319,40 @@ fn extrude_panel_poly(poly: &Poly, frame: &Frame, t: f64) -> Result<Solid, Strin
             continue;
         }
         let mut ring = hole.clone();
+        let hole_base = offset_point(frame.origin, n, -t * 0.5 - 1.0);
         // Hole rings are CW (panel convention); the prism profile wants CCW.
         if poly2d::signed_area_f(&ring) < 0.0 {
             ring.reverse();
         }
-        let hole_base = offset_point(frame.origin, n, -t * 0.5 - 1.0);
-        let hole_profile = ring_profile(hole_base, frame.x_dir, frame.y_dir, &ring)?;
+        let hole_profile = match round_hole(&ring) {
+            // A true cylinder, not one flat per corner.
+            Some((center, radius)) => circle_profile(hole_base, frame, center, radius)?,
+            None => ring_profile(hole_base, frame.x_dir, frame.y_dir, &ring)?,
+        };
         let prism = Solid::extrude(hole_profile, n * (t + 2.0))
             .map_err(|e| format!("hole extrude: {e:?}"))?;
         slab = slab.difference(&prism);
     }
     Ok(slab)
+}
+
+/// A circle as a [`SketchProfile`] of two half arcs.
+fn circle_profile(
+    origin: Point3,
+    frame: &Frame,
+    center: Point2,
+    radius: f64,
+) -> Result<SketchProfile, String> {
+    let at = |x: f64| Point2::new(center.x + x, center.y);
+    let half = |start, end| SketchSegment::Arc {
+        start,
+        end,
+        center,
+        ccw: true,
+    };
+    let segments = vec![half(at(radius), at(-radius)), half(at(-radius), at(radius))];
+    SketchProfile::new(origin, frame.x_dir, frame.y_dir, segments)
+        .map_err(|e| format!("hole profile: {e:?}"))
 }
 
 /// Build a closed line-segment [`SketchProfile`] from a 2D ring.

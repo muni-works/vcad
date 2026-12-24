@@ -1315,6 +1315,7 @@ fn assemble(
         model.push_panel(Panel {
             outline: g.outline.clone(),
             holes: g.holes.clone(),
+            outline_cut: false,
             frame_bent: frame,
             frame_flat: frame,
             incident_bends: Vec::new(),

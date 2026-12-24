@@ -58,6 +58,8 @@ pub enum EdgeFlangeError {
         /// Inside bend radius that was queried (mm).
         radius: f64,
     },
+    /// The panel's outline has been cut, so its edges have new numbers.
+    OutlineCut(PanelId),
     /// Jogs came out as a U instead of a Z (see [`crate::jog`]).
     JogRefused,
 }
@@ -76,6 +78,10 @@ impl std::fmt::Display for EdgeFlangeError {
             ),
             EdgeFlangeError::NonPositive(name, v) => write!(f, "{name} must be > 0, got {v}"),
             EdgeFlangeError::AngleTooLarge(a) => write!(f, "angle must be in (0, π], got {a}"),
+            EdgeFlangeError::OutlineCut(p) => write!(
+                f,
+                "a cut has changed the outline of panel {p} and its edges are numbered anew: fold its flanges first, then cut"
+            ),
             EdgeFlangeError::JogRefused => write!(
                 f,
                 "jogs are refused for now, they came out as a U instead of a Z. Use two edge flanges with the same direction: the planes end up riser length + 2 x inside radius + thickness apart"
@@ -145,6 +151,9 @@ pub fn add_edge_flange(
     }
 
     let parent = &model.panels[params.panel];
+    if parent.outline_cut {
+        return Err(EdgeFlangeError::OutlineCut(params.panel));
+    }
     let n = parent.outline.len();
     if n < 3 || params.edge_index >= n {
         return Err(EdgeFlangeError::EdgeOutOfRange {
@@ -237,6 +246,7 @@ pub fn add_edge_flange(
     let child_panel = Panel {
         outline: child_outline,
         holes: Vec::new(),
+        outline_cut: false,
         frame_bent: child_frame_bent,
         frame_flat: child_frame_flat,
         incident_bends: Vec::new(),

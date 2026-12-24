@@ -2098,6 +2098,7 @@ fn evaluate_op_timed(
         | CsgOp::SheetMetalEdgeFlange { .. }
         | CsgOp::SheetMetalHem { .. }
         | CsgOp::SheetMetalJog { .. }
+        | CsgOp::SheetMetalCut { .. }
         | CsgOp::SheetMetalBendRelief { .. }
             if FOLD_SHEET_METAL.with(|f| f.get()) =>
         {
@@ -2116,6 +2117,7 @@ fn evaluate_op_timed(
         | CsgOp::SheetMetalEdgeFlange { .. }
         | CsgOp::SheetMetalHem { .. }
         | CsgOp::SheetMetalJog { .. }
+        | CsgOp::SheetMetalCut { .. }
         | CsgOp::SheetMetalBendRelief { .. } => Ok(None),
     }
 }
@@ -2164,7 +2166,7 @@ fn build_sheet_model(
     nodes: &HashMap<NodeId, vcad_ir::Node>,
 ) -> Result<vcad_kernel::vcad_kernel_sheet::SheetMetalModel, EvalError> {
     use vcad_kernel::vcad_kernel_sheet::{
-        add_edge_flange, base_flange_polygon_with_holes, base_flange_rect,
+        add_edge_flange, base_flange_polygon_with_holes, base_flange_rect, cut_panel,
         edge_flange::EdgeFlangeParams,
         jog::{add_jog, JogParams},
         relief::{apply_bend_relief, ReliefParams},
@@ -2288,6 +2290,18 @@ fn build_sheet_model(
             Ok(model)
         }
 
+        CsgOp::SheetMetalCut {
+            parent,
+            panel_id,
+            shape,
+        } => {
+            let parent_op = &nodes.get(parent).ok_or(EvalError::MissingNode(*parent))?.op;
+            let mut model = build_sheet_model(parent_op, nodes)?;
+            cut_panel(&mut model, *panel_id, &to_cut_shape(shape))
+                .map_err(|e| sm(format!("cut in panel {panel_id}: {e}")))?;
+            Ok(model)
+        }
+
         CsgOp::SheetMetalBendRelief {
             parent,
             width,
@@ -2314,6 +2328,40 @@ fn build_sheet_model(
             "sheet-metal chain references {}, which is not a sheet-metal operation",
             op_name(op)
         ))),
+    }
+}
+
+/// Map the IR's cut onto the kernel's.
+fn to_cut_shape(shape: &vcad_ir::SheetMetalCutShape) -> vcad_kernel::vcad_kernel_sheet::CutShape {
+    use vcad_kernel::vcad_kernel_sheet::{CutSegment, CutShape};
+    let p = |v: &vcad_ir::Vec2| vcad_kernel_math::Point2::new(v.x, v.y);
+    match shape {
+        vcad_ir::SheetMetalCutShape::Circle { center, radius } => CutShape::Circle {
+            center: p(center),
+            radius: *radius,
+        },
+        vcad_ir::SheetMetalCutShape::Outline { segments } => CutShape::Outline(
+            segments
+                .iter()
+                .map(|s| match s {
+                    vcad_ir::SketchSegment2D::Line { start, end } => CutSegment::Line {
+                        start: p(start),
+                        end: p(end),
+                    },
+                    vcad_ir::SketchSegment2D::Arc {
+                        start,
+                        end,
+                        center,
+                        ccw,
+                    } => CutSegment::Arc {
+                        start: p(start),
+                        end: p(end),
+                        center: p(center),
+                        ccw: *ccw,
+                    },
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -3695,6 +3743,7 @@ pub(crate) fn op_name(op: &CsgOp) -> String {
         CsgOp::SheetMetalHem { .. } => "SheetMetalHem",
         CsgOp::SheetMetalJog { .. } => "SheetMetalJog",
         CsgOp::SheetMetalBaseFlangePolygon { .. } => "SheetMetalBaseFlangePolygon",
+        CsgOp::SheetMetalCut { .. } => "SheetMetalCut",
         CsgOp::SheetMetalBendRelief { .. } => "SheetMetalBendRelief",
     }
     .to_string()

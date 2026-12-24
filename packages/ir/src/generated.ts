@@ -1638,7 +1638,19 @@ gap?: number,
  * Fold direction, counted like a flange's: `Up` on the base flange
  * folds to -Z.
  */
-direction: SheetMetalDirection, } | { "type": "SheetMetalBendRelief", 
+direction: SheetMetalDirection, } | { "type": "SheetMetalCut", 
+/**
+ * Parent node (must produce a sheet-metal model).
+ */
+parent: number, 
+/**
+ * Panel to cut (0 = base, then one per flange in order).
+ */
+panel_id: number, 
+/**
+ * What to cut out.
+ */
+shape: SheetMetalCutShape, } | { "type": "SheetMetalBendRelief", 
 /**
  * Parent node (must produce a sheet-metal model).
  */
@@ -6378,6 +6390,24 @@ ref_offset?: number,
  * Offset added to the child's component positions in the flat sheet.
  */
 position?: Vec2, };
+
+/**
+ * What a [`CsgOp::SheetMetalCut`] takes out of its panel (mm, in the panel's
+ * own flat coordinates).
+ */
+export type SheetMetalCutShape = { "type": "Circle", 
+/**
+ * Centre.
+ */
+center: Vec2, 
+/**
+ * Radius (mm).
+ */
+radius: number, } | { "type": "Outline", 
+/**
+ * The pieces, each starting where the one before ends.
+ */
+segments: Array<SketchSegment2D>, };
 
 /**
  * Which way a bend folds, counted from the parent panel's own outside face:

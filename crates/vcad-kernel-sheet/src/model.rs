@@ -67,6 +67,9 @@ pub struct Panel {
     pub outline: Vec<Point2>,
     /// Holes in the panel (CW when viewed from the outside face).
     pub holes: Vec<Vec<Point2>>,
+    /// Set once a cut has changed the outline: its edges are numbered anew, so
+    /// no flange can be folded off it any more.
+    pub outline_cut: bool,
     /// 3D pose of this panel in the **bent** configuration.
     pub frame_bent: Frame,
     /// 3D pose of this panel in the **unfolded** (flat) configuration.
@@ -342,6 +345,7 @@ mod tests {
         let mk_panel = || Panel {
             outline: vec![],
             holes: vec![],
+            outline_cut: false,
             frame_bent: Frame::identity(),
             frame_flat: Frame::identity(),
             incident_bends: vec![],

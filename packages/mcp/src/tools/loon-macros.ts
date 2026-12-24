@@ -62,6 +62,7 @@ const RESERVED = new Set([
   "import-step", "import-step-body", "import-mesh", "import-mesh-scaled",
   "sheet-base-flange-rect", "sheet-base-flange", "sheet-edge-flange",
   "sheet-jog", "sheet-hem", "sheet-bend-relief",
+  "sheet-hole", "sheet-cut",
 ]);
 
 /** Optional extra macro backing store, scoped to one user. */

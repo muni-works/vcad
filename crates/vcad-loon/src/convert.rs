@@ -1105,6 +1105,8 @@ fn is_solid_tag(tag: &str) -> bool {
             | "SheetEdgeFlange"
             | "SheetJog"
             | "SheetHem"
+            | "SheetHole"
+            | "SheetCut"
             | "SheetBendRelief"
     )
 }
@@ -2202,6 +2204,42 @@ impl ConvertCtx {
                     chain,
                 )
             }
+            "SheetHole" => {
+                assert_fields(tag, fields, 5)?;
+                let (parent, chain) = self.sheet_parent(tag, &fields[0])?;
+                let diameter = self.f64_val(&fields[4])?;
+                self.check_positive(tag, "diameter", diameter)?;
+                (
+                    CsgOp::SheetMetalCut {
+                        parent,
+                        panel_id: self.usize_val(&fields[1])?,
+                        shape: SheetMetalCutShape::Circle {
+                            center: Vec2::new(self.f64_val(&fields[2])?, self.f64_val(&fields[3])?),
+                            radius: 0.5 * diameter,
+                        },
+                    },
+                    chain,
+                )
+            }
+            "SheetCut" => {
+                assert_fields(tag, fields, 3)?;
+                let (parent, chain) = self.sheet_parent(tag, &fields[0])?;
+                let (segments, holes) = self.convert_sketch_body(&fields[2])?;
+                if holes.is_some() {
+                    return Err(format!(
+                        "{tag}: a cut takes out everything inside its outline, so it can't have \
+                         holes of its own"
+                    ));
+                }
+                (
+                    CsgOp::SheetMetalCut {
+                        parent,
+                        panel_id: self.usize_val(&fields[1])?,
+                        shape: SheetMetalCutShape::Outline { segments },
+                    },
+                    chain,
+                )
+            }
             "SheetBendRelief" => {
                 assert_fields(tag, fields, 3)?;
                 let (parent, chain) = self.sheet_parent(tag, &fields[0])?;
@@ -2493,6 +2531,8 @@ impl ConvertCtx {
             | "SheetEdgeFlange"
             | "SheetJog"
             | "SheetHem"
+            | "SheetHole"
+            | "SheetCut"
             | "SheetBendRelief" => return self.convert_sheet_metal(tag, fields),
             _ => {}
         }

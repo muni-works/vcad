@@ -1,6 +1,6 @@
 //! Build a sheet-metal IR document from a `sheet_metal_create` request:
 //! a base flange (rectangle or polygon outline with holes) followed by
-//! ordered edge flanges, hems, jogs and an optional bend relief, each node
+//! ordered edge flanges, hems, jogs, cuts and an optional bend relief, each node
 //! parented to the previous. Hosts pass the agent's JSON straight through.
 
 use serde_json::{json, Map, Value};
@@ -127,6 +127,13 @@ pub fn build_sheet_metal_document(args: &Value) -> Result<Document, String> {
         o.insert("direction".into(), dir(&j));
         chain.push(("Jog".into(), o));
     }
+    for c in list("cuts") {
+        let mut o = Map::new();
+        o.insert("type".into(), json!("SheetMetalCut"));
+        o.insert("panel_id".into(), panel(&c));
+        o.insert("shape".into(), cut_shape(&c)?);
+        chain.push(("Cut".into(), o));
+    }
     // `bend_relief: true` → default sizing; an object → explicit sizing.
     let relief = match args.get("bend_relief") {
         Some(Value::Bool(true)) => Some(Value::Object(Map::new())),
@@ -194,6 +201,29 @@ fn point(p: &Value) -> Option<Value> {
 
 fn loop_points(l: &[Value]) -> Vec<Value> {
     l.iter().filter_map(point).collect()
+}
+
+/// A cut's shape: `{x, y, diameter}` is a round hole, `outline` a polygon and
+/// `segments` an outline of lines and arcs.
+fn cut_shape(cut: &Value) -> Result<Value, String> {
+    let list = |k: &str| cut.get(k).and_then(Value::as_array);
+    if let Some(d) = cut.get("diameter") {
+        let d = d.as_f64().ok_or("cut: `diameter` must be a number")?;
+        let center = point(cut).ok_or("cut: a round hole needs `x` and `y`")?;
+        return Ok(json!({"type": "Circle", "center": center, "radius": 0.5 * d}));
+    }
+    if let Some(segments) = list("segments") {
+        return Ok(json!({"type": "Outline", "segments": segments}));
+    }
+    let points = list("outline")
+        .ok_or("cut: give `x`, `y` and `diameter`, or an `outline`, or `segments`")?
+        .iter()
+        .map(|p| point(p).ok_or("cut: every point of the `outline` must be [x, y] or {x, y}"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let lines: Vec<Value> = (0..points.len())
+        .map(|i| json!({"type": "Line", "start": points[i], "end": points[(i + 1) % points.len()]}))
+        .collect();
+    Ok(json!({"type": "Outline", "segments": lines}))
 }
 
 fn engraving(i: usize, e: &Value) -> Result<Value, String> {

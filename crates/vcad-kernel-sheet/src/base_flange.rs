@@ -71,6 +71,7 @@ pub fn base_flange_polygon_with_holes(
     let panel = Panel {
         outline,
         holes,
+        outline_cut: false,
         frame_bent: Frame::identity(),
         frame_flat: Frame::identity(),
         incident_bends: Vec::new(),

@@ -145,6 +145,7 @@ fn validate_op(doc: &Document, node_id: NodeId, op: &CsgOp) -> Result<(), EvalEr
         | CsgOp::SheetMetalEdgeFlange { .. }
         | CsgOp::SheetMetalHem { .. }
         | CsgOp::SheetMetalJog { .. }
+        | CsgOp::SheetMetalCut { .. }
         | CsgOp::SheetMetalBendRelief { .. } => {}
     }
 
@@ -210,6 +211,7 @@ fn csg_op_name(op: &CsgOp) -> &'static str {
         CsgOp::SheetMetalHem { .. } => "SheetMetalHem",
         CsgOp::SheetMetalJog { .. } => "SheetMetalJog",
         CsgOp::SheetMetalBaseFlangePolygon { .. } => "SheetMetalBaseFlangePolygon",
+        CsgOp::SheetMetalCut { .. } => "SheetMetalCut",
         CsgOp::SheetMetalBendRelief { .. } => "SheetMetalBendRelief",
     }
 }

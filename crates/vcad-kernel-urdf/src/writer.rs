@@ -436,6 +436,7 @@ impl<'a> UrdfWriter<'a> {
             | CsgOp::SheetMetalEdgeFlange { .. }
             | CsgOp::SheetMetalHem { .. }
             | CsgOp::SheetMetalJog { .. }
+            | CsgOp::SheetMetalCut { .. }
             | CsgOp::SheetMetalBendRelief { .. } => {
                 // Sketch-based / imported / PCB / embroidery / library parts / sheet-metal
                 // cannot export to URDF directly

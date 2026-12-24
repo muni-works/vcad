@@ -284,6 +284,7 @@ fn evaluate_node(doc: &Document, node_id: NodeId) -> Result<Option<Solid>> {
         | CsgOp::SheetMetalEdgeFlange { .. }
         | CsgOp::SheetMetalHem { .. }
         | CsgOp::SheetMetalJog { .. }
+        | CsgOp::SheetMetalCut { .. }
         | CsgOp::SheetMetalBendRelief { .. } => None,
     };
 

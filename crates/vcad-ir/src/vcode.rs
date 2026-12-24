@@ -2809,6 +2809,7 @@ fn format_op(
         | CsgOp::SheetMetalEdgeFlange { .. }
         | CsgOp::SheetMetalHem { .. }
         | CsgOp::SheetMetalJog { .. }
+        | CsgOp::SheetMetalCut { .. }
         | CsgOp::SheetMetalBendRelief { .. } => Err(VCodeParseError {
             line: 0,
             message: "Sheet-metal ops not yet supported in VCode format".to_string(),

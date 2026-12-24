@@ -347,7 +347,9 @@ profile's fixed radius, or the bend table.
 
 The full vocabulary: `sheet-base-flange-rect`, `sheet-base-flange` (arbitrary
 outline plus holes, each a flat `#[x0 y0 x1 y1 ...]`), `sheet-edge-flange`,
-`sheet-jog`, `sheet-hem`, `sheet-bend-relief`, each with an explicit `-at`
+`sheet-jog`, `sheet-hem`, `sheet-bend-relief`, `sheet-hole` and `sheet-cut` for
+holes and shaped ends on any panel ([example](/architecture/kernel-features#text-and-sheet-metal)).
+The folds each come with an explicit `-at`
 form that takes the panel id, radius, direction and K-factor. Directions count
 from the panel's own outside face: on the base flange `"up"` folds to -Z and
 `"down"` to +Z, and on a flange the same direction twice gives a Z, one of each

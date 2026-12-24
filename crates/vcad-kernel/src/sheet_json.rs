@@ -34,6 +34,7 @@ use vcad_kernel_sheet::{
     bend_table::{self, BendTable},
     check_dxf_folds_onto_part, check_manufacturability,
     cost::{estimate_cost, CostBreakdown, CostRates},
+    cut_panel,
     edge_flange::EdgeFlangeParams,
     flat_pattern_to_dxf,
     hem::{HemKind, HemParams},
@@ -41,9 +42,9 @@ use vcad_kernel_sheet::{
     nest_rectangles, nested_dxf,
     nesting::{NestingParams, NestingResult, PartFootprint},
     sequence::BendStep,
-    shop_catalog, BendDirection, BendRow, DrawingPose, FlangePosition, FlatPattern,
-    NestedPlacement, ReliefParams, SheetMetalModel, ShopCatalog, ShopProfile, Violation,
-    FOLD_CHECK_TOL_MM,
+    shop_catalog, BendDirection, BendRow, CutSegment, CutShape, DrawingPose, FlangePosition,
+    FlatPattern, NestedPlacement, ReliefParams, SheetMetalModel, ShopCatalog, ShopProfile,
+    Violation, FOLD_CHECK_TOL_MM,
 };
 
 /// One op in a sheet-metal evaluation chain. Tag uses the same wire spelling
@@ -112,6 +113,9 @@ enum ChainOp {
         #[serde(default)]
         depth: Option<f64>,
     },
+    /// Cut a round hole or a closed outline out of a panel, in the panel's
+    /// own coordinates (see [`vcad_kernel_sheet::cut`]).
+    Cut { panel_id: usize, shape: CutDto },
     /// Add a hem (180° fold) off `edge_index` of `panel_id`.
     Hem {
         panel_id: usize,
@@ -134,6 +138,73 @@ enum ChainOp {
         radius: Option<f64>,
         direction: BendDirection,
     },
+}
+
+/// What to cut out. Same shape as `vcad_ir::SheetMetalCutShape`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+enum CutDto {
+    /// A round hole.
+    Circle { center: XY, radius: f64 },
+    /// A closed outline, piece by piece.
+    Outline { segments: Vec<CutSegmentDto> },
+}
+
+/// One piece of a cut's outline. Same shape as `vcad_ir::SketchSegment2D`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+enum CutSegmentDto {
+    Line {
+        start: XY,
+        end: XY,
+    },
+    Arc {
+        start: XY,
+        end: XY,
+        center: XY,
+        ccw: bool,
+    },
+}
+
+/// A point as `{x, y}` (mm).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct XY {
+    x: f64,
+    y: f64,
+}
+
+impl From<&CutDto> for CutShape {
+    fn from(dto: &CutDto) -> Self {
+        let p = |p: XY| Point2::new(p.x, p.y);
+        match dto {
+            CutDto::Circle { center, radius } => Self::Circle {
+                center: p(*center),
+                radius: *radius,
+            },
+            CutDto::Outline { segments } => Self::Outline(
+                segments
+                    .iter()
+                    .map(|s| match *s {
+                        CutSegmentDto::Line { start, end } => CutSegment::Line {
+                            start: p(start),
+                            end: p(end),
+                        },
+                        CutSegmentDto::Arc {
+                            start,
+                            end,
+                            center,
+                            ccw,
+                        } => CutSegment::Arc {
+                            start: p(start),
+                            end: p(end),
+                            center: p(center),
+                            ccw,
+                        },
+                    })
+                    .collect(),
+            ),
+        }
+    }
 }
 
 /// A surface-marking (laser engrave) primitive on the base flange. Wire
@@ -950,6 +1021,10 @@ fn build_model(chain: &[ChainOp], table: &BendTable) -> Result<SheetMetalModel, 
                     direction: *direction,
                 };
                 add_jog(&mut model, table, params).map_err(|e| format!("jog #{}: {e}", i + 1))?;
+            }
+            ChainOp::Cut { panel_id, shape } => {
+                cut_panel(&mut model, *panel_id, &shape.into())
+                    .map_err(|e| format!("cut #{} in panel {panel_id}: {e}", i + 1))?;
             }
             ChainOp::BendRelief { width, depth } => {
                 relief = Some((*width, *depth));

@@ -157,6 +157,10 @@
   [SheetJog Solid Int Any f64 f64 f64 Str]
   ; [SheetHem parent panel edge kind length gap dir]
   [SheetHem Solid Int Any Str f64 f64 Str]
+  ; [SheetHole parent panel x y diameter]
+  [SheetHole Solid Int f64 f64 f64]
+  ; [SheetCut parent panel outline]
+  [SheetCut Solid Int (Vec SketchSeg)]
   ; [SheetBendRelief parent width depth]  (0.0 = kernel/shop default)
   [SheetBendRelief Solid f64 f64]]
 
@@ -686,6 +690,18 @@
   [SheetHem s 0 edge "open" length gap "up"]]]
 [let sheet-hem-at [fn [panel edge kind length gap dir s]
   [SheetHem s panel edge kind length gap dir]]]
+
+; Holes and cut-outs in any panel, square through the sheet. Panel 0 is the
+; base, then one per flange in the order they were folded. Coordinates are the
+; panel's own: on the base those of its outline; on a flange x runs along the
+; bend, from the start of the edge it was folded off, and y away from the bend,
+; starting where the bend ends. A cut that reaches a bend is refused.
+;   [sheet-hole 1 20.0 15.0 5.5 chain]              diameter 5.5
+;   [sheet-cut 1 #[[line 0 30 0 20] [line 0 20 10 30] [line 10 30 0 30]] chain]
+; Cutting into a panel's edge renumbers its edges: fold its flanges first.
+[let sheet-hole [fn [panel x y diameter s] [SheetHole s panel x y diameter]]]
+; The outline: [line …] and [arc …] end to end, or one [polygon …].
+[let sheet-cut [fn [panel outline s] [SheetCut s panel outline]]]
 
 ; Bend relief — notch the ends of every bend that needs it. Applies to the
 ; whole chain, so it goes last.

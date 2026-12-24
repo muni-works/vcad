@@ -17,7 +17,7 @@
 //! folded outline. The second half finds what the first cannot see: a hole in
 //! the wrong place, a missing hole, a missing flange.
 
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_PI_2, TAU};
 use vcad_kernel_math::{Point3, Vec3};
 
 /// One row of the bend table, in the order of the bend lines in the DXF.
@@ -51,6 +51,9 @@ const QUARTER_STEPS: f64 = 32.0;
 
 /// A step in a face lower than this is no edge of the part (mm).
 const SMALL_STEP: f64 = 0.05;
+
+/// Corners a circle in the drawing is divided into.
+const CIRCLE_CORNERS: usize = 180;
 
 /// Nearer than this there is no need to look for anything nearer (mm).
 const CLOSE_ENOUGH: f64 = 1e-3;
@@ -134,6 +137,23 @@ fn read_dxf(text: &str) -> Result<Drawing, String> {
                 drawing
                     .cuts
                     .push(x.into_iter().zip(y).map(|(x, y)| [x, y]).collect());
+            }
+            ("CIRCLE", "CUT") => {
+                let one = |code| {
+                    numbers(code)?
+                        .first()
+                        .copied()
+                        .ok_or("a circle is cut short".to_string())
+                };
+                let (x, y, r) = (one("10")?, one("20")?, one("40")?);
+                if r.is_nan() || r <= 0.0 {
+                    return Err(format!("a circle has the radius {r}"));
+                }
+                let corner = |i: usize| {
+                    let a = TAU * i as f64 / CIRCLE_CORNERS as f64;
+                    [x + r * a.cos(), y + r * a.sin()]
+                };
+                drawing.cuts.push((0..CIRCLE_CORNERS).map(corner).collect());
             }
             ("LINE", "BEND_UP" | "BEND_DOWN") => {
                 let one = |code| {

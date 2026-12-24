@@ -264,6 +264,24 @@ An authored direction, `Up` or `Down`, counts from the parent panel's own outsid
 
 So the same direction twice gives a Z and one of each a U, at every level.
 
+Holes and cut-outs go into any panel, in that panel's own flat coordinates. On a flange X runs along the bend, from the start of the edge it was folded off, and Y away from the bend, starting where the bend ends:
+
+```lisp
+[root [pipe [sheet-base-flange-rect 120.0 60.0 4.0 "al-soft"]
+            [sheet-edge-flange-at 0 "east" 50.0 90.0 4.0 "down" 0.435]
+            [sheet-hole 0 40.0 30.0 11.0]
+            [sheet-hole 1 14.0 16.0 5.5]
+            [sheet-hole 1 46.0 16.0 5.5]
+            [sheet-cut 1 #[[arc 60.0 20.0 0.0 20.0 30.0 20.0 true]
+                           [line 0.0 20.0 -1.0 20.0]   [line -1.0 20.0 -1.0 51.0]
+                           [line -1.0 51.0 61.0 51.0]  [line 61.0 51.0 61.0 20.0]
+                           [line 61.0 20.0 60.0 20.0]]]] "aluminum"]
+```
+
+![Bent bracket with holes in both panels and a round end on the flange](/assets/kernel/sheet-cuts.jpg)
+
+A cut takes away everything inside its outline, so a flange gets its shape by cutting off what is not wanted; the outline may reach past the panel. A cut that reaches a bend, misses its panel or divides it is an error. Round holes are true circles in the DXF and true cylinders in the folded part; other curves are drawn as short straight pieces, at most 0.005 mm off.
+
 Two limits. A **jog** is refused with an error, because it came out as a U instead of a Z; use two flanges with the same direction. A **hem** is refused too: a 180° fold can't be built as a solid yet, so its flat pattern can't be checked.
 
 Every DXF is checked before it is handed out: its text is read back, folded up at the bend lines with the angles, radii and K-factors of the bend table, and compared with the 3D part in both directions, cut lines to the part's surface and the part's edges to the folded cut lines. More than 0.1 mm off is an error and there is no file. The check has its own bend geometry and shares no code with the unfolding. `flat_pattern.fold_check` reports the largest distance found.

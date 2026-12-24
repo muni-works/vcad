@@ -470,3 +470,66 @@ fn faceting_and_imports_survive_a_round_trip() {
     assert!(unsupported.is_empty(), "{unsupported:?}");
     assert_eq!(ops(&doc(&source)), ops(&original), "\n{source}");
 }
+
+#[test]
+fn cuts_carry_their_panel_and_shape() {
+    use vcad_ir::{SheetMetalCutShape, SketchSegment2D};
+    let d = doc(r#"[pipe [sheet-base-flange-rect 80.0 50.0 2.0 "al-soft"]
+              [sheet-edge-flange "east" 30.0 90.0]
+              [sheet-hole 1 20.0 15.0 5.5]
+              [sheet-cut 1 #[[line 0.0 30.0 0.0 20.0]
+                             [arc 0.0 20.0 10.0 30.0 10.0 20.0 false]
+                             [line 10.0 30.0 0.0 30.0]]]
+              [sheet-cut 0 #[[polygon #[5.0 5.0 15.0 5.0 15.0 9.0]]]]]"#);
+    let ops = ops(&d);
+    match ops[2] {
+        CsgOp::SheetMetalCut {
+            parent: 1,
+            panel_id: 1,
+            shape: SheetMetalCutShape::Circle { center, radius },
+        } => assert_eq!((center.x, center.y, *radius), (20.0, 15.0, 2.75)),
+        other => panic!("expected a hole, got {other:?}"),
+    }
+    match ops[3] {
+        CsgOp::SheetMetalCut {
+            panel_id: 1,
+            shape: SheetMetalCutShape::Outline { segments },
+            ..
+        } => assert!(
+            segments.len() == 3 && matches!(segments[1], SketchSegment2D::Arc { ccw: false, .. })
+        ),
+        other => panic!("expected a cut, got {other:?}"),
+    }
+    assert!(matches!(
+        ops[4],
+        CsgOp::SheetMetalCut { panel_id: 0, shape: SheetMetalCutShape::Outline { segments }, .. }
+            if segments.len() == 3
+    ));
+    // And back to loon without losing anything.
+    let (src, lost) = vcad_ir::to_loon::document_to_loon_checked(&d);
+    assert!(lost.is_empty(), "{lost:?}");
+    let again = doc(&src);
+    let cuts = |d: &Document| -> Vec<String> {
+        d.nodes
+            .values()
+            .filter_map(|n| match &n.op {
+                CsgOp::SheetMetalCut {
+                    panel_id, shape, ..
+                } => Some(format!("{panel_id} {shape:?}")),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    assert_eq!(cuts(&d), cuts(&again), "{src}");
+}
+
+#[test]
+fn a_cut_that_can_not_be_meant_is_refused() {
+    let base = r#"[sheet-base-flange-rect 80.0 50.0 2.0 "al-soft"]"#;
+    assert!(err(&format!("[sheet-hole 0 20.0 15.0 0.0 {base}]")).contains("diameter"));
+    let holed = "[polygon #[5.0 5.0 25.0 5.0 25.0 25.0] #[#[18.0 12.0 2.0]]]";
+    assert!(err(&format!("[sheet-cut 0 #[{holed}] {base}]")).contains("holes of its own"));
+    assert!(err("[sheet-hole 0 20.0 15.0 3.0 [cube 10 10 10]]").contains("sheet-metal chain"));
+}

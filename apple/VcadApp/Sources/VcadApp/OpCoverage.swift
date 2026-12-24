@@ -52,6 +52,7 @@ enum OpCoverage {
         "MeshImport": "Created by importing a URDF; a path reference until it resolves.",
         "PcbBoard": "Authored in the Electronics workspace, not as a CAD op.",
         "EmbroideryPattern": "Created by the embroidery tooling; no CAD authoring surface.",
+        "SheetMetalCut": "Authored in loon or through an agent; the Sheet Metal workbench has no cuts yet.",
         "PartInstance": "Library parts resolve through the agent and part library; no browser in the app yet.",
     ]
 }

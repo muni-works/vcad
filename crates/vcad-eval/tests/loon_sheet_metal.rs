@@ -191,3 +191,41 @@ fn a_chain_of_every_foldable_op_still_folds() {
         "the folded chain must beat the bare plate: {v}"
     );
 }
+
+#[test]
+fn holes_and_a_shaped_end_come_out_of_the_folded_part() {
+    let chain = |cuts: &str| {
+        format!(
+            r#"[pipe [sheet-base-flange-rect 120.0 60.0 4.0 "al-soft"]
+                     [sheet-edge-flange-at 0 "east" 50.0 90.0 4.0 "down" 0.435] {cuts}]"#
+        )
+    };
+    let gone = volume(&chain(""))
+        - volume(&chain(
+            r#"[sheet-hole 0 40.0 30.0 11.0] [sheet-hole 1 14.0 16.0 5.5]
+               [sheet-cut 1 #[[arc 60.0 20.0 0.0 20.0 30.0 20.0 true]
+                              [line 0.0 20.0 -1.0 20.0]  [line -1.0 20.0 -1.0 51.0]
+                              [line -1.0 51.0 61.0 51.0] [line 61.0 51.0 61.0 20.0]
+                              [line 61.0 20.0 60.0 20.0]]]"#,
+        ));
+    let pi = std::f64::consts::PI;
+    let hand = 4.0 * (pi * 5.5 * 5.5 + pi * 2.75 * 2.75 + 60.0 * 30.0 - 0.5 * pi * 900.0);
+    assert!(
+        (gone - hand).abs() < 0.01 * hand,
+        "{gone} mm³ gone, by hand {hand}"
+    );
+}
+
+#[test]
+fn a_cut_into_a_bend_is_an_error() {
+    let doc = eval_vcad(
+        r#"[pipe [sheet-base-flange-rect 120.0 60.0 4.0 "al-soft"]
+                 [sheet-edge-flange "east" 50.0 90.0] [sheet-hole 1 30.0 2.0 6.0]]"#,
+        None,
+    )
+    .expect("loon eval");
+    let scene =
+        evaluate_document_with_sheet_metal(&doc, &EvalOptions::default()).expect("kernel eval");
+    let msg = &scene.failures.first().expect("must fail").error;
+    assert!(msg.contains("reaches into bend 0"), "{msg}");
+}

@@ -538,15 +538,14 @@ fn a_hem_is_an_error() {
     assert_eq!(out["dxf"], "");
 }
 
-/// Centres of the holes in a DXF.
-fn hole_centres(cuts: &[Vec<[f64; 2]>]) -> Vec<[f64; 2]> {
-    let middle = |p: &[[f64; 2]], k: usize| {
-        let of = |f: fn(f64, f64) -> f64, s| p.iter().map(|q| q[k]).fold(s, f);
-        0.5 * (of(f64::max, f64::NEG_INFINITY) + of(f64::min, f64::INFINITY))
-    };
-    cuts[1..]
-        .iter()
-        .map(|h| [middle(h, 0), middle(h, 1)])
+/// Centres of the round holes in a DXF.
+fn hole_centres(dxf: &str) -> Vec<[f64; 2]> {
+    dxf.split("0\nCIRCLE\n8\nCUT\n")
+        .skip(1)
+        .map(|s| {
+            let l: Vec<&str> = s.lines().collect();
+            [l[1].parse().unwrap(), l[3].parse().unwrap()]
+        })
         .collect()
 }
 
@@ -601,8 +600,11 @@ fn holes_in_flanges_land_where_worked_out_by_hand() {
         let is = size(&cuts[0], 0).max(size(&cuts[0], 1));
         assert!((is - long).abs() < 0.05, "{what}: {is}, by hand {long}");
 
-        let holes = hole_centres(&cuts);
-        assert_eq!(holes.len(), 1 + folds.len(), "{what}");
+        let mut holes = hole_centres(out["dxf"].as_str().unwrap());
+        assert_eq!(holes.len(), folds.len(), "{what}");
+        // The base's own hole is square.
+        assert_eq!((cuts.len(), cuts[1].len()), (2, 4), "{what}");
+        holes.push([0, 1].map(|k| 0.25 * cuts[1].iter().map(|p| p[k]).sum::<f64>()));
         let apart = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
         for i in 0..folds.len() {
             let (d, y) = flange_holes[i];

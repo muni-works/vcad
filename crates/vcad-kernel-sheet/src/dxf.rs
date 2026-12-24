@@ -6,7 +6,7 @@
 //!
 //! | Layer       | Color    | Linetype   | Geometry                          |
 //! |-------------|----------|------------|-----------------------------------|
-//! | `CUT`       | red (1)  | CONTINUOUS | one exterior ring + hole rings    |
+//! | `CUT`       | red (1)  | CONTINUOUS | one exterior ring + holes         |
 //! | `BEND_UP`   | blue (5) | DASHED     | bend centerlines that fold *up*   |
 //! | `BEND_DOWN` | cyan (4) | DASHED     | bend centerlines that fold *down* |
 //!
@@ -25,6 +25,9 @@
 //!    midline (parent edge + allowance/2 toward the child), which is the
 //!    actual bend centerline — not the parent edge of the strip.
 //!
+//! Round holes (24 or more corners on one circle, see [`round_hole`]) are
+//! written as true `CIRCLE`s, every other hole as a closed polyline.
+//!
 //! No text, dimensions, or annotations are ever emitted — services reject
 //! or ignore them and they pollute bend-line detection. The face the flat
 //! is drawn from goes in a `999` comment in the header instead (ignored by
@@ -37,6 +40,7 @@
 //! Output is a `String` (not a file) so the same code path serves the CLI,
 //! the WASM binding, and tests without touching the filesystem.
 
+use crate::cut::round_hole;
 use crate::model::BendDirection;
 use crate::silhouette::{silhouette, Silhouette, SilhouetteError};
 use crate::unfold::FlatPattern;
@@ -132,6 +136,10 @@ fn write_silhouette_entities(s: &mut String, sil: &Silhouette, xform: &dyn Fn(Po
         write_polyline(s, &pts, LAYER_CUT);
     }
     for hole in &sil.holes {
+        if let Some((center, radius)) = round_hole(hole) {
+            write_circle(s, xform(center), radius, LAYER_CUT);
+            continue;
+        }
         let pts: Vec<Point2> = hole.iter().map(|&p| xform(p)).collect();
         write_polyline(s, &pts, LAYER_CUT);
     }
@@ -251,6 +259,15 @@ fn write_polyline_flags(s: &mut String, pts: &[Point2], layer: &str, flags: u32)
     for p in pts {
         let _ = writeln!(s, "10\n{:.6}\n20\n{:.6}", p.x, p.y);
     }
+}
+
+fn write_circle(s: &mut String, center: Point2, radius: f64, layer: &str) {
+    let _ = writeln!(s, "0\nCIRCLE\n8\n{layer}");
+    let _ = writeln!(
+        s,
+        "10\n{:.6}\n20\n{:.6}\n40\n{radius:.6}",
+        center.x, center.y
+    );
 }
 
 fn write_line(s: &mut String, a: Point2, b: Point2, layer: &str, ltype: &str) {

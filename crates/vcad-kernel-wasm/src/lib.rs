@@ -5343,6 +5343,7 @@ fn evaluate_node(doc: &vcad_ir::Document, node_id: vcad_ir::NodeId) -> Result<So
         | vcad_ir::CsgOp::SheetMetalEdgeFlange { .. }
         | vcad_ir::CsgOp::SheetMetalHem { .. }
         | vcad_ir::CsgOp::SheetMetalJog { .. }
+        | vcad_ir::CsgOp::SheetMetalCut { .. }
         | vcad_ir::CsgOp::SheetMetalBendRelief { .. } => Err(JsError::new(
             "Sheet-metal ops must be routed through evaluateSheetMetalChain, not the BRep solid pipeline",
         )),

@@ -1172,6 +1172,7 @@ function evaluateOp(
     case "SheetMetalEdgeFlange":
     case "SheetMetalHem":
     case "SheetMetalJog":
+    case "SheetMetalCut":
     case "SheetMetalBendRelief":
       // Sheet-metal ops bypass the Solid pipeline — root-level detection
       // in `evaluateDocument` routes the chain to the kernel's

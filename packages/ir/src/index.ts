@@ -140,6 +140,7 @@ export type SheetMetalEdgeFlangeOp = Extract<CsgOp, { type: "SheetMetalEdgeFlang
 export type SheetMetalBaseFlangePolygonOp = Extract<CsgOp, { type: "SheetMetalBaseFlangePolygon" }>;
 export type SheetMetalJogOp = Extract<CsgOp, { type: "SheetMetalJog" }>;
 export type SheetMetalBendReliefOp = Extract<CsgOp, { type: "SheetMetalBendRelief" }>;
+export type SheetMetalCutOp = Extract<CsgOp, { type: "SheetMetalCut" }>;
 export type SheetMetalHemOp = Extract<CsgOp, { type: "SheetMetalHem" }>;
 
 // --- Sketch / path / light / environment / background variant aliases ---
