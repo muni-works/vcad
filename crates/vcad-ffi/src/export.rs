@@ -18,6 +18,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
 
+use vcad_eval::closed::{self, OpenPart};
 use vcad_eval::{EvalOptions, EvaluatedMesh};
 use vcad_ir::Document;
 use vcad_kernel::Solid;
@@ -31,6 +32,10 @@ pub const VCAD_EXPORT_STL: u32 = 0;
 pub const VCAD_EXPORT_STEP: u32 = 1;
 /// Binary glTF.
 pub const VCAD_EXPORT_GLB: u32 = 2;
+/// Added to a format: write a part whose surface isn't closed as well.
+pub const VCAD_EXPORT_ALLOW_OPEN: u32 = 0x100;
+/// Result of `vcad_export_document`: refused because of an open surface.
+pub const VCAD_EXPORT_OPEN: i32 = -2;
 
 unsafe fn utf8<'a>(p: *const u8, len: usize, what: &str) -> Result<&'a str, String> {
     if p.is_null() {
@@ -101,7 +106,18 @@ pub(crate) fn named_meshes(doc: &Document) -> Result<Vec<(String, EvaluatedMesh)
 
 /// Binary STL bytes of the whole document.
 pub fn export_stl(doc: &Document, name: &str) -> Result<(Vec<u8>, usize), String> {
+    Ok(export_stl_checked(doc, name)?.0)
+}
+
+type Export = (Vec<u8>, usize);
+
+/// [`export_stl`] and the parts whose surface isn't closed.
+fn export_stl_checked(doc: &Document, name: &str) -> Result<(Export, Vec<OpenPart>), String> {
     let meshes = named_meshes(doc)?;
+    let open = meshes
+        .iter()
+        .filter_map(|(name, m)| closed::open_part(name, &m.positions, &m.indices))
+        .collect();
     let (mut f, mut u, mut specs) = (Vec::new(), Vec::new(), Vec::new());
     for (_, m) in &meshes {
         specs.push(StlMeshSpec {
@@ -116,7 +132,7 @@ pub fn export_stl(doc: &Document, name: &str) -> Result<(Vec<u8>, usize), String
         meshes: specs,
     };
     let bytes = build_stl(&spec, &f, &u).map_err(|e| format!("STL: {e}"))?;
-    Ok((bytes, meshes.len()))
+    Ok(((bytes, meshes.len()), open))
 }
 
 /// Binary glTF bytes, one named mesh per root / instance.
@@ -249,11 +265,21 @@ pub fn export_step(doc: &Document) -> Result<(Vec<u8>, usize), String> {
     Ok((bytes, named.len()))
 }
 
+/// What became of an export.
+enum Written {
+    /// Written, with this many parts.
+    Parts(usize),
+    /// Refused: the surface isn't closed.
+    Open(String),
+}
+
 /// Export a document to `out_path` as `format` (`VCAD_EXPORT_*`).
 ///
 /// `base_dir` (nullable) resolves relative mesh-import paths, as in
 /// `vcad_scene_from_json_in`. On success returns the number of parts written
-/// (≥ 1); on failure returns -1 with `vcad_last_error` set. The file is
+/// (≥ 1); on failure returns -1 with `vcad_last_error` set, or
+/// `VCAD_EXPORT_OPEN` if an STL or STEP would hold a part whose surface isn't
+/// closed; the same call with `VCAD_EXPORT_ALLOW_OPEN` writes it. The file is
 /// written atomically (temp file + rename) so a failed export never leaves a
 /// truncated file behind.
 #[no_mangle]
@@ -267,7 +293,7 @@ pub extern "C" fn vcad_export_document(
     format: u32,
 ) -> i32 {
     err::clear_error();
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<usize, String> {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<Written, String> {
         let text = unsafe { utf8(json, json_len, "document") }?;
         let dir = if base_dir.is_null() || base_dir_len == 0 {
             None
@@ -277,17 +303,31 @@ pub extern "C" fn vcad_export_document(
         let out = Path::new(unsafe { utf8(out_path, out_path_len, "out_path") }?);
         let doc = load_document(text, dir)?;
         let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or("vcad");
-        let (bytes, count) = match format {
-            VCAD_EXPORT_STL => export_stl(&doc, stem)?,
-            VCAD_EXPORT_STEP => export_step(&doc)?,
-            VCAD_EXPORT_GLB => export_glb(&doc, stem)?,
+        let allow_open = format & VCAD_EXPORT_ALLOW_OPEN != 0;
+        let ((bytes, count), open) = match format & !VCAD_EXPORT_ALLOW_OPEN {
+            VCAD_EXPORT_STL => export_stl_checked(&doc, stem)?,
+            VCAD_EXPORT_STEP => {
+                let step = export_step(&doc)?;
+                let open = closed::open_step_parts(&step.0)?;
+                (step, open)
+            }
+            VCAD_EXPORT_GLB => (export_glb(&doc, stem)?, Vec::new()),
             other => return Err(format!("unknown export format {other}")),
         };
+        if !allow_open {
+            if let Err(e) = closed::refuse_open(&open) {
+                return Ok(Written::Open(e));
+            }
+        }
         write_atomic(out, &bytes)?;
-        Ok(count)
+        Ok(Written::Parts(count))
     }));
     match result {
-        Ok(Ok(n)) => n.min(i32::MAX as usize) as i32,
+        Ok(Ok(Written::Parts(n))) => n.min(i32::MAX as usize) as i32,
+        Ok(Ok(Written::Open(e))) => {
+            err::set_error(e);
+            VCAD_EXPORT_OPEN
+        }
         Ok(Err(e)) => {
             err::set_error(e);
             -1
@@ -787,6 +827,42 @@ mod tests {
         assert!(err::last_error_string()
             .unwrap()
             .contains("unknown export format"));
+    }
+
+    /// A mesh with one triangle missing.
+    const OPEN: &str = r#"{"version":"0.1","materials":{},"part_materials":{},
+        "nodes":{"1":{"id":1,"name":"Lid","op":{"type":"ImportedMesh",
+          "positions":[0,0,0, 3,0,0, 0,4,0, 0,0,1],"indices":[0,1,3, 1,2,3, 2,0,3]}}},
+        "roots":[{"root":1,"material":"default"}]}"#;
+
+    #[test]
+    fn an_open_part_is_refused_unless_allowed() {
+        let path = std::env::temp_dir().join(format!("vcad-ffi-open-{}.stl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let out = path.to_str().unwrap();
+        let export = |format| {
+            vcad_export_document(
+                OPEN.as_ptr(),
+                OPEN.len(),
+                ptr::null(),
+                0,
+                out.as_ptr(),
+                out.len(),
+                format,
+            )
+        };
+        assert_eq!(export(VCAD_EXPORT_STL), VCAD_EXPORT_OPEN);
+        let e = err::last_error_string().unwrap();
+        assert!(
+            e.contains("'Lid' has 3 open edges, the longest (5 mm) at (0, 4, 0)"),
+            "{e}"
+        );
+        assert!(!path.exists());
+        assert_eq!(export(VCAD_EXPORT_STL | VCAD_EXPORT_ALLOW_OPEN), 1);
+        assert_eq!(std::fs::read(&path).unwrap().len(), 84 + 3 * 50);
+        // Only STL and STEP are checked.
+        assert_eq!(export(VCAD_EXPORT_GLB), 1);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

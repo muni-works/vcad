@@ -14,6 +14,7 @@ use std::ptr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use vcad_eval::closed::{self, OpenPart};
 use vcad_ir::Document;
 use vcad_kernel_tessellate::TriangleMesh;
 use vcad_slicer::{InfillPattern, SliceSettings};
@@ -149,8 +150,32 @@ fn printer_params(p: &PrinterProfile) -> vcad_slicer::smart_defaults::PrinterPar
 /// Every visible part merged into one mesh, dropped onto the bed (min Z = 0)
 /// and centred on it.
 pub(crate) fn bed_mesh(doc: &Document, bed: Option<(f64, f64)>) -> Result<TriangleMesh, String> {
+    Ok(bed_mesh_checked(doc, bed)?.0)
+}
+
+/// Answer to a request that writes a 3MF or G-code file (its path is under one of
+/// `paths`) with a part whose surface isn't closed, unless the request has `"allowOpen": true`: `{"open": reason}`, and no file.
+pub(crate) fn refused_open(open: &[OpenPart], req: &Value, paths: &[&str]) -> Option<Value> {
+    let writes = |key: &&str| {
+        req.get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.is_empty())
+    };
+    if req.get("allowOpen") == Some(&json!(true)) || !paths.iter().any(writes) {
+        return None;
+    }
+    let reason = closed::refuse_open(open).err()?;
+    Some(json!({ "open": reason }))
+}
+
+/// [`bed_mesh`] and the parts whose surface isn't closed.
+pub(crate) fn bed_mesh_checked(
+    doc: &Document,
+    bed: Option<(f64, f64)>,
+) -> Result<(TriangleMesh, Vec<OpenPart>), String> {
     let scene = evaluate(doc)?;
     vcad_eval::checked::refuse_uneven_scale(doc, &scene)?;
+    let open = closed::open_scene_parts(doc, &scene);
     let mut vertices: Vec<f32> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     for part in &scene.parts {
@@ -183,13 +208,14 @@ pub(crate) fn bed_mesh(doc: &Document, bed: Option<(f64, f64)>) -> Result<Triang
             c[k] += shift[k];
         }
     }
-    Ok(TriangleMesh {
+    let mesh = TriangleMesh {
         vertices,
         indices,
         normals: Vec::new(),
         face_kinds: Vec::new(),
         face_ids: Vec::new(),
-    })
+    };
+    Ok((mesh, open))
 }
 
 pub(crate) fn settings_of(req: &Value) -> Result<Settings, String> {
@@ -274,7 +300,10 @@ fn rings<'a, I: IntoIterator<Item = &'a [vcad_kernel_math::Point2]>>(it: I) -> V
 fn slice(doc: &Document, req: &Value) -> Result<Value, String> {
     let settings = settings_of(req)?;
     let profile = printer(&settings.printer);
-    let mut mesh = bed_mesh(doc, Some((profile.bed_x, profile.bed_y)))?;
+    let (mut mesh, open) = bed_mesh_checked(doc, Some((profile.bed_x, profile.bed_y)))?;
+    if let Some(refusal) = refused_open(&open, req, &["gcodePath", "threeMfPath"]) {
+        return Ok(refusal);
+    }
     // Preview the pose the user picked in Orient.
     if let Some(r) = crate::printer::rotation_of(req)? {
         vcad_slicer::orient::rotate_mesh(&mut mesh, &r);
@@ -424,7 +453,10 @@ fn export_3mf(doc: &Document, req: &Value) -> Result<Value, String> {
         return Err("export_3mf: missing `path`".into());
     }
     let profile = printer(&settings.printer);
-    let mesh = bed_mesh(doc, Some((profile.bed_x, profile.bed_y)))?;
+    let (mesh, open) = bed_mesh_checked(doc, Some((profile.bed_x, profile.bed_y)))?;
+    if let Some(refusal) = refused_open(&open, req, &["path"]) {
+        return Ok(refusal);
+    }
     let bytes = three_mf(&mesh, &settings, req, None)?;
     std::fs::write(path, &bytes).map_err(|e| format!("write {path}: {e}"))?;
     Ok(json!({"path": path, "bytes": bytes.len(), "triangles": mesh.indices.len() / 3}))
@@ -490,6 +522,48 @@ mod tests {
             "materials":{},"part_materials":{},"roots":[{"root":1,"material":"default"}]}"#,
         )
         .unwrap()
+    }
+
+    /// Every request that writes a file refuses an open part and leaves no file.
+    #[test]
+    fn a_print_file_with_an_open_part_needs_permission() {
+        let doc = Document::from_json(
+            r#"{"version":"0.1","materials":{},"part_materials":{},
+            "nodes":{"1":{"id":1,"name":"Lid","op":{"type":"ImportedMesh",
+              "positions":[0,0,0, 30,0,0, 0,40,0, 0,0,10],"indices":[0,1,3, 1,2,3, 2,0,3]}}},
+            "roots":[{"root":1,"material":"default"}]}"#,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("vcad-print-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lid.3mf");
+        for (op, key) in [
+            ("export_3mf", "path"),
+            ("slice", "threeMfPath"),
+            ("slice", "gcodePath"),
+            ("prepare", "gcodePath"),
+            ("prepare", "path"),
+        ] {
+            let mut req = json!({"op": op, "settings": {"printer": "bambu_p1s"}});
+            req[key] = json!(path.to_str().unwrap());
+            let r = call(Some(&doc), &req).unwrap();
+            assert!(
+                r["open"]
+                    .as_str()
+                    .unwrap()
+                    .contains("'Lid' has 3 open edges"),
+                "{op}: {r}"
+            );
+            assert!(!path.exists(), "{op}");
+            req["allowOpen"] = json!(true);
+            let r = call(Some(&doc), &req).unwrap();
+            assert!(r.get("open").is_none(), "{op}: {r}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        // Without a file to write there is nothing to refuse.
+        let r = call(Some(&doc), &json!({"op": "slice"})).unwrap();
+        assert!(r["stats"].is_object(), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

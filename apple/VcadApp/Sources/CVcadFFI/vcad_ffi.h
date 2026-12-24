@@ -543,10 +543,15 @@ void vcad_train_free(VcadTrainer *trainer);
 /* File > Export. Same writers as `vcad export`: STL (roots + posed instances,
  * one soup), STEP (analytic B-rep; mesh-only parts refused by name), GLB (one
  * named mesh per part). base_dir (nullable) resolves relative mesh paths.
- * Writes atomically. Returns parts written (>= 1), or -1 + vcad_last_error. */
+ * Writes atomically. Returns parts written (>= 1), or -1 or VCAD_EXPORT_OPEN
+ * + vcad_last_error. */
 #define VCAD_EXPORT_STL 0u
 #define VCAD_EXPORT_STEP 1u
 #define VCAD_EXPORT_GLB 2u
+/* Added to a format: write a part whose surface isn't closed as well. */
+#define VCAD_EXPORT_ALLOW_OPEN 0x100u
+/* Result: refused, the surface of a part isn't closed (STL, STEP). */
+#define VCAD_EXPORT_OPEN (-2)
 int32_t vcad_export_document(const uint8_t *json, size_t json_len,
                              const uint8_t *base_dir, size_t base_dir_len,
                              const uint8_t *out_path, size_t out_path_len,
@@ -843,7 +848,8 @@ char *vcad_sheet_metal_call(const char *request_json);
 char *vcad_sheet_metal_flatten(const char *doc_json, const char *request_json);
 /* {"op":"profiles"|"analyze"|"slice"|"export_3mf", "settings"?, ...};
  * doc_json may be null for "profiles". slice writes "gcodePath" /
- * "threeMfPath" when given. */
+ * "threeMfPath" when given. A file with a part whose surface isn't closed is
+ * not written: the result is {"open": reason}, unless "allowOpen" is true. */
 char *vcad_print_call(const char *doc_json, const char *request_json);
 /* Multi-tool job {"stock","tools","operations","post"?,"target"?,...} ->
  * {gcode, programs[], toolChanges, moves[], operations[], verification}. */
