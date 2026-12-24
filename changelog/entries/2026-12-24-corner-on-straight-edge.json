@@ -4,7 +4,7 @@
   "date": "2026-12-24",
   "category": "fix",
   "title": "Corner lost beside a straight edge in STL",
-  "summary": "Where parts of a body met along a straight edge, the STL could lose a corner and fold triangles over a flat face next to it. The STEP was right. The corner now stays where it is.",
+  "summary": "An STL could lose a corner beside a long straight edge, or a whole piece where a wall is flush with a plate, without a message. Export joined parts again.",
   "features": [
     "tessellation",
     "stl",
