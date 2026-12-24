@@ -1,0 +1,13 @@
+{
+  "id": "2026-12-24-coaxial-cones",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Countersinks are cut exactly",
+  "summary": "A cone on the axis of a hole, a pin or another cone could leave an open surface and come out as triangles in STEP. It is now cut in an exact circle, whichever is cut first.",
+  "features": [
+    "booleans",
+    "stl",
+    "step"
+  ]
+}

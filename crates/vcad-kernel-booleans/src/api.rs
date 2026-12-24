@@ -387,6 +387,10 @@ fn boolean_op_reported_untimed(
     op: BooleanOp,
     segments: u32,
 ) -> Result<(BooleanResult, BooleanReport), BooleanError> {
+    // A countersink a hair beside its hole's axis is on it.
+    let moved = crate::snap::share_axes(solid_a, solid_b);
+    let solid_b = moved.as_ref().unwrap_or(solid_b);
+
     // Analytic surfaces of both operands, kept so the mesh fallback's
     // result can be re-projected onto them (defect D: BSP splitting and
     // seam healing leave quadric-face vertices up to ~0.6 mm off-surface,
@@ -591,7 +595,7 @@ fn boolean_op_reported_untimed(
             // trusted even though it kept its surfaces.
             return Ok(keep(result));
         };
-        let alt = mesh_fallback(mesh_a, mesh_b, op, &quadrics, true);
+        let alt = closed_mesh_fallback(mesh_a, mesh_b, op, &quadrics, segments);
         // Callers make the uncut target of an error. Where that is proven to
         // miss the cut, whether the mesh cut failed or lost it as well, say so
         // with an error of its own. `VCAD_FORCE_LOST_CUT` is the test hook:
@@ -781,7 +785,12 @@ fn boolean_op_reported_untimed(
     };
     // Two plain bars are closed meshes that cross cleanly: the conforming cut
     // closes them where the refined one can leave a few edges open.
-    let Ok(alt) = mesh_fallback(mesh_a, mesh_b, op, &quadrics, !open_bars) else {
+    let alt = if open_bars {
+        mesh_fallback(mesh_a, mesh_b, op, &quadrics, false)
+    } else {
+        closed_mesh_fallback(mesh_a, mesh_b, op, &quadrics, segments)
+    };
+    let Ok(alt) = alt else {
         return Ok(keep(result));
     };
     let alt_mesh = alt.to_mesh(segments);
@@ -1051,6 +1060,36 @@ fn difference_left_tool_material(
         );
     }
     expected_removed >= 20 && (still_present as f64) > MISSED_CUT_FRACTION * expected_removed as f64
+}
+
+/// [`mesh_fallback`] of two operands that are not soup, closed if either mesh
+/// boolean closes it: the refined one leaves a few edges open now and then
+/// where the conforming one, which cuts only where the operands cross, does
+/// not. Without a closed one the refined result stands.
+fn closed_mesh_fallback(
+    mesh_a: &TriangleMesh,
+    mesh_b: &TriangleMesh,
+    op: BooleanOp,
+    quadrics: &QuadricCtx,
+    segments: u32,
+) -> Result<BooleanResult, BooleanError> {
+    let closed = |r: &Result<BooleanResult, BooleanError>| {
+        r.as_ref().is_ok_and(|r| {
+            let mesh = r.to_mesh(segments);
+            !mesh.indices.is_empty()
+                && mesh.boundary_edges().is_empty()
+                && crate::mesh_report(&mesh).open_edges == 0
+        })
+    };
+    let refined = mesh_fallback(mesh_a, mesh_b, op, quadrics, true);
+    if closed(&refined) {
+        return refined;
+    }
+    let conforming = mesh_fallback(mesh_a, mesh_b, op, quadrics, false);
+    if closed(&conforming) {
+        return conforming;
+    }
+    refined
 }
 
 /// Mesh-CSG fallback: combine the operand tessellations with the BSP

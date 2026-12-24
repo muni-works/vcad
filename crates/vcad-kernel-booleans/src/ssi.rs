@@ -162,6 +162,28 @@ pub fn intersect_surfaces(a: &dyn Surface, b: &dyn Surface) -> Result<Intersecti
                 _ => Err(kind_mismatch(a, b)),
             }
         }
+        (SurfaceKind::Cylinder, SurfaceKind::Cone) => {
+            match (downcast_cylinder(a), downcast_cone(b)) {
+                (Some(c), Some(k)) => {
+                    Ok(coaxial_cylinder_cone(c, k).unwrap_or_else(|| marching_ssi(a, b, 16)))
+                }
+                _ => Err(kind_mismatch(a, b)),
+            }
+        }
+        (SurfaceKind::Cone, SurfaceKind::Cylinder) => {
+            match (downcast_cone(a), downcast_cylinder(b)) {
+                (Some(k), Some(c)) => {
+                    Ok(coaxial_cylinder_cone(c, k).unwrap_or_else(|| marching_ssi(a, b, 16)))
+                }
+                _ => Err(kind_mismatch(a, b)),
+            }
+        }
+        (SurfaceKind::Cone, SurfaceKind::Cone) => match (downcast_cone(a), downcast_cone(b)) {
+            (Some(ca), Some(cb)) => {
+                Ok(coaxial_cones(ca, cb).unwrap_or_else(|| marching_ssi(a, b, 16)))
+            }
+            _ => Err(kind_mismatch(a, b)),
+        },
         // Torus intersections
         (SurfaceKind::Plane, SurfaceKind::Torus) => match (downcast_plane(a), downcast_torus(b)) {
             (Some(p), Some(t)) => Ok(plane_torus(p, t)),
@@ -813,6 +835,84 @@ fn coaxial_cylinder_sphere(c: &CylinderSurface, s: &SphereSurface) -> Option<Int
         normal: c.axis,
     };
     Some(IntersectionCurve::TwoCircles(circle(-h), circle(h)))
+}
+
+// =============================================================================
+// Coaxial cones (a countersink in its hole)
+// =============================================================================
+
+/// Do two axes lie on one line? `size` sets how far a point may be off it.
+fn same_axis(p: Point3, axis: Dir3, q: Point3, other: Dir3, size: f64) -> bool {
+    let (axis, other) = (axis.into_inner(), other.into_inner());
+    let d = q - p;
+    let off = d - axis * d.dot(axis);
+    axis.cross(other).norm() <= 1e-9 && off.norm() <= 1e-9 * (1.0 + size)
+}
+
+/// Is the cone's axis the cylinder's?
+pub(crate) fn cylinder_cone_coaxial(c: &CylinderSurface, k: &ConeSurface) -> bool {
+    same_axis(
+        c.center,
+        c.axis,
+        k.apex,
+        k.axis,
+        (k.apex - c.center).norm() + c.radius.abs(),
+    )
+}
+
+/// Do two cones share their axis?
+pub(crate) fn cones_coaxial(a: &ConeSurface, b: &ConeSurface) -> bool {
+    same_axis(a.apex, a.axis, b.apex, b.axis, (b.apex - a.apex).norm())
+}
+
+/// Intersection of a cylinder with a cone on the same axis: the one circle
+/// where the cone is as wide as the cylinder. `None` when the axes differ (no
+/// closed form here).
+fn coaxial_cylinder_cone(c: &CylinderSurface, k: &ConeSurface) -> Option<IntersectionCurve> {
+    if !cylinder_cone_coaxial(c, k) {
+        return None;
+    }
+    let up = c.radius.abs() / k.half_angle.tan();
+    // On the cylinder's own frame, so every consumer samples the circle at the
+    // same phase as the cylinder's rims.
+    let apex = c.center + c.axis.into_inner() * (k.apex - c.center).dot(c.axis.into_inner());
+    Some(IntersectionCurve::Circle(Circle3d {
+        center: apex + k.axis.into_inner() * up,
+        radius: c.radius.abs(),
+        x_dir: c.ref_dir,
+        y_dir: Dir3::new_normalize(c.axis.into_inner().cross(c.ref_dir.as_ref())),
+        normal: c.axis,
+    }))
+}
+
+/// Intersection of two cones on the same axis: at most one circle, or `None`
+/// when the axes differ (no closed form here). Cones that touch everywhere or
+/// only in their tips don't cross.
+fn coaxial_cones(a: &ConeSurface, b: &ConeSurface) -> Option<IntersectionCurve> {
+    if !cones_coaxial(a, b) {
+        return None;
+    }
+    let axis = a.axis.into_inner();
+    let way = axis.dot(b.axis.into_inner()).signum();
+    let apart = (b.apex - a.apex).dot(axis);
+    let (wide_a, wide_b) = (a.half_angle.tan(), way * b.half_angle.tan());
+    // At the height h over a's tip a is h·wide_a wide and b (h − apart)·wide_b.
+    let differ = wide_a - wide_b;
+    if differ.abs() <= 1e-9 {
+        return Some(IntersectionCurve::Empty);
+    }
+    let h = -apart * wide_b / differ;
+    let radius = h * wide_a;
+    if radius <= 1e-9 * (1.0 + apart.abs()) {
+        return Some(IntersectionCurve::Empty);
+    }
+    Some(IntersectionCurve::Circle(Circle3d {
+        center: a.apex + axis * h,
+        radius,
+        x_dir: a.ref_dir,
+        y_dir: Dir3::new_normalize(axis.cross(a.ref_dir.as_ref())),
+        normal: a.axis,
+    }))
 }
 
 // =============================================================================

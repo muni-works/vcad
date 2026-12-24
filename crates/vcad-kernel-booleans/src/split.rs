@@ -5672,7 +5672,9 @@ fn split_dense_conical_band_by_circle(
     let n_bot = (0..n).take_while(|&k| on_bottom[idx(k)]).count();
     let bot_run: Vec<_> = (0..n_bot).map(|k| loop_vids[idx(k)]).collect();
     let top_run: Vec<_> = (n_bot..n).map(|k| loop_vids[idx(k)]).collect();
-    if bot_run.len() < 3 || top_run.len() < 3 {
+    // A pointed cone has its tip where a frustum has the narrow ring.
+    let pointed = bot_run.len() == 1 && v_min.abs() < V_TOL;
+    if (bot_run.len() < 3 && !pointed) || top_run.len() < 3 {
         return unsplit(face_id);
     }
 
@@ -5693,7 +5695,7 @@ fn split_dense_conical_band_by_circle(
         }
         max_gap < 0.5
     };
-    if !full_ring(&bot_run) || !full_ring(&top_run) {
+    if !(pointed || full_ring(&bot_run)) || !full_ring(&top_run) {
         return unsplit(face_id);
     }
     // The runs carry the seam vertex at both ends (ring closing edge +
@@ -5736,11 +5738,17 @@ fn split_dense_conical_band_by_circle(
         }
         true
     };
-    let bot_asc = run_ascending(&bot_ring);
+    // The two rings run opposite ways, so the wide one tells it for a tip.
+    let bot_asc = if pointed {
+        !run_ascending(&top_ring)
+    } else {
+        run_ascending(&bot_ring)
+    };
 
     // Realize the mid ring on the canonical grid, seamed at the same u as
     // the band's own seam.
-    let seam_u = match cone_u(&brep.topology.vertices[bot_ring[0]].point) {
+    let seam_ring = if pointed { &top_ring } else { &bot_ring };
+    let seam_u = match cone_u(&brep.topology.vertices[seam_ring[0]].point) {
         Some(u) => u,
         None => return unsplit(face_id),
     };
@@ -5780,7 +5788,7 @@ fn split_dense_conical_band_by_circle(
 
     // Assemble a band face from two rings (each in its travel order,
     // starting at its seam vertex): ring1 edges (closing back to seam),
-    // seam-up, ring2 edges, seam-down.
+    // seam-up, ring2 edges, seam-down. A tip has no ring1 edges.
     let mut build_band = |ring_lo: &[vcad_kernel_topo::VertexId],
                           ring_hi: &[vcad_kernel_topo::VertexId]|
      -> (
@@ -5791,7 +5799,8 @@ fn split_dense_conical_band_by_circle(
         HalfEdgeId,
     ) {
         let mut origins: Vec<vcad_kernel_topo::VertexId> = Vec::new();
-        origins.extend(ring_lo);
+        let k = if ring_lo.len() == 1 { 0 } else { ring_lo.len() };
+        origins.extend(&ring_lo[..k]);
         origins.push(ring_lo[0]); // seam-up
         origins.extend(ring_hi);
         origins.push(ring_hi[0]); // seam-down
@@ -5801,7 +5810,6 @@ fn split_dense_conical_band_by_circle(
             .collect();
         let lp = brep.topology.add_loop(&hes);
         let f = brep.topology.add_face(lp, surface_index, orientation);
-        let k = ring_lo.len();
         let m = ring_hi.len();
         (
             f,

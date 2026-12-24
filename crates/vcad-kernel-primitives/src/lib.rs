@@ -585,6 +585,51 @@ pub fn make_sphere(radius: f64, _segments: u32) -> BRepSolid {
     }
 }
 
+/// A cone that stands on its tip: the tip at the origin, the disc at `height`.
+/// Built as [`make_cone`] builds a frustum, without the empty ring and disc
+/// that a bottom of radius zero would have.
+fn tip_down_cone(radius: f64, height: f64) -> BRepSolid {
+    let mut topo = Topology::new();
+    let mut geom = GeometryStore::new();
+    let cone_idx = geom.add_surface(Box::new(vcad_kernel_geom::ConeSurface::new(
+        (radius / height).atan(),
+    )));
+    let top_idx = geom.add_surface(Box::new(Plane::new(
+        Point3::new(0.0, 0.0, height),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    )));
+    let rim = Point3::new(radius, 0.0, height);
+    let v_apex = topo.add_vertex(Point3::origin());
+    let v_top = topo.add_vertex(rim);
+
+    let he_seam_up = topo.add_half_edge(v_apex);
+    let he_top_lat = topo.add_half_edge(v_top);
+    let he_seam_down = topo.add_half_edge(v_top);
+    let lat_loop = topo.add_loop(&[he_seam_up, he_top_lat, he_seam_down]);
+    let lat_face = topo.add_face(lat_loop, cone_idx, Orientation::Forward);
+
+    let he_top_cap = topo.add_half_edge(v_top);
+    let top_loop = topo.add_loop(&[he_top_cap]);
+    let top_face = topo.add_face(top_loop, top_idx, Orientation::Forward);
+
+    topo.add_edge(he_top_lat, he_top_cap);
+    topo.add_edge(he_seam_up, he_seam_down);
+    geom.add_curve_3d(Box::new(Circle3d::new(
+        Point3::new(0.0, 0.0, height),
+        radius,
+    )));
+    geom.add_curve_3d(Box::new(Line3d::from_points(Point3::origin(), rim)));
+
+    let shell = topo.add_shell(vec![lat_face, top_face], ShellType::Outer);
+    let solid_id = topo.add_solid(shell);
+    BRepSolid {
+        topology: topo,
+        geometry: geom,
+        solid_id,
+    }
+}
+
 /// Build a B-rep cone (frustum) with bottom radius, top radius, and height along Z.
 ///
 /// If `radius_top == 0`, this is a pointed cone with an apex vertex.
@@ -601,6 +646,10 @@ pub fn make_cone(radius_bottom: f64, radius_top: f64, height: f64, _segments: u3
     let mut geom = GeometryStore::new();
 
     let is_pointed = radius_top < 1e-12;
+
+    if radius_bottom < 1e-12 {
+        return tip_down_cone(radius_top, height);
+    }
 
     // Conical surface
     let cone_surf = if let Some(cs) = vcad_kernel_geom::ConeSurface::from_frustum(

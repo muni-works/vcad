@@ -7011,6 +7011,75 @@ fn stitch_ring_to_boundary(
     }
 }
 
+/// The tip of a cone, cut off square to the axis along a ring of given corners:
+/// a fan over those corners, so it meets whatever lies beyond the ring. `None`
+/// for any other loop, and for a ring that is still a plain circle.
+fn tessellate_cone_tip(
+    cone: &vcad_kernel_geom::ConeSurface,
+    verts: &[Point3],
+    reversed: bool,
+) -> Option<TriangleMesh> {
+    let axis = cone.axis.into_inner();
+    let mut ring: Vec<Point3> = verts.to_vec();
+    ring.retain(|p| (*p - cone.apex).norm() > 1e-9);
+    if ring.len() == verts.len() {
+        return None;
+    }
+    ring.dedup_by(|a, b| (*a - *b).norm() <= 1e-9);
+    if ring.len() > 1 && (ring[0] - ring[ring.len() - 1]).norm() <= 1e-9 {
+        ring.pop();
+    }
+    let up = |p: &Point3| (*p - cone.apex).dot(axis);
+    let (first, y_dir) = (ring.first()?, cone.y_dir());
+    let level = up(first);
+    if ring.len() < 3 || ring.iter().any(|p| (up(p) - level).abs() > 1e-6) {
+        return None;
+    }
+    // Once around, evenly enough that no stretch of the ring is missing.
+    let turn = |p: &Point3| {
+        let d = *p - cone.apex;
+        d.dot(y_dir).atan2(d.dot(cone.ref_dir.into_inner()))
+    };
+    let steps: Vec<f64> = (0..ring.len())
+        .map(|i| {
+            let d = turn(&ring[(i + 1) % ring.len()]) - turn(&ring[i]);
+            (d + PI).rem_euclid(2.0 * PI) - PI
+        })
+        .collect();
+    let around: f64 = steps.iter().sum();
+    if (around.abs() - 2.0 * PI).abs() > 1e-6 || steps.iter().any(|d| d.abs() > 1.6) {
+        return None;
+    }
+
+    let mut mesh = TriangleMesh::new();
+    let sign = if reversed { -1.0 } else { 1.0 };
+    let mut push = |p: Point3, normal: Vec3| {
+        let n = normal * sign;
+        mesh.vertices.extend([p.x, p.y, p.z].map(|x| x as f32));
+        mesh.normals.extend([n.x, n.y, n.z].map(|x| x as f32));
+    };
+    push(cone.apex, -axis);
+    for p in &ring {
+        let u = turn(p);
+        let radial = u.cos() * cone.ref_dir.into_inner() + u.sin() * y_dir;
+        push(
+            *p,
+            cone.half_angle.cos() * radial - cone.half_angle.sin() * axis,
+        );
+    }
+    let n = ring.len() as u32;
+    for i in 0..n {
+        let (a, b) = (1 + i, 1 + (i + 1) % n);
+        mesh.indices.extend(if (around > 0.0) != reversed {
+            [0, a, b]
+        } else {
+            [0, b, a]
+        });
+    }
+    align_winding_to_normals(&mut mesh);
+    Some(mesh)
+}
+
 /// Tessellate a conical face (lateral surface of a cone/frustum).
 fn tessellate_conical_face(
     topo: &Topology,
@@ -7060,6 +7129,9 @@ fn tessellate_conical_face(
         .downcast_ref::<vcad_kernel_geom::ConeSurface>()
     {
         if let Some(mesh) = tessellate_cone_sector_two_chain(cone, &verts, reversed) {
+            return mesh;
+        }
+        if let Some(mesh) = tessellate_cone_tip(cone, &verts, reversed) {
             return mesh;
         }
     }

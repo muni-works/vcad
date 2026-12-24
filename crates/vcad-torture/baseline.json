@@ -2,9 +2,9 @@
   "subset": "full",
   "categories": {
     "boolean-chain": {
-      "pass": 23,
+      "pass": 24,
       "graceful_refusal": 0,
-      "bad_geometry": 1,
+      "bad_geometry": 0,
       "timeout": 0,
       "crash": 0
     },
@@ -16,9 +16,9 @@
       "crash": 0
     },
     "boolean-random": {
-      "pass": 384,
+      "pass": 385,
       "graceful_refusal": 0,
-      "bad_geometry": 16,
+      "bad_geometry": 15,
       "timeout": 0,
       "crash": 0
     },
@@ -69,7 +69,7 @@
     "chain-14": "pass",
     "chain-15": "pass",
     "chain-16": "pass",
-    "chain-17": "bad-geometry",
+    "chain-17": "pass",
     "chain-18": "pass",
     "chain-19": "pass",
     "chain-20": "pass",
@@ -353,7 +353,7 @@
     "rand-181": "pass",
     "rand-182": "pass",
     "rand-183": "pass",
-    "rand-184": "bad-geometry",
+    "rand-184": "pass",
     "rand-185": "pass",
     "rand-186": "pass",
     "rand-187": "pass",
@@ -806,12 +806,10 @@
     "tess-wedge-s8": "pass"
   },
   "details": {
-    "chain-17": "step 2: result mesh has 3 open boundary edges",
     "rand-012": "result mesh has 3 open boundary edges",
     "rand-026": "result mesh has 65 open boundary edges",
-    "rand-103": "result mesh has 50 open boundary edges",
-    "rand-166": "result mesh has 15 open boundary edges",
-    "rand-184": "result mesh has 4 open boundary edges",
+    "rand-103": "result mesh has 52 open boundary edges",
+    "rand-166": "result mesh has 16 open boundary edges",
     "rand-244": "result mesh has 36 open boundary edges",
     "rand-273": "result mesh has 5 open boundary edges",
     "rand-298": "result mesh has 45 open boundary edges",
@@ -821,7 +819,7 @@
     "rand-351": "result mesh has 117 open boundary edges",
     "rand-358": "result mesh has 179 open boundary edges",
     "rand-381": "result mesh has 68 open boundary edges",
-    "rand-387": "result mesh has 90 open boundary edges",
+    "rand-387": "result mesh has 92 open boundary edges",
     "rand-395": "result mesh has 6 open boundary edges",
     "tess-sphere-tiny-s256": "empty tessellation",
     "tess-sphere-tiny-s3": "empty tessellation",

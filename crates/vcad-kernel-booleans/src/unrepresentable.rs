@@ -25,7 +25,7 @@
 //! sample points of one face strictly inside the other solid, some strictly
 //! outside — forces the fallback.
 
-use vcad_kernel_geom::{CylinderSurface, Surface, SurfaceKind};
+use vcad_kernel_geom::{ConeSurface, CylinderSurface, Surface, SurfaceKind};
 use vcad_kernel_math::Point3;
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_tessellate::tessellate_brep;
@@ -87,6 +87,28 @@ fn pair_is_analytic(a: &dyn Surface, b: &dyn Surface) -> bool {
                 _ => false,
             }
         }
+        // Cones on one axis with a cylinder or each other: a circle.
+        (Cylinder, Cone) | (Cone, Cylinder) => {
+            let (cyl, cone) = if a.surface_type() == Cylinder {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            match (
+                cyl.as_any().downcast_ref::<CylinderSurface>(),
+                cone.as_any().downcast_ref::<ConeSurface>(),
+            ) {
+                (Some(c), Some(k)) => crate::ssi::cylinder_cone_coaxial(c, k),
+                _ => false,
+            }
+        }
+        (Cone, Cone) => match (
+            a.as_any().downcast_ref::<ConeSurface>(),
+            b.as_any().downcast_ref::<ConeSurface>(),
+        ) {
+            (Some(a), Some(b)) => crate::ssi::cones_coaxial(a, b),
+            _ => false,
+        },
         _ => false,
     }
 }
