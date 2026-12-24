@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-24-board-copper-solid",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Boards with copper pours export closed",
+  "summary": "Pours and back or inner pads in a board's 3D model are closed bodies with their faces outward, and an L- or U-shaped pour no longer spills over its outline.",
+  "features": ["pcb", "stl", "export"]
+}
