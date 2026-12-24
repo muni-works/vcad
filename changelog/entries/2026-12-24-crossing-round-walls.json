@@ -1,0 +1,13 @@
+{
+  "id": "2026-12-24-crossing-round-walls",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Pockets from two joined posts close",
+  "summary": "Cutting two round posts that run into each other out of a block could leave an open surface and a wrong volume. The flat face now follows the outline of both.",
+  "features": [
+    "booleans",
+    "stl",
+    "step"
+  ]
+}

@@ -450,6 +450,27 @@ fn is_section_outline(splits: &FaceSplits) -> bool {
     lines > 0 && !circles.is_empty()
 }
 
+/// Whether a planar face is cut by circles that cross: round walls that run
+/// into each other, like two joined posts. Each round wall gives its full
+/// circle, also the part inside the other wall where there is none, so the cut
+/// has to follow the outline of them all.
+fn is_crossing_walls(splits: &FaceSplits) -> bool {
+    let mut circles = Vec::new();
+    for (curve, _, _) in splits {
+        match curve {
+            ssi::IntersectionCurve::Circle(c) => circles.push(c),
+            ssi::IntersectionCurve::Line(_) => {}
+            _ => return false,
+        }
+    }
+    circles.iter().enumerate().any(|(i, a)| {
+        circles[..i].iter().any(|b| {
+            let apart = (a.center - b.center).norm();
+            apart < a.radius + b.radius - 1e-6 && apart > (a.radius - b.radius).abs() + 1e-6
+        })
+    })
+}
+
 /// A point on a planar face's plane and its unit normal.
 fn face_plane(solid: &BRepSolid, face_id: FaceId) -> Option<(Point3, vcad_kernel_math::Vec3)> {
     let face = &solid.topology.faces[face_id];
@@ -1051,6 +1072,7 @@ fn take_section_outlines(
         .filter(|(fid, list)| {
             split::is_planar_face(solid, **fid)
                 && (is_section_outline(list)
+                    || is_crossing_walls(list)
                     || ends_on_section_outline(solid, **fid, list, other)
                     || is_interior_polygon_section(solid, **fid, list, other))
         })
