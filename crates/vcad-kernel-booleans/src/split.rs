@@ -1185,51 +1185,76 @@ fn point_to_segment_dist(p: &Point3, a: &Point3, b: &Point3) -> f64 {
 
 /// Pick which of a line's crossings with a polygon bound the cut to make.
 ///
-/// `crossings` is sorted along the line, so consecutive pairs bound the spans
-/// that lie inside the polygon. A convex face offers exactly one span and this
-/// is a no-op — but a notched face offers several, and the SSI records one
-/// trimmed segment per span. `hint_a`/`hint_b` are that segment's endpoints;
-/// the span they overlap is the one this split is for. Taking `crossings[0..2]`
-/// for every segment instead cut the same (first) span three times and left the
-/// other two uncut: the bend-relief plate in `vcad-eval`'s `loon_sheet_metal`
-/// kept a 2.13 mm² membrane of its top face inside the bend sector, worth
-/// 1.07 mm³ of the 162 mm³ relief delta the test measures.
+/// `crossings` is sorted along the line. A convex face offers exactly one span
+/// between neighbouring crossings that lies inside it, but a notched face
+/// offers several, and the SSI records one trimmed segment per span.
+/// `hint_a`/`hint_b` are that segment's endpoints; the span they overlap is the
+/// one this split is for. Taking the first span for every segment instead cut
+/// it three times and left the other two uncut: the bend-relief plate in
+/// `vcad-eval`'s `loon_sheet_metal` kept a 2.13 mm² membrane of its top face
+/// inside the bend sector, worth 1.07 mm³ of the 162 mm³ relief delta the test
+/// measures.
 ///
-/// Falls back to the first span when the hint overlaps none (a sub-face that no
-/// longer contains the recorded segment), which is the behaviour every
-/// single-span face already had.
+/// Whether a span is inside is asked of the polygon, not counted off in pairs:
+/// a line that also touches a corner has one crossing more, and every pair
+/// after it is the gap between two spans. Cutting there bridges the notch with
+/// two faces back to back, a film that no volume or open-edge check can see.
+///
+/// Falls back to the first inside span when the hint overlaps none (a sub-face
+/// that no longer contains the recorded segment). `None` when no span lies
+/// inside: the line only touches the face.
 fn select_crossing_span(
+    polygon: &[Point3],
     crossings: &[Point3],
     hint_a: &Point3,
     hint_b: &Point3,
-) -> (Point3, Point3) {
-    let fallback = (crossings[0], crossings[1]);
-    if crossings.len() < 4 {
-        return fallback;
-    }
-    let axis = *crossings.last().unwrap() - crossings[0];
+) -> Option<(Point3, Point3)> {
+    let (first, last) = (*crossings.first()?, *crossings.last()?);
+    let axis = last - first;
     let len = axis.norm();
     if len < 1e-12 {
-        return fallback;
+        return None;
     }
     let axis = axis / len;
-    let t = |p: &Point3| (*p - crossings[0]).dot(axis);
+    let t = |p: &Point3| (*p - first).dot(axis);
     let (h_lo, h_hi) = {
         let (ta, tb) = (t(hint_a), t(hint_b));
         (ta.min(tb), ta.max(tb))
     };
-    let mut best: Option<(f64, usize)> = None;
-    for k in 0..crossings.len() / 2 {
-        let (lo, hi) = (t(&crossings[2 * k]), t(&crossings[2 * k + 1]));
-        let overlap = h_hi.min(hi) - h_lo.max(lo);
+    let inside = |a: &Point3, b: &Point3| coplanar_point_inside(polygon, &(*a + 0.5 * (*b - *a)));
+    let mut fallback = None;
+    let mut best: Option<(f64, (Point3, Point3))> = None;
+    for w in crossings.windows(2).filter(|w| inside(&w[0], &w[1])) {
+        let span = (w[0], w[1]);
+        fallback = fallback.or(Some(span));
+        let overlap = h_hi.min(t(&w[1])) - h_lo.max(t(&w[0]));
         if overlap > 0.0 && best.is_none_or(|(b, _)| overlap > b) {
-            best = Some((overlap, k));
+            best = Some((overlap, span));
         }
     }
-    match best {
-        Some((_, k)) => (crossings[2 * k], crossings[2 * k + 1]),
-        None => fallback,
-    }
+    best.map(|(_, span)| span).or(fallback)
+}
+
+/// Whether `p`, in the plane of `polygon`, lies inside it and off its edges.
+fn coplanar_point_inside(polygon: &[Point3], p: &Point3) -> bool {
+    let n = polygon.len();
+    let normal = (0..n).fold(Vec3::new(0.0, 0.0, 0.0), |sum, i| {
+        sum + (polygon[i] - polygon[0]).cross(polygon[(i + 1) % n] - polygon[0])
+    });
+    let (x, y, z) = (normal.x.abs(), normal.y.abs(), normal.z.abs());
+    let flat = |q: &Point3| {
+        if z >= x && z >= y {
+            Point2::new(q.x, q.y)
+        } else if y >= x {
+            Point2::new(q.z, q.x)
+        } else {
+            Point2::new(q.y, q.z)
+        }
+    };
+    let on_edge =
+        (0..n).any(|i| point_to_segment_dist(p, &polygon[i], &polygon[(i + 1) % n]) < 1e-6);
+    let polygon: Vec<Point2> = polygon.iter().map(flat).collect();
+    !on_edge && crate::trim::point_in_polygon(&flat(p), &polygon)
 }
 
 /// Find where an infinite line crosses the edges of a 3D polygon.
@@ -2611,20 +2636,30 @@ fn circle_fully_inside_polygon(polygon: &[Point3], circle: &vcad_kernel_geom::Ci
 
     // Check that the circle doesn't cross any polygon edge
     // i.e., distance from center to each edge must be > radius.
-    // A circle tangent to a polygon edge (distance ≈ radius) also disqualifies
-    // it from the "strictly inside" path: splitting a face whose inner hole
-    // touches its outer boundary produces degenerate tessellation, and the
-    // inscribed cylinder case is handled correctly by leaving the face whole
-    // and relying on coincidence-based classification.
+    // It may touch the boundary at one point: the disk is then a hole like any
+    // other. A circle that touches it at two or more points separates the rest
+    // of the face, which the arc splitters handle.
     let n = poly_2d.len();
+    let mut touch: Option<(f64, f64)> = None;
     for i in 0..n {
         let j = (i + 1) % n;
         let (x1, y1) = poly_2d[i];
         let (x2, y2) = poly_2d[j];
 
         let dist = point_to_segment_dist_2d(cx, cy, x1, y1, x2, y2);
-        if dist < circle.radius + 1e-6 {
+        if dist >= circle.radius + 1e-6 {
+            continue;
+        }
+        if dist < circle.radius - 1e-6 {
             return false;
+        }
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let t = (((cx - x1) * dx + (cy - y1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        let (px, py) = (x1 + t * dx, y1 + t * dy);
+        // Two edges that meet at the touching point are one touch.
+        match touch {
+            Some((qx, qy)) if (px - qx).hypot(py - qy) > 0.01 => return false,
+            _ => touch = Some((px, py)),
         }
     }
 
@@ -3665,39 +3700,24 @@ fn split_planar_face_by_multi_arc(
             intersections,
         );
     }
-    if !all_crossings {
-        // Mixed crossings and tangencies — no clean alternation to trace.
+    // An edge that joins two neighbouring samples of this very circle says the
+    // face has been cut along it before. Once more would only shave off the
+    // slivers between those chords and the arc.
+    let step = 2.0 * std::f64::consts::PI / segments.max(3) as f64;
+    let on_circle =
+        |p: (f64, f64)| ((p.0 - cx).hypot(p.1 - cy) - circle.radius).abs() < 1e-5 * circle.radius;
+    let cut_before = (0..n).any(|i| {
+        let (p, q) = (poly_2d[i], poly_2d[(i + 1) % n]);
+        on_circle(p) && on_circle(q) && (p.0 - q.0).hypot(p.1 - q.1) < 1.5 * step * circle.radius
+    });
+    if !all_crossings && cut_before {
         return unchanged;
     }
-    // Past here every contact is a genuine crossing, so the tracer's own
-    // preconditions apply: it walks enter/exit pairs, which needs at least
-    // two of each. An odd count means a graze slipped through the probes.
-    if m < 4 || !m.is_multiple_of(2) {
-        return unchanged;
-    }
-    // Alternation must hold both around the circle (intersections are
-    // angle-sorted) and along the boundary walk; anything else is a graze.
-    for ci in 0..m {
-        if entering[ci] == entering[(ci + 1) % m] {
-            return unchanged;
-        }
-    }
-    let boundary_order: Vec<usize> = seq
-        .iter()
-        .filter_map(|(_, node)| match node {
-            Node::Cross(ci) => Some(*ci),
-            Node::Vert(_) => None,
-        })
-        .collect();
-    let mut next_on_boundary = vec![usize::MAX; m];
-    for (k, &ci) in boundary_order.iter().enumerate() {
-        next_on_boundary[ci] = boundary_order[(k + 1) % m];
-    }
-    for k in 0..m {
-        if entering[boundary_order[k]] == entering[boundary_order[(k + 1) % m]] {
-            return unchanged;
-        }
-    }
+    // What is left may mix crossings with touches. A touch from outside splits
+    // the face outside the disk at that point and the disk not at all; a touch
+    // from inside is the mirror case. So each pass below turns only at the
+    // contacts next to its own regions and runs its arcs through the others.
+    let turns_at = |ci: usize, disk: bool| entering[ci] == disk || before_in[ci] == disk;
 
     // Polygon winding in the (u, v) frame decides arc travel direction:
     // inside-disk region boundaries traverse the circle the same way the
@@ -3728,7 +3748,7 @@ fn split_planar_face_by_multi_arc(
             canonical,
         )
     };
-    // Neighbor crossing around the circle in the given travel direction
+    // Neighbor contact around the circle in the given travel direction
     // (intersections are sorted by angle, so angle rank == index).
     let next_on_circle = |ci: usize, ccw: bool| -> usize {
         if ccw {
@@ -3738,10 +3758,11 @@ fn split_planar_face_by_multi_arc(
         }
     };
 
-    // Trace one region loop. `start` is a crossing where the polygon walk
+    // Trace one region loop. `start` is a contact where the polygon walk
     // enters the region (entering crossing for disk-side regions, exiting
     // for the outside). Returns None on an inconsistent pattern.
-    let trace = |start: usize, arcs_ccw: bool, visited: &mut [bool]| -> Option<Vec<Point3>> {
+    let trace = |start: usize, disk: bool, visited: &mut [bool]| -> Option<Vec<Point3>> {
+        let arcs_ccw = disk == poly_ccw;
         let mut points: Vec<Point3> = Vec::new();
         let mut cur = start;
         loop {
@@ -3756,14 +3777,28 @@ fn split_planar_face_by_multi_arc(
                 match seq[k].1 {
                     Node::Vert(vi) => points.push(loop_verts[vi]),
                     Node::Cross(ci) => {
-                        debug_assert_eq!(ci, next_on_boundary[cur]);
-                        // Arc section: follow the circle to the adjacent
-                        // crossing in the region's travel direction, where
+                        if before_in[ci] != disk {
+                            return None;
+                        }
+                        // Arc section: follow the circle to the next turning
+                        // contact in the region's travel direction, where
                         // the polygon walk re-enters the region.
-                        let nxt = next_on_circle(ci, arcs_ccw);
-                        let arc = arc_between(ci, nxt, arcs_ccw);
-                        points.extend(&arc[..arc.len() - 1]);
-                        cur = nxt;
+                        let mut from = ci;
+                        cur = loop {
+                            let to = next_on_circle(from, arcs_ccw);
+                            let arc = arc_between(from, to, arcs_ccw);
+                            points.extend(&arc[..arc.len() - 1]);
+                            if turns_at(to, disk) {
+                                break to;
+                            }
+                            if to == ci {
+                                return None;
+                            }
+                            from = to;
+                        };
+                        if entering[cur] != disk {
+                            return None;
+                        }
                         break;
                     }
                 }
@@ -3778,18 +3813,18 @@ fn split_planar_face_by_multi_arc(
     // Trace every region before mutating anything, so an inconsistent
     // pattern falls back to the unsplit face instead of a half-split shell.
     let tolerance = 1e-6;
-    let min_area = 0.001;
+    // Beside a touch the pieces taper to nothing; they are still part of the face.
+    let min_area = if all_crossings { 0.001 } else { 0.0 };
     let mut regions: Vec<Vec<Point3>> = Vec::new();
     for pass in [true, false] {
         // pass=true: disk-side regions (start at entering crossings);
         // pass=false: outside regions (start at exiting crossings).
-        let arcs_ccw = if pass { poly_ccw } else { !poly_ccw };
         let mut visited = vec![false; m];
         for ci in 0..m {
             if entering[ci] != pass || visited[ci] {
                 continue;
             }
-            let Some(points) = trace(ci, arcs_ccw, &mut visited) else {
+            let Some(points) = trace(ci, pass, &mut visited) else {
                 return unchanged;
             };
             let points = remove_consecutive_duplicates(&points, tolerance);
@@ -4217,9 +4252,15 @@ pub fn split_planar_face(
                 .collect();
 
             if crossings.len() >= 2 {
-                // Cut the span the recorded trimmed segment sits on — the
-                // first one unless the face is notched (see the helper).
-                let (actual_entry, actual_exit) = select_crossing_span(&crossings, entry, exit);
+                // Cut the span the recorded trimmed segment sits on (see the
+                // helper: a notched face has several, with gaps between).
+                let Some((actual_entry, actual_exit)) =
+                    select_crossing_span(&loop_verts, &crossings, entry, exit)
+                else {
+                    return SplitResult {
+                        sub_faces: vec![face_id],
+                    };
+                };
                 // A grazing line (both crossings at one vertex) is a
                 // zero-length cut: "splitting" would emit a copy of the
                 // face plus a degenerate sliver.
@@ -5200,16 +5241,32 @@ pub fn split_conical_face(
     exit: &Point3,
     segments: u32,
 ) -> SplitResult {
+    // A band some section has already cut has no two plain rims any more.
+    let cut_before = crate::cyl_band::face_is_wavy_band(brep, face_id);
     match curve {
+        IntersectionCurve::Circle(circle) if cut_before => {
+            crate::cyl_band::split_wavy_band_by_circle(brep, face_id, circle, true, segments)
+                .unwrap_or(SplitResult {
+                    sub_faces: vec![face_id],
+                })
+        }
         IntersectionCurve::Circle(circle) => {
             split_conical_face_by_circle(brep, face_id, circle, segments)
+        }
+        IntersectionCurve::Line(line) if cut_before => {
+            crate::cyl_band::split_wavy_cone_by_ruling(brep, face_id, line).unwrap_or(SplitResult {
+                sub_faces: vec![face_id],
+            })
         }
         IntersectionCurve::Line(line) => {
             split_conical_face_by_ruling(brep, face_id, line, entry, exit, segments)
         }
-        IntersectionCurve::Sampled(_) => SplitResult {
+        IntersectionCurve::Sampled(points) => crate::cyl_band::split_conical_face_by_section(
+            brep, face_id, points,
+        )
+        .unwrap_or(SplitResult {
             sub_faces: vec![face_id],
-        },
+        }),
         IntersectionCurve::Empty | IntersectionCurve::Point(_) => SplitResult {
             sub_faces: vec![face_id],
         },

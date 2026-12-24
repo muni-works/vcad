@@ -1,0 +1,13 @@
+{
+  "id": "2026-12-24-cones-at-the-edge",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Countersinks at the edge of a part close",
+  "summary": "A countersink that touches the edge of a part or runs out through its side could leave an open surface. It is now cut along the true curve, as is a cone cut by a slanted plane.",
+  "features": [
+    "booleans",
+    "stl",
+    "step"
+  ]
+}

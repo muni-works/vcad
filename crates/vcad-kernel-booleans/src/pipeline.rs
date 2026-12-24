@@ -1975,6 +1975,8 @@ pub(crate) fn brep_boolean(
             };
 
             let curve = ssi::intersect_surfaces(surf_a.as_ref(), surf_b.as_ref())?;
+            let curve =
+                crate::cone_section::section((&a, face_a), (&b, face_b), &curve).unwrap_or(curve);
 
             if matches!(curve, ssi::IntersectionCurve::Empty) {
                 return Ok(None);
@@ -2494,6 +2496,14 @@ pub(crate) fn brep_boolean(
                         extent(&segs_a, &hole_chords.1);
                     }
                 }
+                // A cone's section only cuts where it runs over both faces. The
+                // rest of it is the section of the cone's extension, and the
+                // flat face would be cut along nothing.
+                let conic = matches!(single_curve, ssi::IntersectionCurve::Sampled(_))
+                    && (split::is_conical_face(&a, face_a) || split::is_conical_face(&b, face_b));
+                if conic && clip_to(&segs_a, &segs_b).is_empty() {
+                    continue;
+                }
                 let line_curve = matches!(single_curve, ssi::IntersectionCurve::Line(_));
                 // A wall that merely ENDS on this face's plane (flush
                 // prismatic stack: the other operand's cap sits in the same
@@ -2533,10 +2543,19 @@ pub(crate) fn brep_boolean(
                         || (split::is_cylindrical_face(s, f)
                             && crate::cyl_band::face_is_wavy_band(s, f))
                 };
-                let clipped_a: Option<Vec<(f64, f64)>> =
-                    (line_curve && clip_kind(&a, face_a)).then(|| clip_to(&segs_a, &segs_b));
-                let clipped_b: Option<Vec<(f64, f64)>> =
-                    (line_curve && clip_kind(&b, face_b)).then(|| clip_to(&segs_b, &segs_a));
+                // A section is cut into a cone whole or not at all, so it too
+                // needs a stretch on both faces.
+                let section = |s: &BRepSolid, f: FaceId| {
+                    matches!(single_curve, ssi::IntersectionCurve::Sampled(_))
+                        && split::is_conical_face(s, f)
+                };
+                let (section_a, section_b) = (section(&a, face_a), section(&b, face_b));
+                let clipped_a: Option<Vec<(f64, f64)>> = (section_a
+                    || line_curve && clip_kind(&a, face_a))
+                .then(|| clip_to(&segs_a, &segs_b));
+                let clipped_b: Option<Vec<(f64, f64)>> = (section_b
+                    || line_curve && clip_kind(&b, face_b))
+                .then(|| clip_to(&segs_b, &segs_a));
                 debug_bool!(
                     "    Trim to face A ({:?}): {} segments",
                     face_a,
@@ -2575,7 +2594,7 @@ pub(crate) fn brep_boolean(
                 // spacing) still gets recorded: the split stage's thin-face
                 // fallback can recover the cut from the exact crossing
                 // vertices the neighboring faces provide.
-                if !recorded_a {
+                if !recorded_a && !section_a {
                     if let ssi::IntersectionCurve::Sampled(pts) = single_curve {
                         // Whether the trim produced zero-length intervals or
                         // nothing at all, a curve passing within one sample
@@ -2638,7 +2657,7 @@ pub(crate) fn brep_boolean(
                 }
                 // See the A-side counterpart: grazing sampled curves stay
                 // recorded so the thin-face fallback can decide.
-                if !recorded_b {
+                if !recorded_b && !section_b {
                     if let ssi::IntersectionCurve::Sampled(pts) = single_curve {
                         let aabb = bbox::face_aabb(&b, face_b);
                         let step = if pts.len() > 1 {

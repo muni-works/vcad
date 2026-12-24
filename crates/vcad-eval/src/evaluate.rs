@@ -3596,9 +3596,9 @@ pub(crate) fn copper_thickness(pcb: &Pcb, layer: PcbLayer) -> f64 {
         .unwrap_or(DEFAULT_COPPER_THICKNESS)
 }
 
-/// Top/bottom Z of the copper slab a trace occupies on `layer`, ordered
+/// Top/bottom Z of the slab copper occupies on `layer`, ordered
 /// so `z_hi > z_lo` regardless of which side of the board the layer is on.
-fn trace_z_span(pcb: &Pcb, layer: PcbLayer) -> (f64, f64) {
+fn copper_z_span(pcb: &Pcb, layer: PcbLayer) -> (f64, f64) {
     let z_top = layer_z_top(pcb, layer);
     let ct = copper_thickness(pcb, layer);
     let z_other = if layer == PcbLayer::FCu {
@@ -3710,6 +3710,113 @@ mod via_mesh_tests {
         assert_eq!(open_edge_count(&part.mesh.positions, &part.mesh.indices), 0);
     }
 
+    fn volume((verts, tris): &RawMesh) -> f64 {
+        tris.iter()
+            .map(|t| {
+                let [p, q, r] = t.map(|i| verts[i as usize]);
+                (p[0] * (q[1] * r[2] - q[2] * r[1]) - p[1] * (q[0] * r[2] - q[2] * r[0])
+                    + p[2] * (q[0] * r[1] - q[1] * r[0]))
+                    / 6.0
+            })
+            .sum()
+    }
+
+    fn top_area((verts, tris): &RawMesh) -> f64 {
+        tris.iter()
+            .map(|t| {
+                let [p, q, r] = t.map(|i| verts[i as usize]);
+                ((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])).abs() / 2.0
+            })
+            .sum::<f64>()
+            / 2.0
+    }
+
+    fn assert_solid(what: &str, mesh: &RawMesh, area: f64) {
+        let positions: Vec<f32> = mesh.0.iter().flatten().map(|v| *v as f32).collect();
+        let indices: Vec<u32> = mesh.1.iter().flatten().copied().collect();
+        assert_eq!(open_edge_count(&positions, &indices), 0, "{what}: open");
+        let expected = area * DEFAULT_COPPER_THICKNESS;
+        let v = volume(mesh);
+        assert!((v - expected).abs() < 1e-4 * expected, "{what}: {v}");
+        let flat = top_area(mesh);
+        assert!((flat - area).abs() < 1e-4 * area, "{what}: covers {flat}");
+    }
+
+    /// Pours and pads on every copper layer are closed bodies wound outward,
+    /// whichever way round the outline is drawn, and fill just the outline.
+    #[test]
+    fn pours_and_pads_are_closed_and_wound_outward() {
+        let doc: vcad_ir::Document =
+            serde_json::from_str(include_str!("../../../examples/pcb-motor/stator-v3.vcad"))
+                .unwrap();
+        let CsgOp::PcbBoard { board } = &doc.nodes[&1].op else {
+            panic!("stator-v3 root is a PcbBoard");
+        };
+        let mut board = (**board).clone();
+        board.stackup.layers.clear();
+        let shapes: [(&str, &[(f64, f64)], f64); 3] = [
+            ("square", &[(0., 0.), (9., 0.), (9., 9.), (0., 9.)], 81.0),
+            // With a point in the middle of one side.
+            (
+                "L",
+                &[
+                    (8., 0.),
+                    (8., 3.),
+                    (3., 3.),
+                    (3., 8.),
+                    (0., 8.),
+                    (0., 4.),
+                    (0., 0.),
+                ],
+                39.0,
+            ),
+            (
+                "U",
+                &[
+                    (0., 0.),
+                    (9., 0.),
+                    (9., 9.),
+                    (6., 9.),
+                    (6., 3.),
+                    (3., 3.),
+                    (3., 9.),
+                    (0., 9.),
+                ],
+                63.0,
+            ),
+        ];
+        for layer in [PcbLayer::FCu, PcbLayer::In1Cu, PcbLayer::BCu] {
+            for (name, ring, area) in shapes {
+                for reversed in [false, true] {
+                    let outline: Vec<_> =
+                        ring.iter().map(|&(x, y)| vcad_ir::Vec2 { x, y }).collect();
+                    let mut zone: Zone = serde_json::from_value(serde_json::json!({
+                        "outline": outline, "net": "GND", "layer": layer, "clearance": 0.2,
+                    }))
+                    .unwrap();
+                    if reversed {
+                        zone.outline.reverse();
+                    }
+                    let what = format!("{name} on {layer:?}, reversed {reversed}");
+                    assert_solid(&what, &zone_to_mesh(&zone, &board), area);
+                }
+            }
+            let mut fp = board.footprints.first().cloned().expect("a footprint");
+            fp.rotation = 30.0;
+            let mut pad = fp.pads[0].clone();
+            pad.shape = PadShape::Rect {
+                width: 2.0,
+                height: 1.0,
+            };
+            pad.layers = vec![layer];
+            assert_solid(
+                &format!("pad on {layer:?}"),
+                &pad_to_mesh(&pad, &fp, &board),
+                2.0,
+            );
+        }
+    }
+
     #[test]
     fn via_barrels_are_closed_and_wound_outward() {
         let doc: vcad_ir::Document =
@@ -3755,7 +3862,7 @@ mod via_mesh_tests {
 /// read as continuous copper instead of disjoint tiles with gaps at joints.
 /// All faces wind outward. Returns (vertices [x,y,z], triangle indices).
 pub(crate) fn trace_to_mesh(trace: &Trace, pcb: &Pcb) -> RawMesh {
-    let (z_lo, z_hi) = trace_z_span(pcb, trace.layer);
+    let (z_lo, z_hi) = copper_z_span(pcb, trace.layer);
 
     let dx = trace.end.x - trace.start.x;
     let dy = trace.end.y - trace.start.y;
@@ -3820,7 +3927,7 @@ pub(crate) fn trace_arc_to_mesh(arc: &TraceArc, pcb: &Pcb) -> RawMesh {
     if arc.radius <= 1e-9 || arc.width <= 0.0 {
         return (vec![], vec![]);
     }
-    let (z_lo, z_hi) = trace_z_span(pcb, arc.layer);
+    let (z_lo, z_hi) = copper_z_span(pcb, arc.layer);
     let hw = (arc.width / 2.0).min(arc.radius - 1e-9);
     let r_in = arc.radius - hw;
     let r_out = arc.radius + hw;
@@ -4006,13 +4113,7 @@ pub(crate) fn pad_to_mesh(pad: &Pad, fp: &Footprint, pcb: &Pcb) -> RawMesh {
             PcbLayer::BCu
         });
 
-    let z_top = layer_z_top(pcb, layer);
-    let ct = copper_thickness(pcb, layer);
-    let z_bot = if layer == PcbLayer::FCu {
-        z_top - ct
-    } else {
-        z_top + ct
-    };
+    let (z_bot, z_top) = copper_z_span(pcb, layer);
 
     // Pad position in board space (footprint position + pad offset)
     let rot_rad = fp.rotation.to_radians();
@@ -4062,50 +4163,83 @@ pub(crate) fn pad_to_mesh(pad: &Pad, fp: &Footprint, pcb: &Pcb) -> RawMesh {
     (verts, tris)
 }
 
-/// Generate a mesh for a copper zone (fan-triangulated polygon extruded by copper thickness).
+/// Generate a mesh for a copper zone: its outline, either way round, extruded
+/// by the copper thickness. All faces wind outward.
 pub(crate) fn zone_to_mesh(zone: &Zone, pcb: &Pcb) -> RawMesh {
     if zone.outline.len() < 3 {
         return (vec![], vec![]);
     }
+    let (z_bot, z_top) = copper_z_span(pcb, zone.layer);
 
-    let z_top = layer_z_top(pcb, zone.layer);
-    let ct = copper_thickness(pcb, zone.layer);
-    let z_bot = if zone.layer == PcbLayer::FCu {
-        z_top - ct
-    } else {
-        z_top + ct
+    let mut ring: Vec<[f64; 2]> = zone.outline.iter().map(|v| [v.x, v.y]).collect();
+    let n = ring.len();
+    // Twice the signed area of the corner at `b`.
+    let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
     };
-
-    let n = zone.outline.len();
-    let mut verts = Vec::with_capacity(n * 2);
-    let mut tris = Vec::new();
-
-    // Top vertices
-    for v in &zone.outline {
-        verts.push([v.x, v.y, z_top]);
+    let area: f64 = (1..n - 1)
+        .map(|i| turn(ring[0], ring[i], ring[i + 1]))
+        .sum();
+    if area < 0.0 {
+        ring.reverse();
     }
-    // Bottom vertices
-    for v in &zone.outline {
-        verts.push([v.x, v.y, z_bot]);
+
+    // A fan from the first corner only fills a convex outline.
+    let concave = (0..n).any(|i| turn(ring[i], ring[(i + 1) % n], ring[(i + 2) % n]) < -1e-9);
+    if concave {
+        if let Some(mesh) = extrude_ring(&ring, z_bot, z_top) {
+            return mesh;
+        }
     }
 
     let nu = n as u32;
-    // Top face (fan triangulation)
+    // Top vertices, then bottom vertices.
+    let verts = [z_top, z_bot]
+        .iter()
+        .flat_map(|&z| ring.iter().map(move |p| [p[0], p[1], z]))
+        .collect();
+    let mut tris = Vec::with_capacity(4 * n);
     for i in 1..nu - 1 {
         tris.push([0, i, i + 1]);
-    }
-    // Bottom face (reversed winding)
-    for i in 1..nu - 1 {
         tris.push([nu, nu + i + 1, nu + i]);
     }
-    // Side faces
     for i in 0..nu {
         let next = (i + 1) % nu;
-        tris.push([i, next, nu + next]);
-        tris.push([i, nu + next, nu + i]);
+        tris.push([i, nu + next, next]);
+        tris.push([i, nu + i, nu + next]);
     }
 
     (verts, tris)
+}
+
+/// Extrude a closed ring from `z_lo` to `z_hi`. `None` when the kernel refuses
+/// the outline.
+fn extrude_ring(ring: &[[f64; 2]], z_lo: f64, z_hi: f64) -> Option<RawMesh> {
+    let point = |p: [f64; 2]| vcad_ir::Vec2 { x: p[0], y: p[1] };
+    let segments: Vec<_> = (0..ring.len())
+        .map(|i| vcad_ir::SketchSegment2D::Line {
+            start: point(ring[i]),
+            end: point(ring[(i + 1) % ring.len()]),
+        })
+        .collect();
+    let profile = ir_sketch_to_profile(
+        &vcad_ir::Vec3::new(0.0, 0.0, z_lo),
+        &vcad_ir::Vec3::new(1.0, 0.0, 0.0),
+        &vcad_ir::Vec3::new(0.0, 1.0, 0.0),
+        &segments,
+    )
+    .ok()?;
+    let mesh = Solid::extrude(profile, Vec3::new(0.0, 0.0, z_hi - z_lo))
+        .ok()?
+        .to_mesh(32);
+    let verts = mesh.vertices.as_chunks::<3>().0;
+    let tris = mesh.indices.as_chunks::<3>().0;
+    (!tris.is_empty()).then(|| {
+        (
+            verts.iter().map(|v| v.map(f64::from)).collect(),
+            tris.to_vec(),
+        )
+    })
 }
 
 /// Merge multiple meshes into a single flat vertex/index buffer (f32 positions, u32 indices).

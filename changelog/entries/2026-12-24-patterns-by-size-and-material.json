@@ -1,0 +1,15 @@
+{
+  "id": "2026-12-24-patterns-by-size-and-material",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Flat patterns: holes by exact size, parts by material",
+  "summary": "Holes and countersinks up to 0.04 mm apart in diameter, or parts of different material, were counted as one pattern x 2. Size now has to match to 0.005 mm, and each pattern names its material.",
+  "features": [
+    "sheet-metal",
+    "flat-pattern"
+  ],
+  "mcpTools": [
+    "flat_pattern_from_solid"
+  ]
+}

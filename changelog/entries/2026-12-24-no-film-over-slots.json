@@ -1,0 +1,13 @@
+{
+  "id": "2026-12-24-no-film-over-slots",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "No film left across a slot",
+  "summary": "A cut running through both arms of a slotted plate could leave a surface without thickness across the slot. Each arm is now split on its own and the slot stays open.",
+  "features": [
+    "booleans",
+    "stl",
+    "step"
+  ]
+}

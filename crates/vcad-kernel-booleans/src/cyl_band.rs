@@ -33,8 +33,8 @@
 
 use std::f64::consts::PI;
 
-use vcad_kernel_geom::CylinderSurface;
-use vcad_kernel_math::Point3;
+use vcad_kernel_geom::{ConeSurface, CylinderSurface, Surface};
+use vcad_kernel_math::{Dir3, Point3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_topo::FaceId;
 
@@ -117,8 +117,43 @@ macro_rules! band_dbg {
     };
 }
 
+/// The surface a band lies on: a cylinder, or a cone measured from its tip.
+/// `v` is the distance along the axis on both.
+#[derive(Debug, Clone)]
+pub(crate) struct Wall {
+    pub center: Point3,
+    pub axis: Dir3,
+    pub ref_dir: Dir3,
+    /// Radius at v = 0.
+    pub radius: f64,
+    /// Growth of the radius along the axis; 0 on a cylinder.
+    slope: f64,
+}
+
+impl Wall {
+    fn of(surface: &dyn Surface) -> Option<Wall> {
+        if let Some(c) = surface.as_any().downcast_ref::<CylinderSurface>() {
+            return Some(Wall {
+                center: c.center,
+                axis: c.axis,
+                ref_dir: c.ref_dir,
+                radius: c.radius,
+                slope: 0.0,
+            });
+        }
+        let c = surface.as_any().downcast_ref::<ConeSurface>()?;
+        Some(Wall {
+            center: c.apex,
+            axis: c.axis,
+            ref_dir: c.ref_dir,
+            radius: 0.0,
+            slope: c.half_angle.tan(),
+        })
+    }
+}
+
 /// Compute (u, v) cylinder coordinates of a point, u normalized to [0, 2π).
-fn uv_of(p: &Point3, cyl: &CylinderSurface) -> (f64, f64) {
+fn uv_of(p: &Point3, cyl: &Wall) -> (f64, f64) {
     let d = *p - cyl.center;
     let v = d.dot(cyl.axis.as_ref());
     let ref_dir = cyl.ref_dir.as_ref();
@@ -134,11 +169,13 @@ fn uv_of(p: &Point3, cyl: &CylinderSurface) -> (f64, f64) {
 }
 
 /// Evaluate the 3D point on the cylinder at (u, v).
-fn point_at(cyl: &CylinderSurface, u: f64, v: f64) -> Point3 {
+fn point_at(cyl: &Wall, u: f64, v: f64) -> Point3 {
     let ref_dir = cyl.ref_dir.as_ref();
     let y_dir = cyl.axis.as_ref().cross(ref_dir);
     let (sin_u, cos_u) = u.sin_cos();
-    cyl.center + cyl.radius * (cos_u * *ref_dir + sin_u * y_dir) + v * *cyl.axis.as_ref()
+    cyl.center
+        + (cyl.radius + cyl.slope * v) * (cos_u * *ref_dir + sin_u * y_dir)
+        + v * *cyl.axis.as_ref()
 }
 
 /// Clamped linear interpolation of a chain at `u`.
@@ -226,14 +263,14 @@ fn cut_chain_wrap(chain: &Chain, a: f64, b: f64) -> Chain {
 /// profile v = f(u) around the cylinder. Returns `None` when the samples do
 /// not wind monotonically around the full circumference (e.g. a bounded
 /// cylinder-cylinder quartic arc) — callers must leave such faces unsplit.
-pub(crate) fn profile_from_samples(cyl: &CylinderSurface, points: &[Point3]) -> Option<CylProfile> {
+pub(crate) fn profile_from_samples(cyl: &Wall, points: &[Point3]) -> Option<CylProfile> {
     if points.len() < 8 {
         return None;
     }
 
     /// Accumulate (unwrapped u, v) pairs; `None` when u is not monotonic.
     fn build<'a>(
-        cyl: &CylinderSurface,
+        cyl: &Wall,
         pts: impl Iterator<Item = &'a Point3>,
     ) -> Option<(Vec<f64>, Vec<f64>)> {
         let mut us: Vec<f64> = Vec::new();
@@ -367,10 +404,10 @@ impl CylBand {
 /// degenerate seam loops (full tube), 4-vertex rectangles, and the dense
 /// two-chain loops this module itself emits. Returns `None` for anything
 /// else.
-pub(crate) fn parse_band(brep: &BRepSolid, face_id: FaceId) -> Option<(CylinderSurface, CylBand)> {
+pub(crate) fn parse_band(brep: &BRepSolid, face_id: FaceId) -> Option<(Wall, CylBand)> {
     let face = &brep.topology.faces[face_id];
     let surface = &brep.geometry.surfaces[face.surface_index];
-    let cyl = surface.as_any().downcast_ref::<CylinderSurface>()?.clone();
+    let cyl = Wall::of(surface.as_ref())?;
 
     let verts: Vec<Point3> = brep
         .topology
@@ -390,6 +427,10 @@ pub(crate) fn parse_band(brep: &BRepSolid, face_id: FaceId) -> Option<(CylinderS
     }
 
     let raw_uvs: Vec<(f64, f64)> = verts.iter().map(|p| uv_of(p, &cyl)).collect();
+    // The tip of a cone has no angle.
+    if cyl.slope != 0.0 && raw_uvs.iter().any(|(_, v)| v.abs() < V_EPS) {
+        return None;
+    }
 
     // Degenerate full-tube loop: all vertices on the seam angle, two v levels.
     let all_same_u = raw_uvs
@@ -1291,7 +1332,7 @@ pub(crate) fn split_band_at_u(band: &CylBand, u_split: f64) -> Option<(CylBand, 
 pub(crate) fn realize_bands(
     brep: &mut BRepSolid,
     parent: FaceId,
-    cyl: &CylinderSurface,
+    cyl: &Wall,
     bands: &[CylBand],
 ) -> Vec<FaceId> {
     let surface_index = brep.topology.faces[parent].surface_index;
@@ -1473,6 +1514,51 @@ pub(crate) fn split_cylindrical_face_by_sampled(
     Some(SplitResult { sub_faces })
 }
 
+/// Split a conical face along the section [`crate::cone_section`] computed.
+///
+/// An open section leaves the face through its wide rim. Beyond its ends the
+/// profile is carried on above that rim, where it cuts nothing.
+pub(crate) fn split_conical_face_by_section(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    points: &[Point3],
+) -> Option<SplitResult> {
+    let (cone, band) = parse_band(brep, face_id)?;
+    let closed = points.len() > 3 && (points[0] - points[points.len() - 1]).norm() < 1e-9;
+    let profile = if closed {
+        profile_from_samples(&cone, points)?
+    } else {
+        let mut us: Vec<f64> = Vec::with_capacity(points.len() + 64);
+        let mut vs: Vec<f64> = Vec::with_capacity(points.len() + 64);
+        for p in points {
+            let (u, v) = uv_of(p, &cone);
+            let u = match us.last() {
+                None => u,
+                Some(&prev) => prev + (u - prev).rem_euclid(2.0 * PI),
+            };
+            if us.last().is_none_or(|&prev| u > prev + U_EPS) {
+                us.push(u);
+                vs.push(v);
+            }
+        }
+        let top = band.hi.iter().map(|p| p.1).fold(f64::MIN, f64::max);
+        let (from, to) = (*us.last()?, us[0] + 2.0 * PI);
+        if from >= to || vs[0] <= top || *vs.last()? <= top {
+            return None;
+        }
+        let steps = ((to - from) / 0.1).ceil() as usize + 1;
+        for k in 1..steps {
+            us.push(from + (to - from) * k as f64 / steps as f64);
+            vs.push(2.0 * top);
+        }
+        CylProfile { us, vs }
+    };
+    let (below, above) = split_band_by_profile(&band, &profile)?;
+    let bands: Vec<CylBand> = below.into_iter().chain(above).collect();
+    let sub_faces = realize_bands(brep, face_id, &cone, &bands);
+    (sub_faces.len() >= 2).then_some(SplitResult { sub_faces })
+}
+
 /// Split a wavy band face by a constant-v circle (a perpendicular plane
 /// cut). Rectangular faces are NOT routed here — the legacy splitter
 /// preserves their degenerate seam-loop representation.
@@ -1557,6 +1643,24 @@ pub(crate) fn split_wavy_band_by_line(
         return None;
     }
     Some(SplitResult { sub_faces })
+}
+
+/// Split a conical band along the ruling `line` (a line through the tip).
+pub(crate) fn split_wavy_cone_by_ruling(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    line: &vcad_kernel_geom::Line3d,
+) -> Option<SplitResult> {
+    let (cone, band) = parse_band(brep, face_id)?;
+    let up = line.direction.dot(cone.axis.as_ref());
+    let (u_split, v) = uv_of(&(cone.center + line.direction * up.signum()), &cone);
+    let on_cone = point_at(&cone, u_split, v);
+    if (on_cone - cone.center).cross(line.direction).norm() > 1e-6 * line.direction.norm() {
+        return None;
+    }
+    let (left, right) = split_band_at_u(&band, u_split)?;
+    let sub_faces = realize_bands(brep, face_id, &cone, &[left, right]);
+    (sub_faces.len() >= 2).then_some(SplitResult { sub_faces })
 }
 
 /// Containment test for a FULL-WRAP band face: `Some(lo(u) ≤ v ≤ hi(u))`
@@ -1892,7 +1996,7 @@ mod ssi_profile_tests {
             .iter()
             .find(|s| s.as_any().downcast_ref::<CylinderSurface>().is_some())
             .unwrap();
-        let cyl = wall.as_any().downcast_ref::<CylinderSurface>().unwrap();
+        let cyl = &Wall::of(wall.as_ref()).unwrap();
 
         let band = CylBand {
             lo: vec![(0.0, 0.0), (2.0 * PI, 0.0)],
@@ -2148,10 +2252,8 @@ mod result_band_tests {
             boolean_op(&cyl_solid, &blade, BooleanOp::Intersection, 64).expect("boolean");
         let mut checked = 0;
         for (fid, face) in result.topology.faces.iter() {
-            let Some(cyl) = result.geometry.surfaces[face.surface_index]
-                .as_any()
-                .downcast_ref::<CylinderSurface>()
-            else {
+            let surface = result.geometry.surfaces[face.surface_index].as_ref();
+            let Some(cyl) = Wall::of(surface).filter(|w| w.slope == 0.0) else {
                 continue;
             };
             checked += 1;
@@ -2172,8 +2274,8 @@ mod result_band_tests {
                 let mut span = 0.0f64;
                 for i in 0..verts.len() {
                     for j in i + 1..verts.len() {
-                        let (ui, _) = uv_of(&verts[i], cyl);
-                        let (uj, _) = uv_of(&verts[j], cyl);
+                        let (ui, _) = uv_of(&verts[i], &cyl);
+                        let (uj, _) = uv_of(&verts[j], &cyl);
                         let mut d = (ui - uj).rem_euclid(2.0 * PI);
                         if d > PI {
                             d = 2.0 * PI - d;
@@ -2255,11 +2357,7 @@ mod frozen_chain_tests {
         assert!(current.len() >= 4, "got {} sub-faces", current.len());
         // Area audit: the sub-bands must tile the wall exactly once.
         let mut total = 0.0;
-        let wall_cyl = cyl_solid.geometry.surfaces[wall_idx]
-            .as_any()
-            .downcast_ref::<CylinderSurface>()
-            .unwrap()
-            .clone();
+        let wall_cyl = Wall::of(cyl_solid.geometry.surfaces[wall_idx].as_ref()).unwrap();
         for &fid in &current {
             // Shoelace area of the loop in unwrapped (u, v).
             let uvs: Vec<(f64, f64)> = cyl_solid
