@@ -1,0 +1,16 @@
+{
+  "id": "2026-12-24-patterns-counted-apart",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Flat patterns: only equal parts are counted together",
+  "summary": "Parts with the same outline but holes or bends in other places were counted as one pattern x 2. Bends drawn with few steps were sometimes refused for a wrong reason; they now unfold.",
+  "features": [
+    "sheet-metal",
+    "flat-pattern",
+    "dxf"
+  ],
+  "mcpTools": [
+    "flat_pattern_from_solid"
+  ]
+}

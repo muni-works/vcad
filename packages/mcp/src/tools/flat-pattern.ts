@@ -97,81 +97,136 @@ function isFoldBackRefusal(reason: string): boolean {
   );
 }
 
-/** Rounded to a fixed number of decimals, with `-0` normalised away. */
-function q(v: number, dp = 3): number {
-  const f = 10 ** dp;
-  const r = Math.round(v * f) / f;
-  return r === 0 ? 0 : r;
+type P2 = [number, number];
+
+/** How far two parts of one pattern may differ anywhere (mm). */
+const SAME_MM = 0.02;
+
+const near = (a: number, b: number, tol = SAME_MM) => Math.abs(a - b) <= tol;
+const apart = (a: P2, b: P2) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+
+/** Every item of `a` has a partner of its own in `b`. */
+function paired<T>(a: T[], b: T[], same: (x: T, y: T) => boolean): boolean {
+  if (a.length !== b.length) return false;
+  const left = [...b];
+  return a.every((x) => {
+    const i = left.findIndex((y) => same(x, y));
+    if (i < 0) return false;
+    left.splice(i, 1);
+    return true;
+  });
+}
+
+/** Is `b` the closed ring `a`, whichever corner it starts at? */
+function sameRing(a: P2[], b: P2[]): boolean {
+  if (a.length !== b.length) return false;
+  return b.some((_, k) => a.every((p, i) => apart(p, b[(i + k) % b.length]!) <= SAME_MM));
+}
+
+/** Middle and radius of a round hole. Where its corners sit says nothing. */
+function round(ring: P2[]): { mid: P2; radius: number } | undefined {
+  const n = ring.length;
+  if (n < 12) return undefined;
+  const mid: P2 = [0, 1].map((k) => ring.reduce((sum, p) => sum + p[k]!, 0) / n) as P2;
+  const radius = apart(ring[0]!, mid);
+  return ring.every((p) => near(apart(p, mid), radius)) ? { mid, radius } : undefined;
+}
+
+function sameHole(a: P2[], b: P2[]): boolean {
+  const [ra, rb] = [round(a), round(b)];
+  if (ra && rb) return apart(ra.mid, rb.mid) <= SAME_MM && near(ra.radius, rb.radius);
+  return sameRing(a, b);
 }
 
 /**
- * Translation/rotation-invariant, mirror-*sensitive* signature of a closed
- * ring: the cyclic sequence of `(edge length, turn angle)` reduced to its
- * lexicographically smallest rotation.
- *
- * Mirror sensitivity is the point — a left-hand and a right-hand bracket have
- * identical areas, bboxes and hole counts, and calling them "one pattern × 2"
+ * Turns and shifts of the drawing that lay outline `a` on outline `b`. Never a
+ * mirror image: calling a left-hand and a right-hand bracket "one pattern × 2"
  * would send the shop half the parts it needs, backwards.
  */
-function ringSignature(ring: Array<[number, number]>): string {
-  const n = ring.length;
-  if (n < 3) return "";
-  const terms: string[] = [];
-  for (let i = 0; i < n; i++) {
-    const a = ring[(i + n - 1) % n];
-    const b = ring[i];
-    const c = ring[(i + 1) % n];
-    const e1 = [b[0] - a[0], b[1] - a[1]];
-    const e2 = [c[0] - b[0], c[1] - b[1]];
-    const len = Math.hypot(e2[0], e2[1]);
-    const turn = Math.atan2(
-      e1[0] * e2[1] - e1[1] * e2[0],
-      e1[0] * e2[0] + e1[1] * e2[1],
-    );
-    terms.push(`${q(len, 2)}:${q(turn, 3)}`);
+function* placings(a: P2[], b: P2[]): Generator<{ turn: number; move: (p: P2) => P2 }> {
+  const n = a.length;
+  if (n < 3 || b.length !== n) return;
+  const middle = (ring: P2[]) => [0, 1].map((k) => ring.reduce((sum, p) => sum + p[k]!, 0) / n) as P2;
+  const [ma, mb] = [middle(a), middle(b)];
+  const length = (ring: P2[], i: number) => apart(ring[i % n]!, ring[(i + 1) % n]!);
+  for (let k = 0; k < n; k++) {
+    if (!a.every((_, i) => near(length(a, i), length(b, i + k)))) continue;
+    // The turn that fits all corners best.
+    let [along, across] = [0, 0];
+    a.forEach((p, i) => {
+      const q = b[(i + k) % n]!;
+      const [px, py, qx, qy] = [p[0] - ma[0], p[1] - ma[1], q[0] - mb[0], q[1] - mb[1]];
+      along += px * qx + py * qy;
+      across += px * qy - py * qx;
+    });
+    const turn = Math.atan2(across, along);
+    const [c, s] = [Math.cos(turn), Math.sin(turn)];
+    const move = ([x, y]: P2): P2 => [
+      mb[0] + c * (x - ma[0]) - s * (y - ma[1]),
+      mb[1] + s * (x - ma[0]) + c * (y - ma[1]),
+    ];
+    if (a.every((p, i) => apart(move(p), b[(i + k) % n]!) <= SAME_MM)) yield { turn, move };
   }
-  let best: string | null = null;
-  for (let r = 0; r < n; r++) {
-    const cand = terms.slice(r).concat(terms.slice(0, r)).join(",");
-    if (best === null || cand < best) best = cand;
-  }
-  return best ?? "";
 }
 
-/** Signature of a whole flat pattern: profile + holes + bends + thickness. */
-function patternSignature(r: SheetMetalFromSolid): string {
-  const sil = r.flatPattern.silhouette_2d ?? [];
-  const outer = ringSignature((sil[0] ?? []) as Array<[number, number]>);
-  const holes = sil
-    .slice(1)
-    .map((h) => ringSignature(h as Array<[number, number]>))
-    .sort()
-    .join("|");
-  const bends = r.bends
-    .map((b) => `${q(b.angle_deg, 2)}/${q(b.radius, 3)}/${q(b.length, 2)}/${b.direction}`)
-    .sort()
-    .join("|");
-  // What is made after cutting counts too. Compared where it lies: two equal
-  // parts drawn differently become two patterns, never the other way round.
-  const { countersinks, edge_holes: edgeHoles, bbox } = r.flatPattern;
-  const at = (p: number[], from: number[] = [0, 0, 0]) =>
-    p.map((x, i) => q(x - from[i], 2)).join(",");
-  const sinks = (countersinks ?? [])
-    .map(
-      (c) =>
-        `${at(c.at, bbox)}/${c.side}/${q(c.large_diameter_mm, 2)}/${q(c.angle_deg, 1)}/${q(c.sunk_mm, 2)}`,
-    )
-    .sort()
-    .join("|");
-  const edge = (edgeHoles ?? [])
-    .map(
-      (h) =>
-        `${h.openings.map((p) => at(p)).join("+")}/${q(h.diameter_mm ?? 0, 2)}/${q(h.depth_mm ?? 0, 2)}`,
-    )
-    .sort()
-    .join("|");
-  const after = sinks || edge ? `|S:${sinks}|E:${edge}` : "";
-  return `t${q(r.thickness)}|${outer}|H:${holes}|B:${bends}${after}`;
+/**
+ * Are two flattened parts the same part, so that one drawing × 2 makes both?
+ * One turn and shift has to bring the outline, every hole, every bend and every
+ * countersink of one onto the other. When in doubt they are two patterns: the
+ * shop then makes the right parts from two drawings.
+ */
+function samePattern(a: SheetMetalFromSolid, b: SheetMetalFromSolid): boolean {
+  const [fa, fb] = [a.flatPattern, b.flatPattern];
+  const [ra, rb] = [fa, fb].map((f) => (f.silhouette_2d ?? []) as P2[][]);
+  if (!near(a.thickness, b.thickness, 1e-3) || !ra[0] || !rb[0]) return false;
+  const [edgeA, edgeB] = [fa.edge_holes ?? [], fb.edge_holes ?? []];
+  for (const { turn, move } of placings(ra[0], rb[0])) {
+    const holes = paired(ra.slice(1).map((r) => r.map(move)), rb.slice(1), sameHole);
+    const bends =
+      holes &&
+      paired(fa.creases ?? [], fb.creases ?? [], (x, y) => {
+        const [p, q] = x.line.map(move) as [P2, P2];
+        const [u, v] = y.line;
+        const lies = (s: P2, t: P2) => apart(p, s) <= SAME_MM && apart(q, t) <= SAME_MM;
+        return (
+          (lies(u, v) || lies(v, u)) &&
+          x.direction === y.direction &&
+          x.seen_from === y.seen_from &&
+          near(x.angle, y.angle, 1e-3) &&
+          near(x.radius, y.radius) &&
+          near(x.k_factor, y.k_factor, 1e-6)
+        );
+      });
+    const sinks =
+      bends &&
+      paired(
+        fa.countersinks ?? [],
+        fb.countersinks ?? [],
+        (x, y) =>
+          apart(move(x.at), y.at) <= SAME_MM &&
+          x.side === y.side &&
+          near(x.large_diameter_mm, y.large_diameter_mm) &&
+          near(x.angle_deg, y.angle_deg, 0.2) &&
+          near(x.sunk_mm, y.sunk_mm),
+      );
+    if (!sinks) continue;
+    if (edgeA.length === 0 && edgeB.length === 0) return true;
+    // Edge holes are listed where they are in the part, so both parts have to
+    // lie the same way.
+    const still = near(turn, 0, 1e-6) && apart(move([0, 0]), [0, 0]) <= SAME_MM;
+    const at = (p: number[], q: number[]) => p.every((x, i) => near(x, q[i]!));
+    const drawn = at(fa.drawn_from?.normal ?? [], fb.drawn_from?.normal ?? []);
+    const edges = paired(
+      edgeA,
+      edgeB,
+      (x, y) =>
+        paired(x.openings, y.openings, at) &&
+        near(x.diameter_mm ?? 0, y.diameter_mm ?? 0) &&
+        near(x.depth_mm ?? 0, y.depth_mm ?? 0),
+    );
+    if (still && drawn && edges) return true;
+  }
+  return false;
 }
 
 /**
@@ -309,7 +364,7 @@ export function flatPatternFromSolid(
     );
   }
 
-  const groups = new Map<string, FlatPatternGroup>();
+  const groups: Array<{ first: SheetMetalFromSolid; group: FlatPatternGroup }> = [];
   const failed: Array<{ part_id: string; root_id: number; name?: string; reason: string }> = [];
   // Sheet metal, but the flat the kernel produced does not fold back into the
   // solid. Distinct from `failed` (not sheet metal): the part *should* have a
@@ -341,8 +396,7 @@ export function flatPatternFromSolid(
       });
       continue;
     }
-    const sig = patternSignature(r);
-    const existing = groups.get(sig);
+    const existing = groups.find(({ first }) => first === r || samePattern(first, r))?.group;
     if (existing) {
       existing.quantity += 1;
       existing.parts.push({
@@ -354,8 +408,8 @@ export function flatPatternFromSolid(
     }
     const [minX, minY, maxX, maxY] = r.flatPattern.bbox;
     const creases = r.flatPattern.creases ?? [];
-    groups.set(sig, {
-      pattern_id: `pattern-${groups.size + 1}`,
+    const group: FlatPatternGroup = {
+      pattern_id: `pattern-${groups.length + 1}`,
       quantity: 1,
       parts: [{ part_id: part.id, root_id: part.rootId, ...(part.name ? { name: part.name } : {}) }],
       thickness_mm: r.thickness,
@@ -392,10 +446,11 @@ export function flatPatternFromSolid(
       violations: r.violations,
       warnings: r.warnings,
       ...(includeDxf ? { dxf: r.dxf } : {}),
-    });
+    };
+    groups.push({ first: r, group });
   }
 
-  const patterns = [...groups.values()];
+  const patterns = groups.map(({ group }) => group);
   const label = (f: { name?: string; root_id: number }) => f.name ?? String(f.root_id);
   if (patterns.length === 0 && refused.length > 0) {
     throw new Error(

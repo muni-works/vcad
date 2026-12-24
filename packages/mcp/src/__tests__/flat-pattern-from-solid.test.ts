@@ -254,6 +254,43 @@ describe("flat_pattern_from_solid", () => {
     await server.close();
   });
 
+  describe("counts parts as one pattern only if they are the same part", () => {
+    const hole = (x: number, y: number) => `[translate ${x} ${y} -1.0 [cylinder 4.0 8.0]]`;
+    const plate = (...cuts: string[]) =>
+      cuts.reduce((part, cut) => `[difference ${cut} ${part}]`, "[cube 100.0 60.0 5.0]");
+    /** An angle with outside legs `a` and `b`: the same flat length for the same sum. */
+    const lBracket = (a: number, b: number) =>
+      `[extrude 48.0 0.0 0.0 [sketch 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 #[[line ${a}.0 0.0 ${a}.0 3.0] [line ${a}.0 3.0 6.0 3.0] [arc 6.0 3.0 3.0 6.0 6.0 6.0 false] [line 3.0 6.0 3.0 ${b}.0] [line 3.0 ${b}.0 0.0 ${b}.0] [line 0.0 ${b}.0 0.0 6.0] [arc 0.0 6.0 6.0 0.0 6.0 6.0 true] [line 6.0 0.0 ${a}.0 0.0]]]]`;
+    const slot = (w: number, h: number) => `[translate ${50 - w / 2} ${30 - h / 2} -1.0 [cube ${w}.0 ${h}.0 8.0]]`;
+    const cases: Array<[string, string, string, number[]]> = [
+      ["the hole in another place", plate(hole(20, 20)), plate(hole(35, 25)), [1, 1]],
+      ["one of two holes in another place", plate(hole(20, 20), hole(70, 40)), plate(hole(20, 20), hole(70, 30)), [1, 1]],
+      ["the mirrored plate", plate(hole(20, 20)), plate(hole(80, 20)), [1, 1]],
+      ["a slot turned on the spot", plate(slot(30, 10)), plate(slot(10, 30)), [1, 1]],
+      ["the bend in another place", lBracket(70, 30), lBracket(60, 40), [1, 1]],
+      ["the same plate", plate(hole(20, 20)), plate(hole(20, 20)), [2]],
+      ["the same plate drawn half a turn round", plate(hole(20, 20)), plate(hole(80, 40)), [2]],
+      ["the same plate standing askew", plate(hole(20, 20)), `[rotate 0.0 0.0 33.0 ${plate(hole(20, 20))}]`, [2]],
+      ["the same holes cut in another order", plate(hole(20, 20), hole(70, 40)), plate(hole(70, 40), hole(20, 20)), [2]],
+    ];
+    it.each(cases)("%s", async (_, a, b, want) => {
+      const { client, server } = await connect(engine);
+      const id = await loonSession(
+        client,
+        `[root-named ${a} "al5052" "a"]\n[root-named [translate 0.0 300.0 0.0 ${b}] "al5052" "b"]`,
+      );
+      const r = (await client.callTool({
+        name: "flat_pattern_from_solid",
+        arguments: { document_id: id, material: "al-soft", manual_k: 0.44 },
+      })) as ToolCallResult;
+      expect(r.isError).toBeFalsy();
+      const patterns = bodyOf(r).patterns as Array<Record<string, unknown>>;
+      expect(patterns.map((p) => p.quantity)).toEqual(want);
+      await client.close();
+      await server.close();
+    });
+  });
+
   // The kernel's fold-back refusal, injected: no real part is known to
   // trigger it, and the tool must still not count or write such a part.
   it("reports a refused flat — no DXF, not counted", async () => {

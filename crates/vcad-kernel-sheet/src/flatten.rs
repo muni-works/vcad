@@ -640,7 +640,7 @@ fn flatten_solid_checked(
         .filter(|&c| {
             smooth[c]
                 .iter()
-                .all(|&nb| clusters[nb].area < clusters[c].area)
+                .all(|&nb| clusters[nb].area < clusters[c].area * (1.0 - SAME_AREA))
         })
         .collect();
     let mut pairs: Vec<FacePair> = Vec::new();
@@ -899,6 +899,11 @@ fn flatten_solid_checked(
 /// (curved) surface run. Wider than any tessellation step of a real fillet,
 /// narrower than any manufacturable bend.
 const SMOOTH_TOL_DEG: f64 = 25.0;
+
+/// Two neighbours on a curved surface that differ by less than this are equally
+/// large. All steps of a bend are, but for the rounding of their corners, and
+/// the one that comes out largest is no panel.
+const SAME_AREA: f64 = 1.0e-3;
 
 /// For each cluster, the clusters it meets across an edge at less than
 /// [`SMOOTH_TOL_DEG`] — i.e. its neighbours on the same curved surface.
@@ -2094,6 +2099,29 @@ mod tests {
             "{:?}",
             rec.volume_error_frac()
         );
+    }
+
+    /// All steps of a bend are equally wide, but for the rounding of their
+    /// corners. The widest of them once counted as a panel of its own.
+    #[test]
+    fn no_step_of_a_bend_is_a_panel() {
+        for (t, r) in [(6.0, 10.0), (3.0, 10.0), (2.0, 20.0)] {
+            for steps in [6, 8, 12, 16, 24, 32] {
+                let (mut pos, idx) = extrude_yz(&l_section(80.0, 60.0, t, r, steps), 48.0);
+                for c in &mut pos {
+                    *c = f64::from(*c as f32);
+                }
+                let mesh = MeshView {
+                    positions: &pos,
+                    indices: &idx,
+                };
+                let what = format!("{t} thick, radius {r}, {steps} steps");
+                let rec = flatten_solid(mesh, &BendTable::builtin(), &FlattenOptions::default())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!((rec.panels.len(), rec.bends.len()), (2, 1), "{what}");
+                assert!((rec.bends[0].angle_deg - 90.0).abs() < 0.01, "{what}");
+            }
+        }
     }
 
     #[test]
