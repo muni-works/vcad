@@ -1185,51 +1185,76 @@ fn point_to_segment_dist(p: &Point3, a: &Point3, b: &Point3) -> f64 {
 
 /// Pick which of a line's crossings with a polygon bound the cut to make.
 ///
-/// `crossings` is sorted along the line, so consecutive pairs bound the spans
-/// that lie inside the polygon. A convex face offers exactly one span and this
-/// is a no-op — but a notched face offers several, and the SSI records one
-/// trimmed segment per span. `hint_a`/`hint_b` are that segment's endpoints;
-/// the span they overlap is the one this split is for. Taking `crossings[0..2]`
-/// for every segment instead cut the same (first) span three times and left the
-/// other two uncut: the bend-relief plate in `vcad-eval`'s `loon_sheet_metal`
-/// kept a 2.13 mm² membrane of its top face inside the bend sector, worth
-/// 1.07 mm³ of the 162 mm³ relief delta the test measures.
+/// `crossings` is sorted along the line. A convex face offers exactly one span
+/// between neighbouring crossings that lies inside it, but a notched face
+/// offers several, and the SSI records one trimmed segment per span.
+/// `hint_a`/`hint_b` are that segment's endpoints; the span they overlap is the
+/// one this split is for. Taking the first span for every segment instead cut
+/// it three times and left the other two uncut: the bend-relief plate in
+/// `vcad-eval`'s `loon_sheet_metal` kept a 2.13 mm² membrane of its top face
+/// inside the bend sector, worth 1.07 mm³ of the 162 mm³ relief delta the test
+/// measures.
 ///
-/// Falls back to the first span when the hint overlaps none (a sub-face that no
-/// longer contains the recorded segment), which is the behaviour every
-/// single-span face already had.
+/// Whether a span is inside is asked of the polygon, not counted off in pairs:
+/// a line that also touches a corner has one crossing more, and every pair
+/// after it is the gap between two spans. Cutting there bridges the notch with
+/// two faces back to back, a film that no volume or open-edge check can see.
+///
+/// Falls back to the first inside span when the hint overlaps none (a sub-face
+/// that no longer contains the recorded segment). `None` when no span lies
+/// inside: the line only touches the face.
 fn select_crossing_span(
+    polygon: &[Point3],
     crossings: &[Point3],
     hint_a: &Point3,
     hint_b: &Point3,
-) -> (Point3, Point3) {
-    let fallback = (crossings[0], crossings[1]);
-    if crossings.len() < 4 {
-        return fallback;
-    }
-    let axis = *crossings.last().unwrap() - crossings[0];
+) -> Option<(Point3, Point3)> {
+    let (first, last) = (*crossings.first()?, *crossings.last()?);
+    let axis = last - first;
     let len = axis.norm();
     if len < 1e-12 {
-        return fallback;
+        return None;
     }
     let axis = axis / len;
-    let t = |p: &Point3| (*p - crossings[0]).dot(axis);
+    let t = |p: &Point3| (*p - first).dot(axis);
     let (h_lo, h_hi) = {
         let (ta, tb) = (t(hint_a), t(hint_b));
         (ta.min(tb), ta.max(tb))
     };
-    let mut best: Option<(f64, usize)> = None;
-    for k in 0..crossings.len() / 2 {
-        let (lo, hi) = (t(&crossings[2 * k]), t(&crossings[2 * k + 1]));
-        let overlap = h_hi.min(hi) - h_lo.max(lo);
+    let inside = |a: &Point3, b: &Point3| coplanar_point_inside(polygon, &(*a + 0.5 * (*b - *a)));
+    let mut fallback = None;
+    let mut best: Option<(f64, (Point3, Point3))> = None;
+    for w in crossings.windows(2).filter(|w| inside(&w[0], &w[1])) {
+        let span = (w[0], w[1]);
+        fallback = fallback.or(Some(span));
+        let overlap = h_hi.min(t(&w[1])) - h_lo.max(t(&w[0]));
         if overlap > 0.0 && best.is_none_or(|(b, _)| overlap > b) {
-            best = Some((overlap, k));
+            best = Some((overlap, span));
         }
     }
-    match best {
-        Some((_, k)) => (crossings[2 * k], crossings[2 * k + 1]),
-        None => fallback,
-    }
+    best.map(|(_, span)| span).or(fallback)
+}
+
+/// Whether `p`, in the plane of `polygon`, lies inside it and off its edges.
+fn coplanar_point_inside(polygon: &[Point3], p: &Point3) -> bool {
+    let n = polygon.len();
+    let normal = (0..n).fold(Vec3::new(0.0, 0.0, 0.0), |sum, i| {
+        sum + (polygon[i] - polygon[0]).cross(polygon[(i + 1) % n] - polygon[0])
+    });
+    let (x, y, z) = (normal.x.abs(), normal.y.abs(), normal.z.abs());
+    let flat = |q: &Point3| {
+        if z >= x && z >= y {
+            Point2::new(q.x, q.y)
+        } else if y >= x {
+            Point2::new(q.z, q.x)
+        } else {
+            Point2::new(q.y, q.z)
+        }
+    };
+    let on_edge =
+        (0..n).any(|i| point_to_segment_dist(p, &polygon[i], &polygon[(i + 1) % n]) < 1e-6);
+    let polygon: Vec<Point2> = polygon.iter().map(flat).collect();
+    !on_edge && crate::trim::point_in_polygon(&flat(p), &polygon)
 }
 
 /// Find where an infinite line crosses the edges of a 3D polygon.
@@ -4217,9 +4242,15 @@ pub fn split_planar_face(
                 .collect();
 
             if crossings.len() >= 2 {
-                // Cut the span the recorded trimmed segment sits on — the
-                // first one unless the face is notched (see the helper).
-                let (actual_entry, actual_exit) = select_crossing_span(&crossings, entry, exit);
+                // Cut the span the recorded trimmed segment sits on (see the
+                // helper: a notched face has several, with gaps between).
+                let Some((actual_entry, actual_exit)) =
+                    select_crossing_span(&loop_verts, &crossings, entry, exit)
+                else {
+                    return SplitResult {
+                        sub_faces: vec![face_id],
+                    };
+                };
                 // A grazing line (both crossings at one vertex) is a
                 // zero-length cut: "splitting" would emit a copy of the
                 // face plus a degenerate sliver.
