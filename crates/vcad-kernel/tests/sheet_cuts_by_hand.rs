@@ -7,6 +7,7 @@ use vcad_kernel::sheet_json::{
     evaluate_sheet_metal_chain, flatten_solid_to_sheet_metal, nested_sheet_metal_dxf,
     sheet_metal_folded_step,
 };
+use vcad_kernel::vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel::Solid;
 
 const WIDE: f64 = 120.0;
@@ -629,4 +630,67 @@ fn a_solid_with_a_hole_in_a_sloped_flange_unfolds_at_every_angle() {
             }
         }
     }
+}
+
+#[test]
+fn a_countersink_must_be_there_as_it_is_listed() {
+    use vcad_kernel::sheet_export::export_sheet_solid;
+    use vcad_kernel::vcad_kernel_sheet::{
+        check_dxf_folds_onto_solid, Countersink, DrawingPose, FOLD_CHECK_TOL_MM,
+    };
+    let blank = Solid::cube(60.0, 40.0, 5.0);
+    let sink = Solid::cone(2.0, 5.0, 3.0, 64).translate(20.0, 15.0, 3.0);
+    let hole = Solid::cylinder(2.0, 9.0, 64).translate(20.0, 15.0, -1.0);
+    let solid = blank.difference(&sink).difference(&hole);
+    let out = export_sheet_solid(&solid, "al-soft", None, None).unwrap();
+    let right = out.countersinks[0].sink;
+
+    let mesh = solid.to_mesh(96);
+    let corner = |i: &u32| {
+        let at = |k: usize| f64::from(mesh.vertices[3 * *i as usize + k]);
+        Point3::new(at(0), at(1), at(2))
+    };
+    let part: Vec<[Point3; 3]> = mesh
+        .indices
+        .chunks_exact(3)
+        .map(|t| [corner(&t[0]), corner(&t[1]), corner(&t[2])])
+        .collect();
+    let ask = |sinks: &[Countersink]| {
+        let pose = DrawingPose {
+            origin: Point3::new(0.0, 0.0, 2.5),
+            x: Vec3::x(),
+            y: Vec3::y(),
+        };
+        check_dxf_folds_onto_solid(&out.dxf, &[], 5.0, pose, &part, FOLD_CHECK_TOL_MM, sinks)
+    };
+    assert_eq!(ask(&[right]).unwrap().countersinks.len(), 1);
+    assert!(ask(&[]).unwrap_err().contains("sloped cut"));
+    for wrong in [
+        Countersink {
+            at: right.at + Vec3::x(),
+            ..right
+        },
+        Countersink {
+            at: Point3::new(20.0, 15.0, 0.0),
+            normal: Vec3::new(0.0, 0.0, -1.0),
+            ..right
+        },
+        Countersink {
+            width: right.width + 0.4,
+            ..right
+        },
+        Countersink {
+            angle: 82f64.to_radians(),
+            ..right
+        },
+        Countersink { hole: 3.0, ..right },
+    ] {
+        assert!(ask(&[wrong]).is_err(), "{wrong:?}");
+    }
+    // One too many, in a place without any.
+    let extra = Countersink {
+        at: right.at + Vec3::x() * 20.0,
+        ..right
+    };
+    assert!(ask(&[right, extra]).is_err());
 }

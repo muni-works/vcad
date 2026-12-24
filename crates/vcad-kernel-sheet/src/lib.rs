@@ -29,10 +29,12 @@ pub mod base_flange;
 pub mod bend_limit;
 pub mod bend_table;
 pub mod cost;
+pub mod countersink;
 pub mod cut;
 pub mod dxf;
 pub mod dxf_facts;
 pub mod edge_flange;
+pub mod edge_hole;
 pub mod flatten;
 pub mod fold_check;
 pub mod font;
@@ -58,12 +60,15 @@ pub use base_flange::{
 pub use bend_limit::{bend_limit, BendLimit};
 pub use bend_table::{BendAllowance, BendTable, KFactorSource};
 pub use cost::{estimate_cost, CostBreakdown, CostRates};
+pub use countersink::Countersink;
 pub use cut::{cut_panel, round_hole, CutError, CutSegment, CutShape};
 pub use dxf::{
-    flat_pattern_to_dxf, flat_pattern_to_dxf_with, nested_dxf, DxfOptions, NestedPlacement,
+    add_countersinks, flat_pattern_to_dxf, flat_pattern_to_dxf_with, nested_dxf, DrawnCountersink,
+    DxfOptions, NestedPlacement,
 };
 pub use dxf_facts::{dxf_facts, DrawnBend, DrawnHole, DxfFacts};
 pub use edge_flange::{add_edge_flange, EdgeFlangeError, FlangePosition};
+pub use edge_hole::{EdgeHole, RoundHole};
 pub use flatten::{
     flatten_solid, BendReport, FlattenError, FlattenOptions, MeshView, PanelReport, RecoveredSheet,
 };

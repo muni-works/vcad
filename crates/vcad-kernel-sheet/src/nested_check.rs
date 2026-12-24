@@ -170,6 +170,11 @@ pub fn check_nested_dxf(sheet: &str, parts: &[PlacedPart<'_>]) -> Result<(), Str
     let mut placed = Vec::with_capacity(parts.len());
     for (i, part) in parts.iter().enumerate() {
         let own = read_dxf(part.dxf)?;
+        if !own.sinks.is_empty() {
+            return Err(format!(
+                "part {i} has countersinks, and a nested sheet can't show them"
+            ));
+        }
         fn take<T>(from: &mut Vec<T>, count: usize) -> Vec<T> {
             from.drain(..count.min(from.len())).collect()
         }
@@ -178,6 +183,7 @@ pub fn check_nested_dxf(sheet: &str, parts: &[PlacedPart<'_>]) -> Result<(), Str
             circles: take(&mut left.circles, own.circles.len()),
             bends: take(&mut left.bends, own.bends.len()),
             marks: take(&mut left.marks, own.marks.len()),
+            sinks: Vec::new(),
         };
         difference(&own, &here).map_err(|why| format!("part {i} on the sheet: {why}"))?;
         let (outline, holes) = rings(&here);
@@ -194,7 +200,8 @@ pub fn check_nested_dxf(sheet: &str, parts: &[PlacedPart<'_>]) -> Result<(), Str
     if !(left.cuts.is_empty()
         && left.circles.is_empty()
         && left.bends.is_empty()
-        && left.marks.is_empty())
+        && left.marks.is_empty()
+        && left.sinks.is_empty())
     {
         return Err("the sheet has lines that belong to no part".into());
     }

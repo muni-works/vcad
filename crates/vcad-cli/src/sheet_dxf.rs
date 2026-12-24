@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use vcad_eval::sheet_chain::{flat_parts, flat_pattern, FlatPart};
-use vcad_kernel::sheet_export::{ExportBend, SheetExport};
-use vcad_kernel::vcad_kernel_sheet::{bend_limit, BendLimit};
+use vcad_kernel::sheet_export::{edge_hole_text, ExportBend, SheetExport};
+use vcad_kernel::vcad_kernel_sheet::{bend_limit, BendLimit, DrawnCountersink};
 
 /// What `vcad export` was asked for beside the two files.
 #[derive(Debug, Clone, Default)]
@@ -206,12 +206,12 @@ fn report(name: &str, dxf: &str, out: &SheetExport, given: Option<f64>) -> Strin
     if !out.edge_holes.is_empty() {
         let _ = writeln!(
             s,
-            "\nin the edge  {} hole(s) or groove(s), not in the DXF, to be made after cutting. Middle of each \
-             opening in the part:",
+            "\nin the edge  {} hole(s) or groove(s), not in the DXF, to be made after cutting. Places and \
+             directions in the part, depth along the axis without a drill's tip:",
             out.edge_holes.len()
         );
-        for [x, y, z] in &out.edge_holes {
-            let _ = writeln!(s, "  ({x:.2}, {y:.2}, {z:.2})");
+        for hole in &out.edge_holes {
+            let _ = writeln!(s, "  {}", edge_hole_text(hole));
         }
     }
     if out.facts.holes.is_empty() {
@@ -245,6 +245,7 @@ fn report(name: &str, dxf: &str, out: &SheetExport, given: Option<f64>) -> Strin
         };
         let _ = writeln!(s, "{line}");
     }
+    countersink_table(&mut s, out);
     let limits = distinct(out.facts.holes.iter().filter_map(|h| {
         let (mm, source) = hole_limit(out, h.bend?.0, given);
         Some(format!("{mm:.2} ({source})"))
@@ -257,6 +258,43 @@ fn report(name: &str, dxf: &str, out: &SheetExport, given: Option<f64>) -> Strin
         );
     }
     s
+}
+
+/// The countersinks, each with the number of its hole in the list above it.
+fn countersink_table(s: &mut String, out: &SheetExport) {
+    if out.countersinks.is_empty() {
+        return;
+    }
+    s.push_str(
+        "\ncountersinks, to be made after cutting. The holes above are the through holes. front: the \
+         side the drawing shows, back: the other one\n\
+         hole  side   face in the part      large diameter  angle   through  cone depth  straight bore above the cone\n",
+    );
+    let number = |c: &DrawnCountersink| {
+        let far = |h: &[f64; 2]| (h[0] - c.at[0]).hypot(h[1] - c.at[1]);
+        let holes = out.facts.holes.iter().enumerate();
+        let nearest = holes.min_by(|(_, a), (_, b)| far(&a.at).total_cmp(&far(&b.at)));
+        nearest.map_or(0, |(i, _)| i + 1)
+    };
+    let mut rows: Vec<_> = out.countersinks.iter().map(|c| (number(c), c)).collect();
+    rows.sort_by_key(|(number, c)| (*number, !c.front));
+    for (number, c) in rows {
+        let n = c.sink.normal;
+        let face = format!("({:.2}, {:.2}, {:.2})", n.x + 0.0, n.y + 0.0, n.z + 0.0);
+        let bore = match c.sink.sunk {
+            0.0 => "none".into(),
+            deep => format!("{deep:.2} deep"),
+        };
+        let _ = writeln!(
+            s,
+            "{number:<4}  {:<5}  {face:<20}  {:<14.2}  {:<6.1}  {:<7.2}  {:<10.2}  {bore}",
+            if c.front { "front" } else { "back" },
+            c.sink.width,
+            c.sink.angle.to_degrees(),
+            c.sink.hole,
+            c.sink.cone,
+        );
+    }
 }
 
 fn bend_table(s: &mut String, out: &SheetExport, limit: Option<&BendLimit>) {
@@ -346,6 +384,7 @@ pub fn export_dxf(doc: &vcad_ir::Document, output: &Path, options: &FlatOptions)
 mod tests {
     use super::*;
     use std::f64::consts::FRAC_PI_2;
+    use vcad_kernel::vcad_kernel_sheet::EdgeHole;
     use vcad_kernel::Solid;
 
     fn doc(source: &str) -> vcad_ir::Document {
@@ -598,10 +637,6 @@ mod tests {
             "[translate 20.0 30.0 5.0 [cylinder 3.3 20.0]]",
             "[translate 20.0 30.0 4.0 [cone 3.0 6.0 3.0]]",
             "[translate 20.0 30.0 5.0 [cone 3.0 23.0 2.0]]",
-            "[union [translate 20.0 30.0 4.0 [cone 2.0 5.0 3.0]] \
-              [translate 20.0 30.0 -1.0 [cylinder 2.0 20.0]]]",
-            "[union [translate 20.0 30.0 -0.65 [cone 5.0 2.0 3.0]] \
-              [translate 20.0 30.0 -1.0 [cylinder 2.0 20.0]]]",
         ] {
             let source = format!("[root [difference {cut} [cube 160.0 90.0 6.35]] \"7075-T6\"]");
             let why = export(&source, &FlatOptions::default()).unwrap_err();
@@ -750,7 +785,7 @@ mod tests {
         let plate = |cut: &str| {
             format!(
                 r#"[let into [fn [x r] [translate x -1.0 4.0 [rotate -90.0 0.0 0.0 [cylinder r 17.0]]]]]
-                [let tilted [translate 90.0 -1.0 4.0 [rotate -90.0 0.0 10.0 [cylinder 1.65 17.0]]]]
+                [let tilted [translate 90.0 -1.0 4.0 [rotate 0.0 0.0 10.0 [rotate -90.0 0.0 0.0 [cylinder 1.65 17.0]]]]]
                 [root [difference {cut} [cube 120.0 60.0 8.0]] "7075-T6"]"#
             )
         };
@@ -761,7 +796,13 @@ mod tests {
             text.contains("in the edge  2 hole(s) or groove(s), not in the DXF"),
             "{text}"
         );
-        assert!(text.contains("(30.00, 0.00, 4.00)"), "{text}");
+        // 17 long from 1 mm outside: 16 deep, the tilted one along its own axis.
+        for hole in [
+            "diameter 3.30, 16.00 deep, opens at (30.00, 0.00, 4.00), drilled along (0.000, 1.000, 0.000)",
+            "diameter 3.30, 15.98 deep, opens at (89.82, 0.00, 4.00), drilled along (-0.174, 0.985, 0.000)",
+        ] {
+            assert!(text.contains(hole), "{hole} is not in\n{text}");
+        }
         assert!(text.contains("flat size    120.00 x 60.00") && text.contains("holes        none"));
         // A groove along the edge doesn't change the outline either.
         let (_, text) = ask("[translate -5.0 -1.0 3.0 [cube 200.0 3.0 2.0]]").unwrap();
@@ -770,6 +811,173 @@ mod tests {
         assert!(ask("[translate 0.0 0.0 3.0 [into 30.0 1.65]]").is_err());
         assert!(ask("[translate -5.0 -1.0 3.0 [cube 200.0 9.0 20.0]]").is_err());
         assert!(ask("[translate 20.0 20.0 3.0 [cube 20.0 20.0 2.0]]").is_err());
+    }
+
+    #[test]
+    fn a_hole_from_edge_to_edge_or_into_a_cut_out_opens_twice() {
+        let ask = |cuts: &str| {
+            let source = format!(
+                r#"[let across [translate -5.0 25.0 3.0 [rotate 0.0 90.0 0.0 [cylinder 1.25 90.0]]]]
+                [root [difference {cuts} [cube 80.0 50.0 6.0]] "steel"]"#
+            );
+            only(&source, None).edge_holes
+        };
+        let x_of = |hole: &EdgeHole| hole.openings.iter().map(|p| p[0]).collect::<Vec<_>>();
+        let near = |a: &[f64], b: &[f64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1)
+        };
+        let holes = ask("across");
+        assert_eq!(holes.len(), 1);
+        assert!(near(&x_of(&holes[0]), &[0.0, 80.0]), "{holes:?}");
+        let round = holes[0].round.unwrap();
+        close("diameter", round.diameter, 2.5, 0.01);
+        close("depth", round.depth, 80.0, 0.01);
+
+        // A window or a round hole in its way: a hole on each side of it.
+        for cut in [
+            "[translate 30.0 15.0 -1.0 [cube 20.0 20.0 8.0]]",
+            "[translate 40.0 25.0 -1.0 [cylinder 10.0 8.0]]",
+        ] {
+            let mut holes = ask(&format!("[union across {cut}]"));
+            holes.sort_by(|a, b| a.openings[0][0].total_cmp(&b.openings[0][0]));
+            assert_eq!(holes.len(), 2, "{holes:?}");
+            assert!(near(&x_of(&holes[0]), &[0.0, 30.0]), "{holes:?}");
+            assert!(near(&x_of(&holes[1]), &[50.0, 80.0]), "{holes:?}");
+            for hole in holes {
+                close("depth", hole.round.unwrap().depth, 30.0, 0.1);
+            }
+        }
+    }
+
+    /// A round hole through a 100 x 60 x 6 plate, and a cone in its upper face
+    /// and in its lower one: large diameter, included angle, straight bore.
+    const SINKS: &str = r#"
+        [let hole [fn [x y] [translate x y -5.0 [cylinder 2.15 20.0]]]]
+        [let top [fn [x y] [translate x y 4.15 [cone 2.15 5.0 2.85]]]]
+        [let under [fn [x y] [translate x y -1.0 [cone 5.0 2.15 2.85]]]]
+        [let bored [fn [x y] [union [translate x y 5.3 [cylinder 3.9 2.0]] [translate x y 3.55 [cone 2.15 3.9 1.75]]]]]
+    "#;
+
+    fn with_sinks(cuts: &str) -> String {
+        format!("{SINKS} [root [difference {cuts} [cube 100.0 60.0 6.0]] \"steel\"]")
+    }
+
+    #[test]
+    fn a_countersink_is_listed_with_its_sizes_and_only_its_hole_is_cut() {
+        let source = with_sinks(
+            "[union [union [hole 20.0 15.0] [top 20.0 15.0]]
+              [union [union [hole 50.0 40.0] [under 50.0 40.0]] [union [hole 80.0 20.0] [bored 80.0 20.0]]]]",
+        );
+        let out = only(&source, None);
+        assert_eq!(out.countersinks.len(), 3);
+        // x, y, large diameter, straight bore, depth of the cone, upper side
+        for (x, y, width, sunk, cone, upper) in [
+            (20.0, 15.0, 8.0, 0.0, 1.85, true),
+            (50.0, 40.0, 8.0, 0.0, 1.85, false),
+            (80.0, 20.0, 7.8, 0.7, 1.75, true),
+        ] {
+            let at = |c: &&DrawnCountersink| (c.sink.at.x - x).hypot(c.sink.at.y - y) < 0.01;
+            let c = out.countersinks.iter().find(at).unwrap();
+            assert_eq!(c.front, upper);
+            close(
+                "face",
+                c.sink.normal.z,
+                if upper { 1.0 } else { -1.0 },
+                1e-9,
+            );
+            close("height", c.sink.at.z, if upper { 6.0 } else { 0.0 }, 0.01);
+            close("large diameter", c.sink.width, width, 0.02);
+            close("through", c.sink.hole, 4.3, 0.01);
+            close("angle", c.sink.angle.to_degrees(), 90.0, 0.3);
+            close("bore", c.sink.sunk, sunk, 0.01);
+            close("cone", c.sink.cone, cone, 0.02);
+        }
+        assert!(out
+            .facts
+            .holes
+            .iter()
+            .all(|h| (h.size[0] - 4.3).abs() < 0.01));
+
+        // Circles for the cut on the cut layer, large diameters on their own.
+        let (dxf, text) = export(&source, &FlatOptions::default()).unwrap();
+        let on = |dxf: &str, layer: &str| dxf.matches(&format!("0\nCIRCLE\n8\n{layer}\n")).count();
+        assert_eq!(on(&dxf, "COUNTERSINK_FRONT"), 2);
+        assert_eq!(on(&dxf, "COUNTERSINK_BACK"), 1);
+        assert_eq!(dxf.matches("0\nCIRCLE").count(), 6);
+        assert_eq!(
+            text.matches("  front  (0.00, 0.00, 1.00) ").count(),
+            2,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("  back   (0.00, 0.00, -1.00) ").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("0.70 deep") && text.contains("diameter 4.30"));
+
+        // Drawn from below, front and back change places. The faces don't.
+        let below = FlatOptions {
+            from: Some("-z".into()),
+            ..Default::default()
+        };
+        let (dxf, text) = export(&source, &below).unwrap();
+        assert_eq!(on(&dxf, "COUNTERSINK_FRONT"), 1);
+        assert_eq!(on(&dxf, "COUNTERSINK_BACK"), 2);
+        assert_eq!(
+            text.matches("  back   (0.00, 0.00, 1.00) ").count(),
+            2,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_hole_countersunk_from_both_sides_is_listed_twice() {
+        let source =
+            with_sinks("[union [hole 30.0 20.0] [union [top 30.0 20.0] [under 30.0 20.0]]]");
+        let (dxf, text) = export(&source, &FlatOptions::default()).unwrap();
+        let rows = text.lines().filter(|l| l.starts_with("1     "));
+        let rows: Vec<_> = rows.filter(|l| l.contains("90.0")).collect();
+        assert_eq!(rows.len(), 2, "{text}");
+        assert!(rows[0].contains("front") && rows[1].contains("back"));
+        assert!(dxf.contains("COUNTERSINK_FRONT") && dxf.contains("COUNTERSINK_BACK"));
+    }
+
+    #[test]
+    fn a_countersink_in_a_flange_is_found_through_the_bend() {
+        let source = r#"[let l [extrude 0 0 50 [sketch 0 0 0 1 0 0 0 1 0
+              #[[line 0 0 100 0] [arc 100 0 120 20 100 20 true] [line 120 20 120 100]
+                [line 120 100 112 100] [line 112 100 112 20] [arc 112 20 100 8 100 20 false]
+                [line 100 8 0 8] [line 0 8 0 0]]]]]
+            [let along [fn [x o] [translate x 60.0 25.0 [rotate 0.0 -90.0 0.0 o]]]]
+            [root [difference [union [along 125.0 [cylinder 2.0 20.0]] [along 121.0 [cone 6.0 2.0 4.0]]] l]
+              "steel"]"#;
+        let out = only(source, Some(0.42));
+        let [c] = &out.countersinks[..] else {
+            panic!("{:?}", out.countersinks)
+        };
+        close("face", c.sink.normal.x, 1.0, 1e-9);
+        close("large diameter", c.sink.width, 10.0, 0.02);
+        close("through", c.sink.hole, 4.0, 0.01);
+        assert_eq!((out.bends.len(), out.facts.holes.len()), (1, 1));
+    }
+
+    #[test]
+    fn what_only_looks_like_a_countersink_is_refused() {
+        for (what, cuts) in [
+            ("a flat-bottomed bore", "[union [hole 30.0 20.0] [translate 30.0 20.0 3.0 [cylinder 4.0 5.0]]]"),
+            ("a hole beside the cone's middle", "[union [hole 30.3 20.0] [top 30.0 20.0]]"),
+            ("a cone without a hole", "[top 30.0 20.0]"),
+            ("a hole that stops short", "[union [translate 30.0 20.0 1.0 [cylinder 2.15 9.0]] [top 30.0 20.0]]"),
+            ("a steep taper", "[union [hole 30.0 20.0] [translate 30.0 20.0 2.0 [cone 2.15 3.5 5.0]]]"),
+            ("a square hole", "[union [translate 27.0 17.0 -1.0 [cube 6.0 6.0 9.0]] [translate 30.0 20.0 2.15 [cone 2.15 7.0 4.85]]]"),
+            ("one cut by the edge", "[union [hole 3.2 20.0] [top 3.2 20.0]]"),
+            ("a hole with a step", "[union [union [hole 30.0 20.0] [top 30.0 20.0]] [translate 30.0 20.0 -3.0 [cylinder 3.0 5.0]]]"),
+        ] {
+            let why = export(&with_sinks(cuts), &FlatOptions::default()).unwrap_err();
+            let why = why.to_string();
+            assert!(why.contains("or other sloped cut(s)"), "{what}: {why}");
+        }
     }
 
     #[test]

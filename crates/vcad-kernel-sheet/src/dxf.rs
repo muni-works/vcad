@@ -40,7 +40,9 @@
 //! Output is a `String` (not a file) so the same code path serves the CLI,
 //! the WASM binding, and tests without touching the filesystem.
 
+use crate::countersink::Countersink;
 use crate::cut::round_hole;
+use crate::fold_check::same_with_countersinks;
 use crate::model::BendDirection;
 use crate::silhouette::{silhouette, Silhouette, SilhouetteError};
 use crate::unfold::FlatPattern;
@@ -58,6 +60,13 @@ pub const LAYER_BEND_DOWN: &str = "BEND_DOWN";
 /// and never dashed (dashed reads as a bend line to fab parsers).
 pub const LAYER_ENGRAVE: &str = "ENGRAVE";
 
+/// DXF layer name for countersinks on the side that the drawing shows.
+pub const LAYER_COUNTERSINK_FRONT: &str = "COUNTERSINK_FRONT";
+/// DXF layer name for countersinks on the side away from the viewer.
+pub const LAYER_COUNTERSINK_BACK: &str = "COUNTERSINK_BACK";
+
+const COLOR_COUNTERSINK_FRONT: i32 = 3; // green
+const COLOR_COUNTERSINK_BACK: i32 = 30; // orange
 const COLOR_CUT: i32 = 1; // red
 const COLOR_BEND_UP: i32 = 5; // blue
 const COLOR_BEND_DOWN: i32 = 4; // cyan
@@ -114,6 +123,83 @@ pub fn flat_pattern_to_dxf_with(
     let _ = writeln!(s, "0\nENDSEC");
     let _ = writeln!(s, "0\nEOF");
     Ok(s)
+}
+
+/// A countersink in the drawing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawnCountersink {
+    /// Middle in the drawing.
+    pub at: [f64; 2],
+    /// On the side that the drawing shows, or on the other one.
+    pub front: bool,
+    /// Its size, and its place in the part.
+    pub sink: Countersink,
+}
+
+/// Put countersinks into a finished flat pattern: on layers of their own, a
+/// circle of the large diameter, and a comment with the rest. They are made
+/// after cutting; the cut lines stay as they are.
+pub fn add_countersinks(dxf: &str, sinks: &[DrawnCountersink]) -> Result<String, String> {
+    if sinks.is_empty() {
+        return Ok(dxf.to_string());
+    }
+    let mut comment = String::new();
+    let _ = writeln!(
+        comment,
+        "999\ncountersinks: large diameter on COUNTERSINK_FRONT (the side you see) and \
+         COUNTERSINK_BACK (the other side). Not to be cut through."
+    );
+    let mut circles = String::new();
+    for c in sinks {
+        let (side, layer) = match c.front {
+            true => ("front", LAYER_COUNTERSINK_FRONT),
+            false => ("back", LAYER_COUNTERSINK_BACK),
+        };
+        let sunk = match c.sink.sunk {
+            0.0 => String::new(),
+            deep => format!(", cone starts {deep:.2} below the face, straight bore above it"),
+        };
+        let _ = writeln!(
+            comment,
+            "999\ncountersink at ({:.3}, {:.3}) {side}: large diameter {:.2}, {:.1} degrees, through \
+             hole {:.2}{sunk}",
+            c.at[0],
+            c.at[1],
+            c.sink.width,
+            c.sink.angle.to_degrees(),
+            c.sink.hole,
+        );
+        let at = Point2::new(c.at[0], c.at[1]);
+        write_circle(&mut circles, at, 0.5 * c.sink.width, layer);
+    }
+    let mut layers = String::new();
+    for (name, color) in [
+        (LAYER_COUNTERSINK_FRONT, COLOR_COUNTERSINK_FRONT),
+        (LAYER_COUNTERSINK_BACK, COLOR_COUNTERSINK_BACK),
+    ] {
+        write_layer(&mut layers, name, color, LTYPE_CONTINUOUS);
+    }
+    let missing = "the DXF has no place for countersinks";
+    let (head, rest) = dxf.split_once("0\nSECTION\n2\nHEADER\n").ok_or(missing)?;
+    let (tables, entities) = rest
+        .split_once("0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
+        .ok_or(missing)?;
+    let tables = tables.replace("2\nLAYER\n70\n4\n", "2\nLAYER\n70\n6\n");
+    let layer_end = tables.rfind("0\nENDTAB\n").ok_or(missing)?;
+    let (before, after) = tables.split_at(layer_end);
+    let entities = entities
+        .strip_suffix("0\nENDSEC\n0\nEOF\n")
+        .ok_or(missing)?;
+    let out = format!(
+        "{head}{comment}0\nSECTION\n2\nHEADER\n{before}{layers}{after}0\nENDSEC\n0\nSECTION\n2\n\
+         ENTITIES\n{entities}{circles}0\nENDSEC\n0\nEOF\n"
+    );
+    let drawn: Vec<_> = sinks
+        .iter()
+        .map(|c| (c.at, c.sink.width, c.front))
+        .collect();
+    same_with_countersinks(dxf, &out, &drawn)?;
+    Ok(out)
 }
 
 /// An empty flat pattern still yields a valid (empty) DXF; only a *failed

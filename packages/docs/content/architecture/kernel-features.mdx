@@ -306,8 +306,17 @@ The text and the DXF also say which side of the part the drawing shows. A flat p
 - A file with several parts needs `--part`.
 - A bend radius below the usual minimum for the material and temper is a warning (for example 6061-T6 and 7075-T6, which crack at tight radii). The figures are for 90° cold bends and end at 3.2 mm thick; for thicker 6061-T6 and 7075-T6 the warning says to ask the shop.
 - A polygon with 24 or more corners on one circle becomes a true circle in the DXF. For a hole that should stay a polygon, use fewer corners.
-- Only cuts straight through the sheet have a flat pattern. A part with a countersink, chamfer or pocket is refused, not exported without it, and the error lists the places. For a hole that stops short it says how much metal is left.
-- Holes and grooves in the sheet's edge, between its two faces, change nothing in the flat. They stay out of the DXF and are listed in the text, to be made after cutting.
+- Only cuts straight through the sheet have a flat pattern. A part with a chamfer, pocket or flat-bottomed bore is refused, not exported without it, and the error lists the places. For a hole that stops short it says how much metal is left.
+- Countersinks of a solid are the exception. The DXF cuts the through hole and has the large diameter as a circle on its own layer, `COUNTERSINK_FRONT` on the side the drawing shows and `COUNTERSINK_BACK` on the other: tell the shop these two layers are not cuts. The text lists each with its hole's number, side, the face in the part, large diameter, angle, through hole and depth; a hole countersunk from both sides has two rows. Only a round cone of 60° to 130° that opens to a flat face and narrows to a round through hole on the same axis counts, with or without a straight bore above it for a sunk head. Anything else is refused. In loon, make the cone's small end as wide as the hole and cut the cones before the holes:
+
+  ```lisp
+  [let blank  [cube 100.0 60.0 6.0]]
+  [let sink   [translate 30.0 20.0 4.15 [cone 2.15 5.0 2.85]]]    ; 90°, 8.0 wide at the face z 6, runs 1 mm past it
+  [let hole   [translate 30.0 20.0 -1.0 [cylinder 2.15 9.0]]]
+  [root [difference hole [difference sink blank]] "steel"]
+  ```
+
+- Holes and grooves in the sheet's edge, between its two faces, change nothing in the flat. They stay out of the DXF and are listed in the text, to be made after cutting: where each opens, and for a round hole its diameter, direction and depth. A hole that runs through to another edge or into a cut-out is listed with both openings.
 - A hole too close to a bend is a warning. The limit is measured from the hole's edge to the start of the bend. It is `--hole-to-bend` if given, else the value of the shop the part names, else a rule of thumb: 2.5 × thickness + inside radius. The table says which one was used.
 
 Unfolding also runs in reverse, on geometry the sheet-metal ops did not author. `vcad_kernel_sheet::flatten` takes the **triangle mesh of any solid** — an extruded sketch, a boolean result, an imported STEP — recognises its constant-thickness walls and the cylindrical bends between them, and rebuilds the panel/bend graph, so a part modelled as an ordinary plate still yields a fab-ready DXF and a bend table. It is the mechanical counterpart of `board_from_solid`: solid in, manufacturable 2D out, no second representation to drift.

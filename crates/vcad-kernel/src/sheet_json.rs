@@ -29,8 +29,8 @@ use crate::sheet_fold::{folded_bends, folded_pieces, MAX_BEND_ANGLE};
 use serde::{Deserialize, Serialize};
 use vcad_kernel_math::{Point2, Point3};
 use vcad_kernel_sheet::{
-    add_edge_flange, add_hem, add_jog, apply_bend_relief, base_flange_polygon_with_holes,
-    base_flange_rect, bend_sequence,
+    add_countersinks, add_edge_flange, add_hem, add_jog, apply_bend_relief,
+    base_flange_polygon_with_holes, base_flange_rect, bend_sequence,
     bend_table::{self, BendTable},
     check_dxf_folds_onto_part, check_dxf_folds_onto_solid, check_manufacturability,
     check_nested_dxf,
@@ -43,9 +43,10 @@ use vcad_kernel_sheet::{
     nest_rectangles, nested_dxf,
     nesting::{NestingParams, NestingResult, PartFootprint},
     sequence::BendStep,
-    shop_catalog, BendDirection, BendRow, CutSegment, CutShape, DrawingPose, FlangePosition,
-    FlatPattern, NestedPlacement, PlacedPart, ReliefParams, SheetMetalModel, ShopCatalog,
-    ShopProfile, SolidCheck, Violation, FOLD_CHECK_TOL_MM,
+    shop_catalog, BendDirection, BendRow, Countersink, CutSegment, CutShape, DrawingPose,
+    DrawnCountersink, EdgeHole, FlangePosition, FlatPattern, NestedPlacement, PlacedPart,
+    ReliefParams, SheetMetalModel, ShopCatalog, ShopProfile, SolidCheck, Violation,
+    FOLD_CHECK_TOL_MM,
 };
 
 /// One op in a sheet-metal evaluation chain. Tag uses the same wire spelling
@@ -311,6 +312,69 @@ struct FlatPatternDto {
     drawn_from: Option<DrawnFromDto>,
     /// The finished DXF folded back up and compared with the part.
     fold_check: Option<FoldCheckDto>,
+    /// Countersinks, made after cutting. The cut lines have the through holes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    countersinks: Vec<CountersinkDto>,
+    /// Holes in the sheet's edge, made after cutting. Not in the DXF.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    edge_holes: Vec<EdgeHoleDto>,
+}
+
+/// A countersink: where it is in the drawing and in the part, and its size.
+#[derive(Debug, Clone, Serialize)]
+struct CountersinkDto {
+    /// Middle in the drawing.
+    at: [f64; 2],
+    /// On the side the drawing shows (`front`) or the other one (`back`).
+    side: &'static str,
+    /// Middle of the opening and direction of its face, in the part.
+    at_in_part: [f64; 3],
+    face_normal: [f64; 3],
+    hole_diameter_mm: f64,
+    large_diameter_mm: f64,
+    angle_deg: f64,
+    /// Straight bore above the cone.
+    sunk_mm: f64,
+    /// Depth of the cone.
+    cone_depth_mm: f64,
+}
+
+impl From<&DrawnCountersink> for CountersinkDto {
+    fn from(c: &DrawnCountersink) -> Self {
+        let (p, n) = (c.sink.at, c.sink.normal);
+        Self {
+            at: c.at,
+            side: if c.front { "front" } else { "back" },
+            at_in_part: [p.x, p.y, p.z],
+            face_normal: [n.x + 0.0, n.y + 0.0, n.z + 0.0],
+            hole_diameter_mm: c.sink.hole,
+            large_diameter_mm: c.sink.width,
+            angle_deg: c.sink.angle.to_degrees(),
+            sunk_mm: c.sink.sunk,
+            cone_depth_mm: c.sink.cone,
+        }
+    }
+}
+
+/// A hole or groove in the sheet's edge. The last three only for a round hole.
+#[derive(Debug, Clone, Serialize)]
+struct EdgeHoleDto {
+    /// Middle of each opening, in the part.
+    openings: Vec<[f64; 3]>,
+    diameter_mm: Option<f64>,
+    direction: Option<[f64; 3]>,
+    depth_mm: Option<f64>,
+}
+
+impl From<&EdgeHole> for EdgeHoleDto {
+    fn from(h: &EdgeHole) -> Self {
+        Self {
+            openings: h.openings.clone(),
+            diameter_mm: h.round.map(|r| r.diameter),
+            direction: h.round.map(|r| r.direction),
+            depth_mm: h.round.map(|r| r.depth),
+        }
+    }
 }
 
 /// The face the flat pattern (and its bend labels) is seen from.
@@ -456,22 +520,26 @@ pub(crate) struct FoldCheckDto {
     pub(crate) max_off_mm: f64,
     /// How far off is still accepted (mm).
     limit_mm: f64,
-    /// Where holes drilled into the sheet's edge open. Not in the DXF.
+    /// Holes drilled into the sheet's edge. Not in the DXF.
     #[serde(skip)]
-    pub(crate) edge_holes: Vec<[f64; 3]>,
+    pub(crate) edge_holes: Vec<EdgeHole>,
+    /// Countersinks, on layers of their own in the DXF.
+    #[serde(skip)]
+    pub(crate) countersinks: Vec<DrawnCountersink>,
 }
 
 const HEM_REFUSED: &str = "hems can't be checked yet, so there is no flat pattern for this part: \
     every flat is folded back up and compared, and vcad can't build a 180° fold";
 
 /// Write the DXF and fold it back up from its text; no DXF when it doesn't
-/// give `part`, a closed `solid` or the pieces of a part drawn as sheet metal.
+/// give `part`, a closed `solid` with these countersinks or the pieces of a part
+/// drawn as sheet metal.
 /// See [`vcad_kernel_sheet::fold_check`].
 pub(crate) fn checked_dxf(
     flat: &FlatPattern,
     pose: DrawingPose,
     part: &[[Point3; 3]],
-    solid: bool,
+    solid: Option<&[Countersink]>,
 ) -> Result<(String, FoldCheckDto), String> {
     let dxf = flat_pattern_to_dxf(flat).map_err(|e| format!("dxf: {e}"))?;
     let rows: Vec<BendRow> = flat
@@ -484,20 +552,29 @@ pub(crate) fn checked_dxf(
         })
         .collect();
     let (t, tol) = (flat.thickness, FOLD_CHECK_TOL_MM);
-    let checked = if solid {
-        check_dxf_folds_onto_solid(&dxf, &rows, t, pose, part, tol)
+    let checked = if let Some(sinks) = solid {
+        check_dxf_folds_onto_solid(&dxf, &rows, t, pose, part, tol, sinks)
     } else {
         check_dxf_folds_onto_part(&dxf, &rows, t, pose, part, tol).map(|off| SolidCheck {
             off,
             edge_holes: Vec::new(),
+            countersinks: Vec::new(),
         })
     };
     let checked =
         checked.map_err(|why| format!("the flat pattern folded back up is not the part: {why}"))?;
+    let countersinks: Vec<DrawnCountersink> = checked
+        .countersinks
+        .iter()
+        .zip(solid.unwrap_or_default())
+        .map(|(&(at, front), &sink)| DrawnCountersink { at, front, sink })
+        .collect();
+    let dxf = add_countersinks(&dxf, &countersinks)?;
     let check = FoldCheckDto {
         max_off_mm: checked.off,
         limit_mm: FOLD_CHECK_TOL_MM,
         edge_holes: checked.edge_holes,
+        countersinks,
     };
     Ok((dxf, check))
 }
@@ -537,7 +614,7 @@ pub(crate) fn checked_dxf_of_model(
         x: root.x_dir,
         y: root.y_dir,
     };
-    checked_dxf(flat, pose, &part, false)
+    checked_dxf(flat, pose, &part, None)
 }
 
 /// Result of [`check_sheet_metal`].
@@ -1351,6 +1428,8 @@ fn flat_pattern_to_dto(flat: FlatPattern, fold_check: FoldCheckDto) -> FlatPatte
             ],
             note: if has_bends { DRAWN_FROM_NOTE } else { "" },
         }),
+        countersinks: fold_check.countersinks.iter().map(Into::into).collect(),
+        edge_holes: fold_check.edge_holes.iter().map(Into::into).collect(),
         fold_check: Some(fold_check),
     }
 }
@@ -1803,6 +1882,30 @@ pub fn flatten_solid_to_sheet_metal(request_json: &str) -> String {
     serde_json::to_string(&result).unwrap_or_else(|_| r#"{"error":"serialize failed"}"#.to_string())
 }
 
+/// An edge hole in words: size, depth, openings and direction, in the part.
+pub fn edge_hole_text(hole: &EdgeHole) -> String {
+    // No "-0.00".
+    let at = |p: &[f64; 3]| {
+        let [x, y, z] = p.map(|x| (x * 1e2).round() / 1e2 + 0.0);
+        format!("({x:.2}, {y:.2}, {z:.2})")
+    };
+    let openings: Vec<String> = hole.openings.iter().map(at).collect();
+    let openings = openings.join(" and ");
+    let Some(round) = &hole.round else {
+        return format!("not one round hole, opens at {openings}");
+    };
+    let [x, y, z] = round.direction.map(|x| (x * 1e3).round() / 1e3 + 0.0);
+    let through = if hole.openings.len() > 1 {
+        "through, "
+    } else {
+        ""
+    };
+    format!(
+        "diameter {:.2}, {through}{:.2} deep, opens at {openings}, drilled along ({x:.3}, {y:.3}, {z:.3})",
+        round.diameter, round.depth
+    )
+}
+
 fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
     let req: FlattenRequest =
         serde_json::from_str(request_json).map_err(|e| format!("request JSON: {e}"))?;
@@ -1856,15 +1959,14 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
         x: root.x_dir,
         y: root.y_dir,
     };
-    let (dxf, fold_check) = checked_dxf(&flat, pose, &part, true)?;
+    let (dxf, fold_check) = checked_dxf(&flat, pose, &part, Some(&recovered.countersinks))?;
     let edge_holes = (!fold_check.edge_holes.is_empty()).then(|| {
-        let at = |[x, y, z]: &[f64; 3]| format!("({x:.2}, {y:.2}, {z:.2})");
-        let places: Vec<String> = fold_check.edge_holes.iter().map(at).collect();
+        let places: Vec<String> = fold_check.edge_holes.iter().map(edge_hole_text).collect();
         format!(
             "{} hole(s) or groove(s) in the sheet's edge are not in the DXF and have to be made \
              after cutting: {}",
             places.len(),
-            places.join(", ")
+            places.join("; ")
         )
     });
     let shop = match req.shop_profile.as_deref() {

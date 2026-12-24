@@ -212,6 +212,48 @@ describe("flat_pattern_from_solid", () => {
     await server.close();
   });
 
+  // Made after cutting, so not in the cut lines: listed beside them, and a
+  // reason to count a part on its own.
+  it("lists countersinks and edge holes and keeps such parts apart", async () => {
+    const { client, server } = await connect(engine);
+    const id = await loonSession(
+      client,
+      `[let hole [translate 30.0 20.0 -1.0 [cylinder 2.0 9.0]]]
+       [let sink [translate 30.0 20.0 4.0 [cone 2.0 5.0 3.0]]]
+       [let edge [translate 70.0 -1.0 3.0 [rotate -90.0 0.0 0.0 [cylinder 1.5 13.0]]]]
+       [let blank [cube 100.0 60.0 6.0]]
+       [root-named [difference hole blank] "al5052" "plain"]
+       [root-named [difference hole [difference sink blank]] "al5052" "sunk"]
+       [root-named [difference edge [difference hole blank]] "al5052" "drilled"]`,
+    );
+    const r = (await client.callTool({
+      name: "flat_pattern_from_solid",
+      arguments: { document_id: id, material: "al-soft" },
+    })) as ToolCallResult;
+    expect(r.isError).toBeFalsy();
+    const patterns = bodyOf(r).patterns as Array<Record<string, unknown>>;
+    expect(patterns).toHaveLength(3);
+    const of = (name: string) =>
+      patterns.find((p) => (p.parts as Array<{ name: string }>)[0]!.name === name)!;
+    expect(of("plain").countersinks).toBeUndefined();
+    expect(of("plain").edge_holes).toBeUndefined();
+
+    const [sink] = of("sunk").countersinks as Array<Record<string, number>>;
+    expect(sink).toMatchObject({ side: "front", face_normal: [0, 0, 1], sunk_mm: 0 });
+    expect(sink!.large_diameter_mm).toBeCloseTo(8, 1);
+    expect(sink!.hole_diameter_mm).toBeCloseTo(4, 1);
+    expect(sink!.angle_deg).toBeCloseTo(90, 0);
+
+    const [hole] = of("drilled").edge_holes as Array<Record<string, unknown>>;
+    const openings = hole!.openings as number[][];
+    expect(openings).toHaveLength(1);
+    [70, 0, 3].forEach((x, i) => expect(openings[0]![i]).toBeCloseTo(x, 1));
+    expect(hole!.diameter_mm).toBeCloseTo(3, 1);
+    expect(hole!.depth_mm).toBeCloseTo(12, 1);
+    await client.close();
+    await server.close();
+  });
+
   // The kernel's fold-back refusal, injected: no real part is known to
   // trigger it, and the tool must still not count or write such a part.
   it("reports a refused flat — no DXF, not counted", async () => {

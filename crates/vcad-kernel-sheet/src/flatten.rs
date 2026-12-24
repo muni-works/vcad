@@ -49,6 +49,7 @@
 //! Every step fails loudly with a typed [`FlattenError`]; nothing is guessed.
 
 use crate::bend_table::{BendTable, KFactorSource};
+use crate::countersink::{fill_countersinks, Countersink};
 use crate::model::{Bend, BendDirection, Frame, Panel, SheetMetalModel};
 use crate::poly2d::signed_area_f;
 use crate::unfold::{unfold, UnfoldError};
@@ -251,6 +252,8 @@ pub struct RecoveredSheet {
     pub mesh_volume: f64,
     /// Volume implied by the recovered panels + bends (mm³).
     pub recovered_volume: f64,
+    /// Countersinks. The flat pattern has only their through holes.
+    pub countersinks: Vec<Countersink>,
     /// Non-fatal observations (chamfered edges, dropped slivers, …).
     pub warnings: Vec<String>,
 }
@@ -276,17 +279,17 @@ const WELD_GRID: f64 = 1.0e-4;
 /// as a fallback in the bend's provenance so a shop can override it.
 const FALLBACK_K: f64 = 0.44;
 
-struct Tri {
-    v: [usize; 3],
-    n: Vec3,
+pub(crate) struct Tri {
+    pub(crate) v: [usize; 3],
+    pub(crate) n: Vec3,
     area: f64,
     d: f64,
 }
 
-struct Cluster {
-    n: Vec3,
-    d: f64,
-    area: f64,
+pub(crate) struct Cluster {
+    pub(crate) n: Vec3,
+    pub(crate) d: f64,
+    pub(crate) area: f64,
     tris: Vec<usize>,
 }
 
@@ -362,7 +365,7 @@ fn mesh_volume(verts: &[Point3], tris: &[[usize; 3]]) -> f64 {
 }
 
 /// Undirected-edge → incident triangle ids.
-fn edge_map(tris: &[[usize; 3]]) -> HashMap<(usize, usize), Vec<usize>> {
+pub(crate) fn edge_map(tris: &[[usize; 3]]) -> HashMap<(usize, usize), Vec<usize>> {
     let mut m: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
     for (ti, t) in tris.iter().enumerate() {
         for k in 0..3 {
@@ -500,7 +503,7 @@ fn cluster_planes(
 
 /// Boundary loops of a triangle set, as vertex-index rings. A directed edge
 /// with no opposite twin inside the set is on the boundary.
-fn boundary_loops(tri: &[Tri], set: &[usize]) -> Vec<Vec<usize>> {
+pub(crate) fn boundary_loops(tri: &[Tri], set: &[usize]) -> Vec<Vec<usize>> {
     let mut dir: HashMap<(usize, usize), usize> = HashMap::default();
     for &t in set {
         for k in 0..3 {
@@ -539,7 +542,7 @@ fn boundary_loops(tri: &[Tri], set: &[usize]) -> Vec<Vec<usize>> {
 }
 
 /// Orthonormal in-plane axes for a normal.
-fn plane_axes(n: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn plane_axes(n: Vec3) -> (Vec3, Vec3) {
     let helper = if n.x.abs() < 0.9 {
         Vec3::new(1.0, 0.0, 0.0)
     } else {
@@ -601,14 +604,22 @@ fn flatten_solid_checked(
     opts: &FlattenOptions,
     tamper: &dyn Fn(&mut crate::unfold::FlatPattern),
 ) -> Result<RecoveredSheet, FlattenError> {
-    let (verts, faces) = weld(mesh);
+    let (mut verts, mut faces) = weld(mesh);
     if faces.is_empty() || verts.len() < 4 {
         return Err(FlattenError::EmptyMesh);
     }
+    let solid_volume = mesh_volume(&verts, &faces).abs();
+    let mut tri = build_tris(&verts, &faces);
+    let mut edges = edge_map(&faces);
+    let (mut clusters, mut owner) = cluster_planes(&tri, &verts, &edges, opts);
+    let countersinks = fill_countersinks(&mut verts, &mut faces, &tri, &clusters);
+    if !countersinks.is_empty() {
+        tri = build_tris(&verts, &faces);
+        edges = edge_map(&faces);
+        (clusters, owner) = cluster_planes(&tri, &verts, &edges, opts);
+    }
+    // With the countersinks filled in, like everything from here on.
     let volume = mesh_volume(&verts, &faces).abs();
-    let tri = build_tris(&verts, &faces);
-    let edges = edge_map(&faces);
-    let (clusters, owner) = cluster_planes(&tri, &verts, &edges, opts);
 
     let total_area: f64 = tri.iter().map(|t| t.area).sum();
     let min_face_area = total_area * 1.0e-4;
@@ -877,8 +888,9 @@ fn flatten_solid_checked(
         thickness,
         panels,
         bends,
-        mesh_volume: volume,
-        recovered_volume: recovered,
+        mesh_volume: solid_volume,
+        recovered_volume: recovered - (volume - solid_volume),
+        countersinks,
         warnings,
     })
 }

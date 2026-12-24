@@ -5,12 +5,13 @@
 //! compared with the part ([`vcad_kernel_sheet::fold_check`]), and there is no
 //! result when it doesn't give the part.
 
+pub use crate::sheet_json::edge_hole_text;
 use crate::sheet_json::{checked_dxf, checked_dxf_of_model, folded_triangles, FoldCheckDto};
 use crate::Solid;
 use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_sheet::{
-    bend_table::BendTable, dxf_facts, flatten_solid, BendRow, DrawingPose, DxfFacts, FlatPattern,
-    FlattenOptions, MeshView, SheetMetalModel, FOLD_CHECK_TOL_MM,
+    bend_table::BendTable, dxf_facts, flatten_solid, BendRow, DrawingPose, DrawnCountersink,
+    DxfFacts, EdgeHole, FlatPattern, FlattenOptions, MeshView, SheetMetalModel, FOLD_CHECK_TOL_MM,
 };
 
 /// Facets per turn a solid is meshed with before it is unfolded.
@@ -60,9 +61,11 @@ pub struct SheetExport {
     /// Name of the shop the part names and how near to a bend it allows a hole
     /// (mm).
     pub shop_hole_limit: Option<(String, f64)>,
-    /// Holes and grooves in the sheet's edge: where they open, in the part.
-    /// They are not in the DXF.
-    pub edge_holes: Vec<[f64; 3]>,
+    /// Holes and grooves in the sheet's edge. They are not in the DXF.
+    pub edge_holes: Vec<EdgeHole>,
+    /// Countersinks. The DXF has their through holes as cuts and their large
+    /// diameters on layers of their own.
+    pub countersinks: Vec<DrawnCountersink>,
     /// What was noticed while reading a solid.
     pub warnings: Vec<String>,
 }
@@ -120,6 +123,7 @@ fn finish(
         folded_size: size(part),
         shop_hole_limit: None,
         edge_holes: check.edge_holes,
+        countersinks: check.countersinks,
         warnings: Vec::new(),
     })
 }
@@ -180,7 +184,7 @@ pub fn export_sheet_solid(
         x: root.x_dir,
         y: root.y_dir,
     };
-    let (dxf, check) = checked_dxf(&flat, pose, &part, true)?;
+    let (dxf, check) = checked_dxf(&flat, pose, &part, Some(&sheet.countersinks))?;
     let mut out = finish(dxf, check, &flat, &sheet.model, &part)?;
     out.warnings = sheet.warnings;
     Ok(out)

@@ -51,6 +51,8 @@ interface FlatPatternGroup {
   panels: SheetMetalFromSolid["panels"];
   /** Face the DXF and the bend directions are seen from. A flat plate is drawn from its +Z side. */
   drawn_from: SheetMetalFromSolid["flatPattern"]["drawn_from"];
+  countersinks?: SheetMetalFromSolid["flatPattern"]["countersinks"];
+  edge_holes?: SheetMetalFromSolid["flatPattern"]["edge_holes"];
   bend_table: Array<{
     bend: number;
     angle_deg: number;
@@ -149,7 +151,27 @@ function patternSignature(r: SheetMetalFromSolid): string {
     .map((b) => `${q(b.angle_deg, 2)}/${q(b.radius, 3)}/${q(b.length, 2)}/${b.direction}`)
     .sort()
     .join("|");
-  return `t${q(r.thickness)}|${outer}|H:${holes}|B:${bends}`;
+  // What is made after cutting counts too. Compared where it lies: two equal
+  // parts drawn differently become two patterns, never the other way round.
+  const { countersinks, edge_holes: edgeHoles, bbox } = r.flatPattern;
+  const at = (p: number[], from: number[] = [0, 0, 0]) =>
+    p.map((x, i) => q(x - from[i], 2)).join(",");
+  const sinks = (countersinks ?? [])
+    .map(
+      (c) =>
+        `${at(c.at, bbox)}/${c.side}/${q(c.large_diameter_mm, 2)}/${q(c.angle_deg, 1)}/${q(c.sunk_mm, 2)}`,
+    )
+    .sort()
+    .join("|");
+  const edge = (edgeHoles ?? [])
+    .map(
+      (h) =>
+        `${h.openings.map((p) => at(p)).join("+")}/${q(h.diameter_mm ?? 0, 2)}/${q(h.depth_mm ?? 0, 2)}`,
+    )
+    .sort()
+    .join("|");
+  const after = sinks || edge ? `|S:${sinks}|E:${edge}` : "";
+  return `t${q(r.thickness)}|${outer}|H:${holes}|B:${bends}${after}`;
 }
 
 /**
@@ -345,6 +367,8 @@ export function flatPatternFromSolid(
       },
       panels: r.panels,
       drawn_from: r.flatPattern.drawn_from,
+      ...(r.flatPattern.countersinks ? { countersinks: r.flatPattern.countersinks } : {}),
+      ...(r.flatPattern.edge_holes ? { edge_holes: r.flatPattern.edge_holes } : {}),
       bend_table: r.bends.map((b, i) => ({
         bend: b.bend,
         angle_deg: b.angle_deg,
@@ -425,7 +449,7 @@ export function flatPatternFromSolid(
             }${
               failed.length > 0 ? `; ${failed.length} part(s) are not sheet metal` : ""
             }. Every pattern returned is volume-verified and fold-back-verified against its solid. The fold-back uses the same bend allowance the flat was laid out with, so it cannot catch a wrong K-factor — check each bend's k_factor_source.`,
-            note: "Each DXF is a fab-ready merged silhouette in millimetres: one closed exterior polyline + hole loops on CUT, DASHED bend centerlines on BEND_UP (flange folds toward you as drawn) / BEND_DOWN (away). `drawn_from` names the face of the part you are looking at. DXF carries no bend angles — use `bend_table` (angle, inside radius, direction, allowance, crease line) when entering them in the fab's UI. Hand `nest_input` to sheet_metal_nest, then sheet_metal_cost, for a quote.",
+            note: "Each DXF is a fab-ready merged silhouette in millimetres: one closed exterior polyline + hole loops on CUT, DASHED bend centerlines on BEND_UP (flange folds toward you as drawn) / BEND_DOWN (away). `drawn_from` names the face of the part you are looking at. `countersinks` and `edge_holes`, when present, are made after cutting; the DXF has the countersinks' large diameters on COUNTERSINK_FRONT / COUNTERSINK_BACK. DXF carries no bend angles — use `bend_table` (angle, inside radius, direction, allowance, crease line) when entering them in the fab's UI. Hand `nest_input` to sheet_metal_nest, then sheet_metal_cost, for a quote.",
           },
           null,
           2,

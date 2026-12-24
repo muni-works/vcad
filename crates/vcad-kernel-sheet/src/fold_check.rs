@@ -17,6 +17,9 @@
 //! folded outline. The second half finds what the first cannot see: a hole in
 //! the wrong place, a missing hole, a missing flange.
 
+use crate::countersink::Countersink;
+use crate::dxf::{LAYER_COUNTERSINK_BACK, LAYER_COUNTERSINK_FRONT};
+use crate::edge_hole::{read_edge_hole, EdgeHole};
 use std::f64::consts::{FRAC_PI_2, TAU};
 use vcad_kernel_math::{Point3, Vec3};
 
@@ -65,7 +68,7 @@ pub(crate) const NARROW: f64 = 0.1;
 const FACET_LIMIT: f64 = 0.8;
 
 pub(crate) type V2 = [f64; 2];
-type V3 = [f64; 3];
+pub(crate) type V3 = [f64; 3];
 
 pub(crate) fn sub2(a: V2, b: V2) -> V2 {
     [a[0] - b[0], a[1] - b[1]]
@@ -76,16 +79,16 @@ pub(crate) fn dot2(a: V2, b: V2) -> f64 {
 fn lerp2(a: V2, b: V2, t: f64) -> V2 {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
-fn sub3(a: V3, b: V3) -> V3 {
+pub(crate) fn sub3(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-fn along3(a: V3, d: V3, t: f64) -> V3 {
+pub(crate) fn along3(a: V3, d: V3, t: f64) -> V3 {
     [a[0] + d[0] * t, a[1] + d[1] * t, a[2] + d[2] * t]
 }
-fn dot3(a: V3, b: V3) -> f64 {
+pub(crate) fn dot3(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn cross3(a: V3, b: V3) -> V3 {
+pub(crate) fn cross3(a: V3, b: V3) -> V3 {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -104,6 +107,8 @@ pub(crate) struct Drawing {
     pub bends: Vec<(V2, V2, bool)>,
     /// Engraved lines.
     pub marks: Vec<Vec<V2>>,
+    /// Countersinks: middle, large radius, and whether on the side drawn.
+    pub sinks: Vec<(V2, f64, bool)>,
 }
 
 impl Drawing {
@@ -156,7 +161,7 @@ pub(crate) fn read_dxf(text: &str) -> Result<Drawing, String> {
                     .cuts
                     .push(x.into_iter().zip(y).map(|(x, y)| [x, y]).collect());
             }
-            ("CIRCLE", "CUT") => {
+            ("CIRCLE", "CUT" | LAYER_COUNTERSINK_FRONT | LAYER_COUNTERSINK_BACK) => {
                 let one = |code| {
                     numbers(code)?
                         .first()
@@ -167,7 +172,12 @@ pub(crate) fn read_dxf(text: &str) -> Result<Drawing, String> {
                 if r.is_nan() || r <= 0.0 {
                     return Err(format!("a circle has the radius {r}"));
                 }
-                drawing.circles.push(([x, y], r));
+                match layer {
+                    "CUT" => drawing.circles.push(([x, y], r)),
+                    _ => drawing
+                        .sinks
+                        .push(([x, y], r, layer == LAYER_COUNTERSINK_FRONT)),
+                }
             }
             ("LWPOLYLINE", "ENGRAVE") => {
                 let (x, y) = (numbers("10")?, numbers("20")?);
@@ -523,23 +533,50 @@ fn edge_points(triangles: &[[V3; 3]]) -> Vec<V3> {
 }
 
 #[derive(Clone, Copy)]
-struct Facet {
-    corners: [V3; 3],
+pub(crate) struct Facet {
+    pub(crate) corners: [V3; 3],
     middle: V3,
-    normal: V3,
+    pub(crate) normal: V3,
+    pub(crate) area: f64,
+    /// Longest side.
+    longest: f64,
     /// How far the normal may be off, with corners a small step out (radians).
     doubt: f64,
 }
 
-/// Every facet big enough to matter.
-fn facets(triangles: &[[V3; 3]]) -> Vec<Facet> {
+/// The patch with the narrow facets between its own, which can't be judged on
+/// their own. `on_wall` tells where a cut wall of the sheet is.
+fn whole_patch(patch: &[Facet], triangles: &[[V3; 3]], on_wall: impl Fn(V3) -> bool) -> Vec<Facet> {
+    let sides = |f: &Facet| {
+        let k = f.corners.map(corner_key);
+        [[k[0], k[1]], [k[1], k[2]], [k[2], k[0]]].map(|[a, b]| [a.min(b), a.max(b)])
+    };
+    let narrow = |f: &Facet| 2.0 * f.area <= SMALL_STEP * f.longest;
+    let mut left: Vec<Facet> = facets(triangles, 0.0);
+    left.retain(|f| narrow(f) && !on_wall(f.middle));
+    let mut all = patch.to_vec();
+    let mut own: std::collections::BTreeSet<_> = patch.iter().flat_map(sides).collect();
+    loop {
+        let (more, rest): (Vec<Facet>, Vec<Facet>) = left
+            .into_iter()
+            .partition(|f| sides(f).iter().any(|s| own.contains(s)));
+        if more.is_empty() {
+            return all;
+        }
+        own.extend(more.iter().flat_map(sides));
+        all.extend(more);
+        left = rest;
+    }
+}
+
+/// Every facet that is not narrower than `least` (mm).
+fn facets(triangles: &[[V3; 3]], least: f64) -> Vec<Facet> {
     let sized = |t: &[V3; 3]| {
         let sides = [sub3(t[1], t[0]), sub3(t[2], t[1]), sub3(t[0], t[2])];
         let normal = cross3(sides[0], sides[1]);
         let double_area = dot3(normal, normal).sqrt();
         let longest = sides.map(|s| dot3(s, s)).into_iter().fold(0.0, f64::max);
-        // As narrow as the lip at a bend, or nothing at all.
-        if double_area <= SMALL_STEP * longest.sqrt() {
+        if double_area <= least.max(1e-6) * longest.sqrt() {
             return None;
         }
         let middle = [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
@@ -547,6 +584,8 @@ fn facets(triangles: &[[V3; 3]]) -> Vec<Facet> {
             corners: *t,
             middle,
             normal: normal.map(|x| x / double_area),
+            area: 0.5 * double_area,
+            longest: longest.sqrt(),
             doubt: SMALL_STEP * longest.sqrt() / double_area,
         })
     };
@@ -557,15 +596,18 @@ fn facets(triangles: &[[V3; 3]]) -> Vec<Facet> {
 /// (radians): in a bend their facets need not line up.
 const OPPOSITE: f64 = 0.45;
 
+/// How far a countersink's facets may lie off it (mm).
+const SINK_TOL: f64 = 0.03;
+
 /// How many places of a kind are listed in an error.
 const LISTED: usize = 12;
 
-fn corner_key(p: V3) -> [i64; 3] {
+pub(crate) fn corner_key(p: V3) -> [i64; 3] {
     p.map(|x| (x * 1e3).round() as i64)
 }
 
 /// Middle of the box around some points.
-fn centre(points: &[V3]) -> V3 {
+pub(crate) fn centre(points: &[V3]) -> V3 {
     [0, 1, 2].map(|k| {
         let lo = points.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min);
         let hi = points
@@ -757,23 +799,30 @@ pub fn check_dxf_folds_onto_part(
     part: &[[Point3; 3]],
     tolerance: f64,
 ) -> Result<f64, String> {
-    check(dxf, bends, thickness, pose, part, tolerance, false).map(|c| c.off)
+    check(dxf, bends, thickness, pose, part, tolerance, None).map(|c| c.off)
 }
+
+/// A place in the drawing, and whether it is on the side drawn.
+type Place = ([f64; 2], bool);
 
 /// What [`check_dxf_folds_onto_solid`] found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SolidCheck {
     /// Largest distance between the folded DXF and the part (mm).
     pub off: f64,
-    /// Holes and grooves in the sheet's edge, between its two faces: the middle
-    /// of each opening. They don't change what is cut, so they are not in the DXF.
-    pub edge_holes: Vec<[f64; 3]>,
+    /// Holes and grooves in the sheet's edge, between its two faces. They don't
+    /// change what is cut, so they are not in the DXF.
+    pub edge_holes: Vec<EdgeHole>,
+    /// Where each countersink given is in the drawing, and whether it is on the
+    /// side that the drawing shows.
+    pub countersinks: Vec<Place>,
 }
 
 /// [`check_dxf_folds_onto_part`] for a closed solid that anyone may have cut
 /// into. Every facet must also be a face of the sheet or a cut straight through
 /// it, so a countersink, chamfer or pocket is never left out without a word. Only holes
-/// in the sheet's edge are let through, and they are named.
+/// in the sheet's edge are let through, and they are named, and the
+/// `countersinks` given, each of which has to be there.
 pub fn check_dxf_folds_onto_solid(
     dxf: &str,
     bends: &[BendRow],
@@ -781,8 +830,17 @@ pub fn check_dxf_folds_onto_solid(
     pose: DrawingPose,
     part: &[[Point3; 3]],
     tolerance: f64,
+    countersinks: &[Countersink],
 ) -> Result<SolidCheck, String> {
-    check(dxf, bends, thickness, pose, part, tolerance, true)
+    check(
+        dxf,
+        bends,
+        thickness,
+        pose,
+        part,
+        tolerance,
+        Some(countersinks),
+    )
 }
 
 fn check(
@@ -792,7 +850,7 @@ fn check(
     pose: DrawingPose,
     part: &[[Point3; 3]],
     tolerance: f64,
-    solid: bool,
+    solid: Option<&[Countersink]>,
 ) -> Result<SolidCheck, String> {
     let drawing = read_dxf(dxf)?;
     if drawing.bends.len() != bends.len() {
@@ -865,11 +923,31 @@ fn check(
     let triangles: Vec<[V3; 3]> = part.iter().map(|t| t.map(|p| [p.x, p.y, p.z])).collect();
     let corners = edge_points(&triangles);
 
-    let facets = if solid {
-        facets(&triangles)
+    let sinks = solid.unwrap_or_default();
+    let mut facets = if solid.is_some() {
+        // Not those as narrow as the lip at a bend.
+        facets(&triangles, SMALL_STEP)
     } else {
         Vec::new()
     };
+    // Facets of the countersinks are neither faces nor cut walls.
+    let mut found = vec![0.0; sinks.len()];
+    let mut drilled = std::collections::BTreeSet::new();
+    facets.retain(|f| {
+        let Some(i) = sinks.iter().position(|s| lies_in(s, f)) else {
+            return true;
+        };
+        found[i] += f.area;
+        drilled.extend(f.corners.map(corner_key));
+        false
+    });
+    if let Some(i) = (0..sinks.len()).find(|&i| found[i] < 0.9 * sinks[i].area()) {
+        let at = sinks[i].at;
+        return Err(format!(
+            "the countersink at ({:.2}, {:.2}, {:.2}) is not all there",
+            at.x, at.y, at.z
+        ));
+    }
     let normals: Vec<V3> = triangles
         .iter()
         .map(|t| {
@@ -892,7 +970,18 @@ fn check(
             let most = -(OPPOSITE + f.doubt).min(FRAC_PI_2).cos();
             let opposite = |i: usize| dot3(normals[i], f.normal) < most;
             let behind = |side: f64| {
-                surface.to_those(along3(f.middle, f.normal, side * thickness), opposite)
+                let across = along3(f.middle, f.normal, side * thickness);
+                let p = Point3::new(across[0], across[1], across[2]);
+                // Across from a countersink the other face is missing.
+                let sunk = sinks.iter().any(|s| {
+                    let (deep, out) = s.place(p);
+                    let turned = Vec3::new(f.normal[0], f.normal[1], f.normal[2]).dot(s.normal);
+                    turned < -0.999 && deep.abs() <= tolerance && out <= 0.5 * s.width + tolerance
+                });
+                match sunk {
+                    true => 0.0,
+                    false => surface.to_those(across, opposite),
+                }
             };
             (f, behind(-1.0).min(behind(1.0)))
         })
@@ -912,18 +1001,26 @@ fn check(
         .collect();
     let nearest = lying.iter().copied().fold(f64::INFINITY, f64::min);
 
-    let mut best: Option<(f64, String, Vec<V3>)> = None;
+    let mut best: Option<(f64, String, Vec<EdgeHole>, Vec<Place>)> = None;
     for base in (0..flats.len()).filter(|&b| lying[b] <= nearest + tolerance) {
         let folded = fold_up(&flats, &holes, &sides, &folds, base, thickness)?;
         let allowed = facet_depths(&folded, &folds, thickness, &onto, &triangles);
         let coarsest = allowed.iter().copied().fold(0.0, f64::max);
+        // The through hole ends below the face where it is countersunk.
+        let in_sink = |p: V3| {
+            let p = Point3::new(p[0], p[1], p[2]);
+            sinks.iter().any(|s| {
+                let (deep, out) = s.place(p);
+                deep.abs() <= tolerance && (out - 0.5 * s.hole).abs() <= tolerance
+            })
+        };
         let mut worst = (0.0, String::new());
         for ring in &folded {
             for (flat, faces, strip) in ring {
                 let coarse = strip.map_or(0.0, |b| allowed[b]);
                 for p in faces {
                     let d = surface.to(onto(*p)) - coarse;
-                    if d > worst.0 {
+                    if d > worst.0 && !in_sink(onto(*p)) {
                         worst = (
                             d,
                             format!(
@@ -974,22 +1071,25 @@ fn check(
             }
         }
         let faces = Near::new(faces, triangle_distance);
-        let (mut edge_holes, mut drilled) = (Vec::new(), std::collections::BTreeSet::new());
+        let (mut edge_holes, mut drilled) = (Vec::new(), drilled.clone());
         let mut wrong: Vec<Vec<Facet>> = Vec::new();
         for patch in patches(&odd) {
             let corners = || patch.iter().flat_map(|f| f.corners);
-            let mouth: Vec<V3> = corners()
-                .filter(|p| walls.to(*p) - coarsest <= tolerance)
-                .collect();
-            if mouth.is_empty() || corners().any(|p| faces.to(p) <= tolerance) {
+            let opens = |p: V3| walls.to(p) - coarsest <= tolerance;
+            if !corners().any(opens) || corners().any(|p| faces.to(p) <= tolerance) {
                 wrong.push(patch);
             } else {
-                edge_holes.push(centre(&mouth));
+                edge_holes.push(read_edge_hole(
+                    &whole_patch(&patch, &triangles, opens),
+                    opens,
+                ));
                 drilled.extend(corners().map(corner_key));
             }
         }
         for c in &corners {
-            if drilled.contains(&corner_key(*c)) {
+            let p = Point3::new(c[0], c[1], c[2]);
+            let sunk = sinks.iter().any(|s| s.off(p) <= SINK_TOL);
+            if sunk || drilled.contains(&corner_key(*c)) {
                 continue;
             }
             let d = edges.to(*c);
@@ -1013,15 +1113,115 @@ fn check(
         } else if most > worst.0 {
             worst.0 = most;
         }
+        let mut drawn = Vec::new();
+        for s in sinks {
+            match through_hole(s, &folded[..], &onto, tolerance) {
+                Some(place) => drawn.push(place),
+                None if worst.0 > tolerance => {}
+                None => {
+                    worst = (
+                        2.0 * tolerance,
+                        format!(
+                            "the countersink at ({:.2}, {:.2}, {:.2}) has no through hole of {:.2} \
+                             in the flat",
+                            s.at.x, s.at.y, s.at.z, s.hole
+                        ),
+                    );
+                }
+            }
+        }
         if best.as_ref().is_none_or(|b| worst.0 < b.0) {
-            best = Some((worst.0, worst.1, edge_holes));
+            best = Some((worst.0, worst.1, edge_holes, drawn));
         }
     }
-    let (off, why, edge_holes) = best.ok_or("nothing to compare")?;
+    let (off, why, edge_holes, countersinks) = best.ok_or("nothing to compare")?;
     if off > tolerance {
         return Err(format!("{why} (limit {tolerance:.2} mm)"));
     }
-    Ok(SolidCheck { off, edge_holes })
+    Ok(SolidCheck {
+        off,
+        edge_holes,
+        countersinks,
+    })
+}
+
+/// Whether a facet is a piece of the countersink: of its cone or of the bore
+/// above it, open toward the axis.
+fn lies_in(s: &Countersink, f: &Facet) -> bool {
+    let points = f.corners.map(|[x, y, z]| Point3::new(x, y, z));
+    if points.iter().any(|p| s.off(*p) > SINK_TOL) {
+        return false;
+    }
+    let normal = Vec3::new(f.normal[0], f.normal[1], f.normal[2]);
+    let up = normal.dot(s.normal);
+    let depths = points.map(|p| s.place(p).0);
+    let in_bore = depths.iter().all(|d| *d <= s.sunk + SINK_TOL);
+    let in_cone = depths.iter().all(|d| *d >= s.sunk - SINK_TOL);
+    let [x, y, z] = f.middle;
+    let d = Point3::new(x, y, z) - s.at;
+    let outward = d - s.normal * d.dot(s.normal);
+    let slope = (0.5 * s.angle).sin();
+    normal.dot(outward) < 0.0
+        && (in_bore && up.abs() < 0.05 || in_cone && (up - slope).abs() < 0.05)
+}
+
+/// The through hole of a countersink in the folded flat: its middle in the
+/// drawing, and whether the countersink is on the side drawn.
+fn through_hole(
+    s: &Countersink,
+    folded: &[Vec<Folded>],
+    onto: &dyn Fn(V3) -> V3,
+    tolerance: f64,
+) -> Option<Place> {
+    let place = |p: V3| {
+        let [x, y, z] = onto(p);
+        s.place(Point3::new(x, y, z))
+    };
+    folded.iter().find_map(|ring| {
+        let around = |p: V3| (place(p).1 - 0.5 * s.hole).abs() <= tolerance;
+        if !ring
+            .iter()
+            .all(|(_, two, _)| two.iter().all(|p| around(*p)))
+        {
+            return None;
+        }
+        let (_, [top, bottom], _) = ring[0];
+        let (top, bottom) = (place(top).0.abs(), place(bottom).0.abs());
+        let range = |k: usize| {
+            let x = ring.iter().map(|(flat, _, _)| flat[k]);
+            let (lo, hi) = x.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            });
+            0.5 * (lo + hi)
+        };
+        (top.min(bottom) <= tolerance).then(|| ([range(0), range(1)], top < bottom))
+    })
+}
+
+/// That a finished DXF has the cuts and bends of the one that was checked, and
+/// on its countersink layers exactly these: middle, large diameter, and
+/// whether on the side drawn.
+pub(crate) fn same_with_countersinks(
+    checked: &str,
+    finished: &str,
+    sinks: &[([f64; 2], f64, bool)],
+) -> Result<(), String> {
+    let (a, b) = (read_dxf(checked)?, read_dxf(finished)?);
+    if a.cuts != b.cuts || a.circles != b.circles || a.bends != b.bends || a.marks != b.marks {
+        return Err("adding the countersinks changed the cuts in the DXF".into());
+    }
+    let same = |&(at, r, front): &(V2, f64, bool), &(to, width, side): &([f64; 2], f64, bool)| {
+        let d = sub2(at, to);
+        front == side
+            && dot2(d, d).sqrt() <= CLOSE_ENOUGH
+            && (2.0 * r - width).abs() <= CLOSE_ENOUGH
+    };
+    let all = b.sinks.len() == sinks.len()
+        && sinks
+            .iter()
+            .all(|s| b.sinks.iter().filter(|d| same(d, s)).count() == 1);
+    all.then_some(())
+        .ok_or("the countersinks in the DXF are not the part's".into())
 }
 
 /// A corner of the flat, where its two faces end up in the drawing's space,

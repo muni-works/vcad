@@ -127,6 +127,37 @@ export interface SheetMetalFlatPattern {
   drawn_from: SheetMetalDrawnFrom | null;
   /** The finished DXF folded back up and compared with the part. */
   fold_check: SheetMetalFoldCheck | null;
+  /** Countersinks of a flattened solid, made after cutting. The cut lines have
+   *  their through holes; the DXF has the large diameters on
+   *  COUNTERSINK_FRONT / COUNTERSINK_BACK. Absent without any. */
+  countersinks?: SheetMetalCountersink[];
+  /** Holes in the edge of a flattened solid, made after cutting. Not in the
+   *  DXF. Absent without any. */
+  edge_holes?: SheetMetalEdgeHole[];
+}
+
+export interface SheetMetalCountersink {
+  /** Middle in the drawing. */
+  at: [number, number];
+  /** On the side the drawing shows, or the other one. */
+  side: "front" | "back";
+  at_in_part: [number, number, number];
+  face_normal: [number, number, number];
+  hole_diameter_mm: number;
+  large_diameter_mm: number;
+  angle_deg: number;
+  /** Depth of a straight bore above the cone, 0 without one. */
+  sunk_mm: number;
+  cone_depth_mm: number;
+}
+
+export interface SheetMetalEdgeHole {
+  /** Middle of each opening, in the part. Two when it goes through. */
+  openings: [number, number, number][];
+  /** These three only for a round hole. */
+  diameter_mm: number | null;
+  direction: [number, number, number] | null;
+  depth_mm: number | null;
 }
 
 /** Result of folding the finished DXF back up onto the part. A flat that is
