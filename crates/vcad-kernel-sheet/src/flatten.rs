@@ -65,6 +65,9 @@ pub struct MeshView<'a> {
     pub indices: &'a [u32],
 }
 
+/// A slab is a plate when it is at least this many times as long as it is thick.
+const PLATE_LENGTH: f64 = 2.0;
+
 /// Tuning for [`flatten_solid`]. [`Default`] is tuned for kernel-tessellated
 /// millimetre parts.
 #[derive(Debug, Clone)]
@@ -680,7 +683,17 @@ fn flatten_solid_checked(
     // A flat plate is one pair of faces that holds the whole part between them.
     // Settled first, because a narrow one, about as wide as it is thick, has
     // side walls that pair up as well as its faces do. An extruded L is such a
-    // slab too, as thick as the L is wide, but it has thinner walls.
+    // slab too, as thick as the L is wide, but it has thinner walls. A cube is
+    // a block, not a plate.
+    let farthest = |from: Point3, n: Vec3| {
+        let across = |v: &Point3| {
+            let d = v - from;
+            (d - d.dot(n) * n).norm()
+        };
+        let far = verts.iter().map(|v| (across(v), *v));
+        far.max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or((0.0, from))
+    };
     let plate = pairs.iter().position(|p| {
         let n = clusters[p.outer].n;
         let along = verts.iter().map(|v| (v - Point3::origin()).dot(n));
@@ -688,7 +701,9 @@ fn flatten_solid_checked(
             (lo.min(x), hi.max(x))
         });
         let held = clusters[p.outer].area * p.sep;
+        let length = farthest(farthest(verts[0], n).1, n).0;
         p.sep <= thickness + within(thickness)
+            && length >= PLATE_LENGTH * p.sep
             && hi - lo <= p.sep + opts.plane_offset_tol * 2.0
             && (held - volume).abs() <= opts.volume_tol_frac * volume
     });

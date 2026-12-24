@@ -797,5 +797,7 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part} is not in\n{text}");
         }
+        let cube = r#"[root [cube 30.0 30.0 30.0] "3003-O"]"#;
+        assert!(export(cube, &FlatOptions::default()).is_err());
     }
 }
