@@ -159,7 +159,7 @@ pub(super) fn legalize(
         {
             // Only act when one of the holes is a via we placed; a
             // pad-vs-pad conflict is the placement's, not ours.
-            let Some(idx) = new_via_at_holes(v, vias) else {
+            let Some(idx) = new_via_at_holes(v, vias, &candidate) else {
                 continue;
             };
             // A plane stitch is an independent pad→plane connection:
@@ -740,18 +740,36 @@ fn new_copper_bbox(traces: &[RoutedTrace], vias: &[RoutedVia]) -> (Vec2, Vec2) {
 }
 
 /// If either hole of a `HoleToHole` violation is a via the router placed,
-/// return that via's net. The violation's position is the midpoint between the
-/// two hole centers, so membership is tested against both actual hole centers
-/// via the message-independent geometry: a new via whose center is within its
-/// pad diameter of the reported midpoint and whose hole pair distance matches.
-fn new_via_at_holes(v: &DrcViolation, vias: &[RoutedVia]) -> Option<usize> {
-    // The midpoint sits between the two holes; each hole center is within
-    // (center distance)/2 of it. Center distance = actual + r_a + r_b, and all
-    // router drills are sub-millimeter, so a generous radius bound suffices.
+/// return that via's index. The violation's position is the exact midpoint of
+/// the two hole centers, so a router via is one of the pair only if some hole
+/// on the candidate board (a via, or a drilled pad) sits at its mirror image
+/// through that midpoint. Proximity alone is not membership: a conflict
+/// between two holes that predate routing (escape microvias against fanout
+/// vias inside a BGA field) used to be pinned on whichever router via lay
+/// within ~2 mm, demoting unrelated nets fail-closed — on kore DDR D1 every
+/// via-bearing route was stripped this way.
+fn new_via_at_holes(v: &DrcViolation, vias: &[RoutedVia], board: &Pcb) -> Option<usize> {
+    const MIRROR_EPS: f64 = 1e-6;
     let reach = (v.actual.abs() + 2.0).max(2.0);
+    let hole_at = |p: Vec2| {
+        board.vias.iter().any(|h| d2(h.position, p) <= MIRROR_EPS)
+            || board.footprints.iter().any(|f| {
+                f.pads.iter().any(|pad| {
+                    pad.drill.is_some()
+                        && d2(crate::geometry::pad_world_position(f, pad), p) <= MIRROR_EPS
+                })
+            })
+    };
     vias.iter()
         .enumerate()
         .filter(|(_, via)| d2(via.position, v.position).sqrt() <= reach)
+        .filter(|(_, via)| {
+            let mirror = Vec2::new(
+                2.0 * v.position.x - via.position.x,
+                2.0 * v.position.y - via.position.y,
+            );
+            hole_at(mirror)
+        })
         .min_by(|a, b| d2(a.1.position, v.position).total_cmp(&d2(b.1.position, v.position)))
         .map(|(i, _)| i)
 }
@@ -1033,6 +1051,32 @@ pub(crate) mod tests {
         assert_eq!(report.demoted.len(), 1);
         assert_eq!(report.demoted[0].0, "A");
         assert!(vias.is_empty() && traces.is_empty());
+    }
+
+    /// A pre-existing hole conflict (two fixed vias) is the placement's, not
+    /// the router's: a router via that merely passes near it must not be
+    /// blamed and its net demoted.
+    #[test]
+    fn preexisting_hole_conflict_does_not_demote_nearby_route() {
+        let mut pcb = board();
+        for (x, net) in [(10.0, "B"), (10.3, "C")] {
+            pcb.vias.push(Via {
+                via_type: None,
+                position: Vec2::new(x, 10.0),
+                diameter: 0.6,
+                drill: 0.3,
+                start_layer: PcbLayer::FCu,
+                end_layer: PcbLayer::BCu,
+                net: net.into(),
+                source: Some(CopperSource::Manual),
+            });
+        }
+        // Net A's route and via sit 1 mm away: legal on their own.
+        let mut traces = vec![rtrace((11.3, 10.0), (20.0, 10.0), "A", PcbLayer::FCu)];
+        let mut vias = vec![rvia(11.3, 10.0, "A")];
+        let report = legalize(&pcb, &mut traces, &mut vias, &[], false, false);
+        assert!(report.demoted.is_empty(), "demoted {:?}", report.demoted);
+        assert_eq!(vias.len(), 1);
     }
 
     /// A board with two pads on net A and a trace running between them, plus a
