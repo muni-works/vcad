@@ -175,6 +175,43 @@ pub(crate) fn trust_hole_chords(cutting_a: HoleChordSpans, cutting_b: HoleChordS
     HOLE_CHORDS.with(|h| *h.borrow_mut() = [cutting_a, cutting_b]);
 }
 
+thread_local! {
+    /// Whether [`split_face_by_curve`] refused a cut that runs through a
+    /// hole's bounding circle but past the hole itself.
+    static REFUSED_BESIDE_HOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The number of faces a solid may be split into while such cuts are
+    /// carried out instead, `None` while they are refused.
+    static CUT_BESIDE_HOLES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether that number was exceeded.
+    static TOO_MANY_FACES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a cut was refused for running close beside a hole since the last
+/// call.
+pub(crate) fn take_refused_beside_hole() -> bool {
+    REFUSED_BESIDE_HOLE.with(|refused| refused.replace(false))
+}
+
+/// Runs `f` with cuts close beside a hole carried out. `None` if they split a
+/// solid into more than `most_faces` faces.
+pub(crate) fn carrying_out_cuts_beside_holes<T>(
+    most_faces: usize,
+    f: impl FnOnce() -> T,
+) -> Option<T> {
+    let before = CUT_BESIDE_HOLES.with(|cut| cut.replace(Some(most_faces)));
+    TOO_MANY_FACES.with(|many| many.set(false));
+    let out = f();
+    CUT_BESIDE_HOLES.with(|cut| cut.set(before));
+    (!TOO_MANY_FACES.with(|many| many.replace(false))).then_some(out)
+}
+
+/// Whether splitting may go on with a solid of this many faces.
+pub(crate) fn may_split_on(faces: usize) -> bool {
+    let over = CUT_BESIDE_HOLES.with(|cut| cut.get().is_some_and(|most| faces > most));
+    TOO_MANY_FACES.with(|many| many.set(many.get() | over));
+    !over
+}
+
 /// Select whose faces the splits that follow belong to: operand A
 /// (`true`) or operand B — and which of that operand's planar surfaces
 /// (by surface index) share their plane with a face of the other operand.
@@ -922,7 +959,9 @@ pub fn split_face_by_curve(
                 };
                 d = d.min((c - (w[0] + t * ab)).norm());
             }
-            if d < r + 1e-6 {
+            let beside = d < r + 1e-6 && !path_meets_hole(&path, &verts);
+            REFUSED_BESIDE_HOLE.with(|refused| refused.set(refused.get() | beside));
+            if d < r + 1e-6 && !(beside && CUT_BESIDE_HOLES.with(|cut| cut.get().is_some())) {
                 split_dbg!("sfbc: cut meets a hole it may not cross (d {d:.4} r {r:.4})");
                 return SplitResult {
                     sub_faces: vec![face_id],
@@ -994,7 +1033,18 @@ pub fn split_face_by_curve(
             } else if point_in_polygon_2d(cx, cy, &poly2) {
                 face2
             } else {
-                face1 // conservative: keep the hole somewhere
+                // The centre of a bent hole can lie outside both pieces; its
+                // corners tell then.
+                let is_in = |poly: &[(f64, f64)], p: &Point3| {
+                    let (x, y) = project(p);
+                    point_in_polygon_2d(x, y, poly)
+                };
+                if verts.iter().any(|p| is_in(&poly2, p)) && !verts.iter().any(|p| is_in(&poly1, p))
+                {
+                    face2
+                } else {
+                    face1 // conservative: keep the hole somewhere
+                }
             };
             brep.topology.faces[target].inner_loops.push(inner);
             brep.topology.loops[inner].face = Some(target);
@@ -1022,6 +1072,36 @@ pub fn split_face_by_curve(
     SplitResult {
         sub_faces: vec![face1, face2],
     }
+}
+
+/// Whether a cut path touches a hole of the face it runs across, both in the
+/// face's plane.
+///
+/// Measured on the hole's own outline. Its bounding circle is no stand-in: the
+/// circle round a long or slanted footprint reaches far past it, and a cut
+/// refused there leaves the face whole, without a message.
+fn path_meets_hole(path: &[Point3], hole: &[Point3]) -> bool {
+    const TOUCH: f64 = 1e-6;
+    let n = hole.len();
+    let mean = |of: fn(&Point3) -> f64| hole.iter().map(of).sum::<f64>() / n as f64;
+    let c = Point3::new(mean(|v| v.x), mean(|v| v.y), mean(|v| v.z));
+    let r = hole.iter().map(|v| (*v - c).norm()).fold(0.0f64, f64::max);
+    if path
+        .windows(2)
+        .all(|w| point_to_segment_dist(&c, &w[0], &w[1]) >= r + TOUCH)
+    {
+        return false;
+    }
+    // A round rim keeps the circle: its chords lie inside the true edge.
+    let round = n >= 16 && hole.iter().all(|v| r - (*v - c).norm() < 1e-3 * r);
+    if n < 3 || round {
+        return true;
+    }
+    (0..n).any(|i| {
+        let (a, b) = (hole[i], hole[(i + 1) % n]);
+        path.windows(2)
+            .any(|w| crate::pipeline::segments_touch(w[0], w[1], a, b, TOUCH))
+    })
 }
 
 /// Find which edge of a polygon a point lies closest to.

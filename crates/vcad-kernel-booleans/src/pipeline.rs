@@ -585,7 +585,7 @@ fn flat_wall_segments(
 }
 
 /// Whether `p`..`q` and `r`..`s`, in a common plane, come within `tol`.
-fn segments_touch(p: Point3, q: Point3, r: Point3, s: Point3, tol: f64) -> bool {
+pub(crate) fn segments_touch(p: Point3, q: Point3, r: Point3, s: Point3, tol: f64) -> bool {
     let (u, v, w) = (q - p, s - r, p - r);
     let (a, b, c, d, e) = (u.dot(u), u.dot(v), v.dot(v), u.dot(w), v.dot(w));
     let det = a * c - b * b;
@@ -1391,6 +1391,10 @@ fn apply_splits_to_solid(
             && split::is_cylindrical_face(solid, face_id)
         {
             merge_collinear_line_splits(split_list)
+        } else if solid.topology.faces.contains_key(face_id)
+            && split::is_conical_face(solid, face_id)
+        {
+            crate::cone_section::join_around(solid, face_id, split_list)
         } else {
             split_list
         };
@@ -1417,6 +1421,9 @@ fn apply_splits_to_solid(
                 .map(|(c, en, ex)| (c, en, ex, false))
                 .collect();
         while let Some((curve, entry, exit, retried)) = queue.pop_front() {
+            if !split::may_split_on(solid.topology.faces.len()) {
+                return;
+            }
             // Set when a cylindrical sub-face saw this generator cut end
             // inside it (see `cyl_band::line_cover`).
             let mut partial_generator = false;
@@ -1777,6 +1784,9 @@ fn apply_splits_to_solid(
                             segs.len()
                         );
                         let mut split_applied = false;
+                        // This piece ends along the curve already: both ends
+                        // of the cut are corners of its outline.
+                        let mut ends_there = false;
                         for seg in &segs {
                             let entry = evaluate_curve(curve, seg.t_start);
                             let exit = evaluate_curve(curve, seg.t_end);
@@ -1806,6 +1816,13 @@ fn apply_splits_to_solid(
                                 split_applied = true;
                                 break;
                             }
+                            ends_there |= [entry, exit].iter().all(|end| {
+                                let outline = solid.topology.faces[cur].outer_loop;
+                                solid.topology.loop_half_edges(outline).any(|he| {
+                                    let v = solid.topology.half_edges[he].origin;
+                                    (solid.topology.vertices[v].point - *end).norm() < 1e-6
+                                })
+                            });
                         }
                         if !split_applied {
                             // Sub-resolution fallback: a curve crossing a
@@ -1817,7 +1834,9 @@ fn apply_splits_to_solid(
                             // Cut the chord between them; over a
                             // sub-sample span its deviation from the true
                             // curve is far below merge tolerance.
-                            if let ssi::IntersectionCurve::Sampled(pts) = curve {
+                            if let (ssi::IntersectionCurve::Sampled(pts), false) =
+                                (curve, ends_there)
+                            {
                                 if let Some(r) =
                                     split::split_thin_face_at_curve_vertices(solid, cur, pts)
                                 {
@@ -2503,8 +2522,23 @@ pub(crate) fn brep_boolean(
                 // flat face would be cut along nothing.
                 let conic = matches!(single_curve, ssi::IntersectionCurve::Sampled(_))
                     && (split::is_conical_face(&a, face_a) || split::is_conical_face(&b, face_b));
-                if conic && clip_to(&segs_a, &segs_b).is_empty() {
-                    continue;
+                if conic {
+                    let shared = clip_to(&segs_a, &segs_b);
+                    let grazes = |s: &BRepSolid, f: FaceId| {
+                        let ssi::IntersectionCurve::Sampled(points) = single_curve else {
+                            return false;
+                        };
+                        split::is_conical_face(s, f)
+                            && shared.iter().all(|&(from, to)| {
+                                let ends = [from, to].map(|t| evaluate_curve(single_curve, t));
+                                crate::cone_section::runs_along_rim(
+                                    s, f, points, &ends[0], &ends[1],
+                                )
+                            })
+                    };
+                    if shared.is_empty() || grazes(&a, face_a) || grazes(&b, face_b) {
+                        continue;
+                    }
                 }
                 let line_curve = matches!(single_curve, ssi::IntersectionCurve::Line(_));
                 // A wall that merely ENDS on this face's plane (flush

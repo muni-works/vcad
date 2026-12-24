@@ -31,7 +31,10 @@ pub mod probe;
 pub mod query;
 mod render_bake;
 
-pub use clearance::{mesh_clearance, mesh_surface_distance, ClearanceResult, MeshInsideTester};
+pub use clearance::{
+    mesh_clearance, mesh_surface_deviation, mesh_surface_distance, ClearanceResult,
+    MeshInsideTester,
+};
 pub use creased_normals::{
     apply_creased_normals, apply_default_creased_normals, DEFAULT_CREASE_ANGLE_RAD,
 };

@@ -19,6 +19,11 @@ use crate::ssi::IntersectionCurve;
 const SAG: f64 = 1e-3;
 /// Points closer than this (mm) are one point.
 const SAME: f64 = 1e-6;
+/// A section that leaves a cone's rim by no more than this (mm) runs along it:
+/// drawings give their corners to four or five decimals.
+const GRAZE: f64 = 2e-4;
+/// Trimmed ends this close (mm) to a point of the section are that point.
+const SNAP: f64 = 1e-5;
 /// A sample this close (mm) to a corner makes way for it.
 const CROWDED: f64 = 1e-4;
 
@@ -239,6 +244,168 @@ pub(crate) fn section(
     Some(IntersectionCurve::Sampled(
         points.into_iter().map(|p| p.1).collect(),
     ))
+}
+
+/// The stretch of a section between two points on it, both snapped to its own
+/// vertices where they are one.
+fn stretch(points: &[Point3], entry: &Point3, exit: &Point3) -> Vec<Point3> {
+    let place = |p: &Point3| {
+        let mut best = (f64::MAX, 0.0);
+        for (i, w) in points.windows(2).enumerate() {
+            let side = w[1] - w[0];
+            let f = ((*p - w[0]).dot(side) / side.norm_squared().max(1e-30)).clamp(0.0, 1.0);
+            let off = (*p - (w[0] + f * side)).norm();
+            if off < best.0 {
+                best = (off, i as f64 + f);
+            }
+        }
+        best.1
+    };
+    let snap = |p: &Point3| {
+        points
+            .iter()
+            .find(|q| (**q - *p).norm() < SNAP)
+            .copied()
+            .unwrap_or(*p)
+    };
+    let (from, to) = (place(entry), place(exit));
+    let (first, last) = (snap(entry), snap(exit));
+    let mut out = vec![first];
+    out.extend(
+        points
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                let i = *i as f64;
+                i > from && i < to && (**p - first).norm() > SNAP && (**p - last).norm() > SNAP
+            })
+            .map(|(_, p)| *p),
+    );
+    out.push(last);
+    out
+}
+
+/// Whether a section stays on one of the rims of a conical face between the
+/// two points: the flat face ends at the rim, give or take the last decimal of
+/// the drawing, and cuts nothing.
+pub(crate) fn runs_along_rim(
+    solid: &BRepSolid,
+    face: FaceId,
+    points: &[Point3],
+    entry: &Point3,
+    exit: &Point3,
+) -> bool {
+    let Some(cone) = surface_of::<ConeSurface>(solid, face) else {
+        return false;
+    };
+    let height = |p: &Point3| (*p - cone.apex).dot(cone.axis.into_inner());
+    let (lo, hi) = edges_of(solid, face)
+        .iter()
+        .map(|(p, _)| height(p))
+        .fold((f64::MAX, f64::MIN), |(l, h), x| (l.min(x), h.max(x)));
+    let part = stretch(points, entry, exit);
+    [lo, hi]
+        .iter()
+        .any(|rim| part.iter().all(|p| (height(p) - rim).abs() < GRAZE))
+}
+
+/// One cut for the sections that go around a conical face together.
+///
+/// The walls of a many-sided hole each cut the cone along their own section,
+/// and only as far as the wall reaches. Cut one by one, every section would run
+/// on over the whole cone and split it into a grid that grows with the square
+/// of the number of walls. Laid end to end the stretches form one closed line.
+/// Where the walls leave the cone in between, that line runs just past the
+/// rim they left through, where it cuts nothing.
+pub(crate) fn join_around(
+    solid: &BRepSolid,
+    face: FaceId,
+    cuts: Vec<(IntersectionCurve, Point3, Point3)>,
+) -> Vec<(IntersectionCurve, Point3, Point3)> {
+    let is_part = |cut: &(IntersectionCurve, Point3, Point3)| {
+        matches!(cut.0, IntersectionCurve::Sampled(_)) && (cut.1 - cut.2).norm() > SNAP
+    };
+    if cuts.iter().filter(|c| is_part(c)).count() < 3 {
+        return cuts;
+    }
+    let Some(cone) = surface_of::<ConeSurface>(solid, face) else {
+        return cuts;
+    };
+    let Some(line) = around(
+        &cone,
+        &edges_of(solid, face),
+        cuts.iter().filter(|c| is_part(c)),
+    ) else {
+        return cuts;
+    };
+    let start = line[0];
+    std::iter::once((IntersectionCurve::Sampled(line), start, start))
+        .chain(cuts.iter().filter(|c| !is_part(c)).cloned())
+        .collect()
+}
+
+/// The closed line [`join_around`] cuts along, `None` unless the stretches
+/// follow each other once around the cone.
+fn around<'a>(
+    cone: &ConeSurface,
+    edges: &[(Point3, Point3)],
+    cuts: impl Iterator<Item = &'a (IntersectionCurve, Point3, Point3)>,
+) -> Option<Vec<Point3>> {
+    let axis = cone.axis.into_inner();
+    let (x, y) = (cone.ref_dir.into_inner(), cone.y_dir());
+    let height = |p: &Point3| (*p - cone.apex).dot(axis);
+    let turn = |p: &Point3| {
+        let v = *p - cone.apex;
+        v.dot(y).atan2(v.dot(x)).rem_euclid(2.0 * PI)
+    };
+    let (lo, hi) = edges
+        .iter()
+        .map(|(p, _)| height(p))
+        .fold((f64::MAX, f64::MIN), |(l, h), z| (l.min(z), h.max(z)));
+    let mut parts: Vec<(f64, Vec<Point3>)> = cuts
+        .filter_map(|(curve, entry, exit)| match curve {
+            IntersectionCurve::Sampled(points) => {
+                let mut part = stretch(points, entry, exit);
+                if (turn(&part[1]) - turn(&part[0])).rem_euclid(2.0 * PI) > PI {
+                    part.reverse();
+                }
+                let grazes = [lo, hi]
+                    .iter()
+                    .any(|rim| part.iter().all(|p| (height(p) - rim).abs() < GRAZE));
+                (!grazes).then(|| (turn(&part[0]), part))
+            }
+            _ => None,
+        })
+        .collect();
+    parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut line: Vec<Point3> = Vec::new();
+    let mut covered = 0.0;
+    for (i, (from, part)) in parts.iter().enumerate() {
+        let (next_from, next) = &parts[(i + 1) % parts.len()];
+        let (end, start) = (part[part.len() - 1], next[0]);
+        let own = (turn(&end) - from).rem_euclid(2.0 * PI);
+        line.extend(&part[..part.len() - 1]);
+        covered += own;
+        if (start - end).norm() < SNAP {
+            continue;
+        }
+        let past = 0.05 * (hi - lo);
+        let (_, beyond) = [(lo, (lo - past).max(0.5 * lo)), (hi, hi + past)]
+            .into_iter()
+            .find(|(rim, _)| [end, start].iter().all(|p| (height(p) - rim).abs() < GRAZE))?;
+        let gap = (next_from - turn(&end)).rem_euclid(2.0 * PI);
+        covered += gap;
+        line.push(end);
+        let steps = (gap / 0.5).ceil() as usize + 1;
+        line.extend((1..steps).map(|k| {
+            let u = turn(&end) + gap * k as f64 / steps as f64;
+            let out = cone.half_angle.tan() * (u.cos() * x + u.sin() * y);
+            cone.apex + beyond * (axis + out)
+        }));
+    }
+    line.push(line[0]);
+    // More than one turn: stretches that lie over each other.
+    ((covered - 2.0 * PI).abs() < 1e-3).then_some(line)
 }
 
 /// Angles between `from` and `to` that keep every chord within [`SAG`] of the

@@ -3232,8 +3232,15 @@ fn union_tree(operands: &[Solid], mut budget: BatchBudget) -> Option<Solid> {
 /// as well: a tool that just touches another can make the one-go cut lose a
 /// face. If the tools cut one at a time leave such a gap too, there is no
 /// result to trust, and the part fails with [`EvalError::OpenCut`].
+///
+/// Closed tools can fuse into one that isn't. Cut with it, the part usually has
+/// a gap as well and is refused later. If it is closed, it can have the wrong
+/// shape, and nothing after this would notice. So it has to be the same solid as
+/// the part cut tool by tool, or it fails with [`EvalError::Unsettled`].
 fn cut_chain(base: Solid, tools: &[Solid]) -> Result<Solid, EvalError> {
     let mut batched_gap = None;
+
+    let mut unconfirmed = None;
 
     if let Some(merged) = union_all(tools, batch_budget()) {
         let batched = base.difference(&merged);
@@ -3242,7 +3249,12 @@ fn cut_chain(base: Solid, tools: &[Solid]) -> Result<Solid, EvalError> {
             // its gap from there, not from this cut.
             batched_gap = batched.wide_crack().filter(|_| base.wide_crack().is_none());
             if batched_gap.is_none() {
-                return Ok(batched);
+                let opened_by_joining =
+                    || merged.open_edges() > 0 && tools.iter().all(|t| t.open_edges() == 0);
+                if !opened_by_joining() || !batched.is_closed() {
+                    return Ok(batched);
+                }
+                unconfirmed = Some(batched);
             }
         }
     }
@@ -3250,6 +3262,13 @@ fn cut_chain(base: Solid, tools: &[Solid]) -> Result<Solid, EvalError> {
     let mut acc = base;
     for t in tools {
         acc = acc.difference(t);
+    }
+    if let Some(batched) = unconfirmed {
+        return if batched.same_shape(&acc) {
+            Ok(batched)
+        } else {
+            Err(EvalError::Unsettled)
+        };
     }
     // Only a batched cut that had a gap calls for this check: what the plain
     // chain makes of other parts is unchanged.
@@ -3371,15 +3390,17 @@ fn union_all(tools: &[Solid], mut budget: BatchBudget) -> Option<Solid> {
 /// "`difference` fell back to the mesh boolean" with no way to find which
 /// difference in a 30-node pipe it was.
 ///
-/// A cut that is proven missing is no loss to go on with but an error.
+/// A cut that is proven missing is no loss to go on with but an error, and so
+/// are two different results with nothing to settle between them.
 fn attribute_losses(node_id: NodeId, result: &mut Option<Solid>) -> Result<(), EvalError> {
     let Some(solid) = result else { return Ok(()) };
     solid.attribute_to(node_id.to_string());
-    if solid
-        .wrong_geometry_events()
-        .any(|e| e.kind == LossKind::LostCut)
-    {
-        return Err(EvalError::LostCut);
+    for event in solid.wrong_geometry_events() {
+        match event.kind {
+            LossKind::LostCut => return Err(EvalError::LostCut),
+            LossKind::Unsettled => return Err(EvalError::Unsettled),
+            _ => {}
+        }
     }
     Ok(())
 }

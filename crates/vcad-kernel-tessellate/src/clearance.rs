@@ -132,6 +132,32 @@ pub fn mesh_surface_distance(a: &TriangleMesh, b: &TriangleMesh) -> Option<Clear
     })
 }
 
+/// How far the surfaces of `a` and `b` lie apart where they lie apart the
+/// most: the larger of the two one-way distances, from the corners, the edge
+/// middles and the centre of every triangle to the other mesh. `None` when
+/// either mesh has no triangles.
+///
+/// A piece missing from one mesh, or too much on it, always has corners on one
+/// of the two. The distance is unsigned: a surface doubled back onto itself
+/// has none, but it does have a volume.
+pub fn mesh_surface_deviation(a: &TriangleMesh, b: &TriangleMesh) -> Option<f64> {
+    let bvh_a = TriBvh::build(a)?;
+    let bvh_b = TriBvh::build(b)?;
+    let one_way = |from: &TriBvh, to: &TriBvh| {
+        let mut most = 0.0f64;
+        for &[p, q, r] in &from.tris {
+            let mid = |p, q| scale(add(p, q), 0.5);
+            let centre = scale(add(add(p, q), r), 1.0 / 3.0);
+            for point in [p, q, r, mid(p, q), mid(q, r), mid(r, p), centre] {
+                most = most.max(to.dist_sq_beyond(point, most));
+            }
+        }
+        most
+    };
+    let most = one_way(&bvh_a, &bvh_b).max(one_way(&bvh_b, &bvh_a));
+    Some(most.sqrt())
+}
+
 /// Inside/outside tests for many points against one closed mesh, sharing a
 /// single BVH build (the same hardened parity vote [`mesh_clearance`] uses).
 pub struct MeshInsideTester {
@@ -218,6 +244,43 @@ impl TriBvh {
             tris: sorted,
             nodes,
         })
+    }
+}
+
+impl TriBvh {
+    /// Squared distance from `p` to the nearest triangle. Any value up to
+    /// `enough` may come back where the distance is no more than that.
+    fn dist_sq_beyond(&self, p: [f64; 3], enough: f64) -> f64 {
+        let mut best = f64::INFINITY;
+        let mut stack = vec![0u32];
+        while let Some(at) = stack.pop() {
+            let node = &self.nodes[at as usize];
+            if aabb_dist_sq(p, p, node.min, node.max) >= best {
+                continue;
+            }
+            if node.is_leaf() {
+                let from = node.start as usize;
+                for t in &self.tris[from..from + node.count as usize] {
+                    let near = closest_point_on_triangle(p, t[0], t[1], t[2]);
+                    best = best.min(dist_sq(p, near));
+                }
+                if best <= enough {
+                    return best;
+                }
+                continue;
+            }
+            let gap = |child: u32| {
+                let c = &self.nodes[child as usize];
+                aabb_dist_sq(p, p, c.min, c.max)
+            };
+            let (near, far) = if gap(node.left) <= gap(node.right) {
+                (node.left, node.right)
+            } else {
+                (node.right, node.left)
+            };
+            stack.extend([far, near]);
+        }
+        best
     }
 }
 
@@ -968,6 +1031,25 @@ mod tests {
             mesh.indices.extend([q[0], q[1], q[2], q[0], q[2], q[3]]);
         }
         mesh
+    }
+
+    #[test]
+    fn deviation_sees_what_the_volume_does_not() {
+        let mut a = box_mesh([0.0; 3], [100.0, 100.0, 10.0]);
+        let mut b = box_mesh([0.0; 3], [100.0, 100.0, 10.0]);
+        assert!(mesh_surface_deviation(&a, &b).unwrap() < 1e-9);
+        // A small block on top, 0.4 mm taller on b: under 0.001 % of the volume.
+        for (mesh, up) in [(&mut a, 0.0), (&mut b, 0.4)] {
+            let block = box_mesh([50.0, 20.0, 10.0], [52.0, 20.6, 12.0 + up]);
+            let at = (mesh.vertices.len() / 3) as u32;
+            mesh.vertices.extend(&block.vertices);
+            mesh.indices.extend(block.indices.iter().map(|i| i + at));
+        }
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            let apart = mesh_surface_deviation(a, b).unwrap();
+            assert!((apart - 0.4).abs() < 1e-5, "{apart}");
+        }
+        assert_eq!(mesh_surface_deviation(&a, &TriangleMesh::new()), None);
     }
 
     #[test]

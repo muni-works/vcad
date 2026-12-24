@@ -263,6 +263,15 @@ pub enum EvalError {
     )]
     LostCut,
 
+    /// Two ways of cutting beside a hole gave two different solids. Fail
+    /// closed: either one could be wrong.
+    #[error(
+        "join or cut failed: two ways of making it gave different parts, and it \
+         can't be told which one is right; move the tool a little where it \
+         passes close beside a hole or another tool, or draw it another way"
+    )]
+    Unsettled,
+
     /// Sketch profile construction failed.
     #[error("sketch error: {0}")]
     Sketch(vcad_kernel_sketch::SketchError),

@@ -2631,6 +2631,33 @@ impl Solid {
         }
     }
 
+    /// Number of open edges in this solid's surface, before the repair
+    /// [`Solid::to_mesh`] does. 0 for a closed one.
+    pub fn open_edges(&self) -> usize {
+        let open = |mesh: &TriangleMesh| vcad_kernel_booleans::mesh_report(mesh).open_edges;
+        match &self.repr {
+            SolidRepr::BRep(brep) => {
+                let segments = resolve_segments(self.segments);
+                open(&tessellate_brep(brep.as_ref(), segments))
+            }
+            SolidRepr::Mesh(mesh) => open(mesh),
+            SolidRepr::Empty => 0,
+        }
+    }
+
+    /// Whether the mesh this solid is exported as is closed.
+    pub fn is_closed(&self) -> bool {
+        let mesh = self.to_mesh(self.segments);
+        !mesh.indices.is_empty() && vcad_kernel_booleans::mesh_report(&mesh).open_edges == 0
+    }
+
+    /// Whether `other` is the same solid made another way: both closed, volumes
+    /// within 0.01 %, and surfaces nowhere more than 0.05 mm apart.
+    pub fn same_shape(&self, other: &Solid) -> bool {
+        let (a, b) = (self.to_mesh(self.segments), other.to_mesh(other.segments));
+        vcad_kernel_booleans::same_shape(&a, &b)
+    }
+
     /// Every representation loss in this solid's construction history,
     /// oldest first.
     ///

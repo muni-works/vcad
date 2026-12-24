@@ -2,7 +2,7 @@
 
 use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_primitives::BRepSolid;
-use vcad_kernel_tessellate::{tessellate_brep, TriangleMesh};
+use vcad_kernel_tessellate::{mesh_surface_deviation, tessellate_brep, TriangleMesh};
 
 use crate::bbox;
 use crate::pipeline::{brep_boolean, non_overlapping_boolean};
@@ -26,6 +26,9 @@ pub enum BooleanError {
     /// The exact cut and the mesh cut both came back without the cut: the
     /// target untouched, or nothing left of it, although the two overlap.
     LostCut,
+    /// Two ways of cutting beside a hole gave two different closed solids, and
+    /// nothing settled which one is right (see `recut_beside_holes`).
+    Unsettled,
 }
 
 impl std::fmt::Display for BooleanError {
@@ -39,6 +42,11 @@ impl std::fmt::Display for BooleanError {
                 f,
                 "the tool overlaps the part, but neither the exact nor the mesh cut removed it"
             ),
+            BooleanError::Unsettled => write!(
+                f,
+                "cutting beside a hole gave two different solids, and the mesh boolean \
+                 did not settle which one is right"
+            ),
         }
     }
 }
@@ -47,7 +55,9 @@ impl std::error::Error for BooleanError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             BooleanError::Ssi(e) => Some(e),
-            BooleanError::InvalidResult(_) | BooleanError::LostCut => None,
+            BooleanError::InvalidResult(_) | BooleanError::LostCut | BooleanError::Unsettled => {
+                None
+            }
         }
     }
 }
@@ -381,6 +391,141 @@ pub fn boolean_op_reported(
     })
 }
 
+/// How far two makings of one solid may differ, as a fraction of the volume.
+const SAME_VOLUME: f64 = 1e-4;
+/// How far apart their surfaces may lie, in millimetres. A volume alone can hide
+/// a small deep spot, or metal missing here and too much there.
+const SAME_SURFACE: f64 = 0.05;
+
+/// The volume of `mesh` if it is closed.
+fn closed_volume(mesh: &TriangleMesh) -> Option<f64> {
+    let report = crate::mesh_report(mesh);
+    (report.open_edges == 0).then_some(report.signed_volume)
+}
+
+/// Whether two meshes are the same solid made in two ways: both closed, volumes
+/// within 0.01 %, and surfaces nowhere more than 0.05 mm apart.
+pub fn same_shape(a: &TriangleMesh, b: &TriangleMesh) -> bool {
+    let (Some(volume), Some(other)) = (closed_volume(a), closed_volume(b)) else {
+        return false;
+    };
+    (volume - other).abs() <= SAME_VOLUME * other.abs()
+        && mesh_surface_deviation(a, b).is_some_and(|apart| apart <= SAME_SURFACE)
+}
+
+/// What [`recut_beside_holes`] found out about the first result.
+enum Recut {
+    /// It stands.
+    Keep,
+    /// The result with the refused cuts carried out is the right one.
+    Take(BooleanResult, TriangleMesh),
+    /// It is wrong and there is no other analytic one: the mesh boolean.
+    Mesh(BooleanResult),
+}
+
+/// The boolean again with the cuts carried out that were refused for running
+/// close beside a hole.
+///
+/// A refused cut leaves its face whole, and the result can close all the same,
+/// a piece short. Carried out, it can go wrong elsewhere. A first result that is
+/// open stays as it is, for the checks after this one. A closed one stands if
+/// the second closes too and is the same solid. Otherwise the mesh boolean of
+/// the same operands decides. A result matches it if their volumes agree within
+/// [`SAME_VOLUME`] and their surfaces nowhere lie further apart than
+/// [`SAME_SURFACE`].
+///
+/// - Both close: the one that matches is right; if both do, the one closer in
+///   volume.
+/// - The second stays open: the first stands if it matches. If not, the mesh
+///   boolean is the result.
+///
+/// Two results of which neither matches, a mesh boolean that fails or stays
+/// open, and work past the limits below are [`BooleanError::Unsettled`].
+///
+/// The limits count work, not time, so that a busy machine gives the same
+/// answer as an idle one.
+fn recut_beside_holes(
+    solid_a: &BRepSolid,
+    solid_b: &BRepSolid,
+    op: BooleanOp,
+    segments: u32,
+    quadrics: &QuadricCtx,
+    result_mesh: &TriangleMesh,
+) -> Result<Recut, BooleanError> {
+    /// Triangles of both operands the mesh boolean may take on.
+    const MOST_TRIANGLES: usize = 20_000;
+    let Some(first) = closed_volume(result_mesh) else {
+        return Ok(Recut::Keep);
+    };
+    // Test hook: no drawing is known that runs into a limit, or where the
+    // second try alone stays open and the first is wrong.
+    let forced = std::env::var("VCAD_FORCE_UNSETTLED").unwrap_or_default();
+    let faces = solid_a.topology.faces.len() + solid_b.topology.faces.len();
+    let most_faces = if forced == "faces" {
+        0
+    } else {
+        1000 + 4 * faces
+    };
+    let mut unsound = false;
+    let again = crate::split::carrying_out_cuts_beside_holes(most_faces, || {
+        brep_boolean(solid_a, solid_b, op, segments, &mut unsound)
+    });
+    let Some(again) = again else {
+        return Err(BooleanError::Unsettled);
+    };
+    let again = again.ok().filter(|_| !unsound).and_then(|again| {
+        let mesh = again.to_mesh(segments);
+        closed_volume(&mesh)
+            .filter(|_| forced != "open")
+            .map(|volume| (again, mesh, volume))
+    });
+    if let Some((_, again_mesh, second)) = &again {
+        if (second - first).abs() <= 1e-6 * first.abs()
+            && mesh_surface_deviation(result_mesh, again_mesh).is_some_and(|d| d <= SAME_SURFACE)
+        {
+            return Ok(Recut::Keep);
+        }
+    }
+    let [mesh_a, mesh_b] = [solid_a, solid_b].map(|solid| {
+        let mut mesh = tessellate_brep(solid, segments);
+        crate::mesh::remove_interior_membranes(&mut mesh);
+        mesh
+    });
+    let triangles = (mesh_a.indices.len() + mesh_b.indices.len()) / 3;
+    if forced == "mesh" || triangles > MOST_TRIANGLES {
+        return Err(BooleanError::Unsettled);
+    }
+    let referee = closed_mesh_fallback(&mesh_a, &mesh_b, op, quadrics, segments)
+        .map_err(|_| BooleanError::Unsettled)?;
+    let referee_mesh = referee.to_mesh(segments);
+    let volume = closed_volume(&referee_mesh).ok_or(BooleanError::Unsettled)?;
+    // How far off in volume, if it matches.
+    let matches = |mesh: &TriangleMesh, own: f64| {
+        let off = (own - volume).abs();
+        let apart = mesh_surface_deviation(mesh, &referee_mesh).unwrap_or(f64::INFINITY);
+        if std::env::var_os("VCAD_BOOLEAN_WARN").is_some() {
+            eprintln!(
+                "vcad boolean: {op:?} beside a hole: {own:.3} mm³ against the mesh boolean's \
+                 {volume:.3}, surfaces up to {apart:.4} mm apart"
+            );
+        }
+        (off <= SAME_VOLUME * volume.abs() && apart <= SAME_SURFACE).then_some(off)
+    };
+    let first = matches(result_mesh, first);
+    let Some((again, again_mesh, second)) = again else {
+        return Ok(match first {
+            Some(_) => Recut::Keep,
+            None => Recut::Mesh(referee),
+        });
+    };
+    match (first, matches(&again_mesh, second)) {
+        (None, None) => Err(BooleanError::Unsettled),
+        (Some(first), Some(second)) if second < first => Ok(Recut::Take(again, again_mesh)),
+        (None, Some(_)) => Ok(Recut::Take(again, again_mesh)),
+        (Some(_), _) => Ok(Recut::Keep),
+    }
+}
+
 fn boolean_op_reported_untimed(
     solid_a: &BRepSolid,
     solid_b: &BRepSolid,
@@ -448,8 +593,20 @@ fn boolean_op_reported_untimed(
     // can only detect from the inside: a spherical face cut by intersecting
     // circles, which the cap splitter cannot partition.
     let mut sphere_unrepresentable = false;
-    let result = brep_boolean(solid_a, solid_b, op, segments, &mut sphere_unrepresentable)?;
-    let result_mesh = result.to_mesh(segments);
+    crate::split::take_refused_beside_hole();
+    let mut result = brep_boolean(solid_a, solid_b, op, segments, &mut sphere_unrepresentable)?;
+    let mut result_mesh = result.to_mesh(segments);
+    if crate::split::take_refused_beside_hole() && !sphere_unrepresentable {
+        match recut_beside_holes(solid_a, solid_b, op, segments, &quadrics, &result_mesh)? {
+            Recut::Keep => {}
+            Recut::Take(again, again_mesh) => (result, result_mesh) = (again, again_mesh),
+            Recut::Mesh(result) => {
+                let report = BooleanReport::degraded(op, DegradeReason::VolumeDisagreement)
+                    .with_result(&result);
+                return Ok((result, report));
+            }
+        }
+    }
 
     // Sound unconditionally: a bounded solid always has positive volume.
     let inverted = validate_boolean_result(&result_mesh).is_err();

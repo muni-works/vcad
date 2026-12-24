@@ -98,6 +98,10 @@ pub enum LossKind {
     /// ([`BooleanError::LostCut`]). The target came back unchanged; document
     /// evaluation refuses such a part.
     LostCut,
+    /// Two different closed solids came out, and nothing settled which one is
+    /// right ([`BooleanError::Unsettled`]). Document evaluation refuses such a
+    /// part.
+    Unsettled,
     /// An operand was already mesh-only, so the two meshes were
     /// concatenated. For `Union` that is crude; for `Difference` and
     /// `Intersection` the result is *geometrically wrong* — the operation
@@ -121,6 +125,7 @@ impl LossKind {
             LossKind::BooleanFailedMeshMerge(_) => "boolean-failed-mesh-merge",
             LossKind::BooleanFailedNoOp(_) => "boolean-failed-no-op",
             LossKind::LostCut => "lost-cut",
+            LossKind::Unsettled => "unsettled",
             LossKind::MeshOperandConcat => "mesh-operand-concat",
             LossKind::MeshSource => "mesh-source",
             LossKind::BooleanMissedCut => "boolean-missed-cut",
@@ -145,6 +150,7 @@ impl LossKind {
             self,
             LossKind::BooleanFailedNoOp(_)
                 | LossKind::LostCut
+                | LossKind::Unsettled
                 | LossKind::MeshOperandConcat
                 | LossKind::BooleanFailedMeshMerge(_)
                 | LossKind::BooleanMissedCut
@@ -168,6 +174,7 @@ impl std::fmt::Display for LossKind {
                  leaving the target unchanged ({e})"
             ),
             LossKind::LostCut => write!(f, "the cut is missing: {}", BooleanError::LostCut),
+            LossKind::Unsettled => write!(f, "{}", BooleanError::Unsettled),
             LossKind::MeshOperandConcat => write!(
                 f,
                 "an operand was mesh-only, so the meshes were concatenated \
@@ -220,8 +227,10 @@ impl std::fmt::Display for DegradeEvent {
 /// Build a `LossKind` for a failed boolean, distinguishing the union path
 /// (mesh merge) from the difference/intersection path (silent no-op).
 pub(crate) fn failed_boolean_kind(op_is_union: bool, err: &BooleanError) -> LossKind {
-    if *err == BooleanError::LostCut {
-        return LossKind::LostCut;
+    match err {
+        BooleanError::LostCut => return LossKind::LostCut,
+        BooleanError::Unsettled => return LossKind::Unsettled,
+        _ => {}
     }
     let msg = err.to_string();
     if op_is_union {
