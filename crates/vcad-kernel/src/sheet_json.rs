@@ -1024,7 +1024,7 @@ fn build_model(chain: &[ChainOp], table: &BendTable) -> Result<SheetMetalModel, 
             }
             ChainOp::Cut { panel_id, shape } => {
                 cut_panel(&mut model, *panel_id, &shape.into())
-                    .map_err(|e| format!("cut #{} in panel {panel_id}: {e}", i + 1))?;
+                    .map_err(|e| format!("cut #{}: {e}", i + 1))?;
             }
             ChainOp::BendRelief { width, depth } => {
                 relief = Some((*width, *depth));

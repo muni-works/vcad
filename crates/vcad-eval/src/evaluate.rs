@@ -2298,7 +2298,7 @@ fn build_sheet_model(
             let parent_op = &nodes.get(parent).ok_or(EvalError::MissingNode(*parent))?.op;
             let mut model = build_sheet_model(parent_op, nodes)?;
             cut_panel(&mut model, *panel_id, &to_cut_shape(shape))
-                .map_err(|e| sm(format!("cut in panel {panel_id}: {e}")))?;
+                .map_err(|e| sm(e.to_string()))?;
             Ok(model)
         }
 

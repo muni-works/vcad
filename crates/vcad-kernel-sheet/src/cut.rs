@@ -110,8 +110,8 @@ impl std::fmt::Display for CutError {
             ),
             Self::ReachesBend { panel, bend } => write!(
                 f,
-                "the cut in panel {panel} reaches into bend {bend}: keep it clear of the bend, or \
-                 leave a cut-out in the base outline beside it"
+                "the cut in panel {panel} reaches into bend {bend}: keep it clear of the bend. \
+                 For a narrower fold, shape the outline of the base"
             ),
             Self::Pieces { panel, count: 0 } => {
                 write!(f, "the cut leaves nothing of panel {panel}")
