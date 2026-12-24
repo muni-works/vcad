@@ -5,9 +5,9 @@
 //! compared with the part ([`vcad_kernel_sheet::fold_check`]), and there is no
 //! result when it doesn't give the part.
 
-use crate::sheet_json::{checked_dxf, checked_dxf_of_model, folded_triangles};
+use crate::sheet_json::{checked_dxf, checked_dxf_of_model, folded_triangles, FoldCheckDto};
 use crate::Solid;
-use vcad_kernel_math::Point3;
+use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_sheet::{
     bend_table::BendTable, dxf_facts, flatten_solid, BendRow, DrawingPose, DxfFacts, FlatPattern,
     FlattenOptions, MeshView, SheetMetalModel, FOLD_CHECK_TOL_MM,
@@ -60,6 +60,9 @@ pub struct SheetExport {
     /// Name of the shop the part names and how near to a bend it allows a hole
     /// (mm).
     pub shop_hole_limit: Option<(String, f64)>,
+    /// Holes and grooves in the sheet's edge: where they open, in the part.
+    /// They are not in the DXF.
+    pub edge_holes: Vec<[f64; 3]>,
     /// What was noticed while reading a solid.
     pub warnings: Vec<String>,
 }
@@ -78,7 +81,7 @@ fn size(part: &[[Point3; 3]]) -> [f64; 3] {
 
 fn finish(
     dxf: String,
-    fold_off: f64,
+    check: FoldCheckDto,
     flat: &FlatPattern,
     model: &SheetMetalModel,
     part: &[[Point3; 3]],
@@ -112,35 +115,46 @@ fn finish(
             })
             .collect(),
         seen_from: [normal.x + 0.0, normal.y + 0.0, normal.z + 0.0],
-        fold_off,
+        fold_off: check.max_off_mm,
         fold_limit: FOLD_CHECK_TOL_MM,
         folded_size: size(part),
         shop_hole_limit: None,
+        edge_holes: check.edge_holes,
         warnings: Vec::new(),
     })
 }
 
-/// Flat pattern of a part drawn as sheet metal.
-pub fn export_sheet_model(mut model: SheetMetalModel) -> Result<SheetExport, String> {
+/// Flat pattern of a part drawn as sheet metal. `side` is for plates without
+/// bends, see [`SheetMetalModel::draw_plate_from`].
+pub fn export_sheet_model(
+    mut model: SheetMetalModel,
+    side: Option<Vec3>,
+) -> Result<SheetExport, String> {
     vcad_kernel_sheet::unfold(&mut model).map_err(|e| format!("unfold: {e:?}"))?;
+    if side.is_some() {
+        model.draw_plate_from(side)?;
+    }
     let flat = FlatPattern::from_model(&model);
     let (dxf, check) = checked_dxf_of_model(&model, &flat)?;
     let part = folded_triangles(&model)?;
-    finish(dxf, check.max_off_mm, &flat, &model, &part)
+    finish(dxf, check, &flat, &model, &part)
 }
 
 /// Flat pattern of an ordinary solid. `k_factor` holds for every bend; without
-/// it the built-in table is used, and the rows say so.
+/// it the built-in table is used, and the rows say so. `side` is for plates
+/// without bends.
 pub fn export_sheet_solid(
     solid: &Solid,
     material: &str,
     k_factor: Option<f64>,
+    side: Option<Vec3>,
 ) -> Result<SheetExport, String> {
     let mesh = solid.to_mesh(SEGMENTS);
     let positions: Vec<f64> = mesh.vertices.iter().map(|&x| x.into()).collect();
     let options = FlattenOptions {
         material: material.into(),
         manual_k: k_factor,
+        draw_from: side,
         ..Default::default()
     };
     let view = MeshView {
@@ -167,7 +181,7 @@ pub fn export_sheet_solid(
         y: root.y_dir,
     };
     let (dxf, check) = checked_dxf(&flat, pose, &part, true)?;
-    let mut out = finish(dxf, check.max_off_mm, &flat, &sheet.model, &part)?;
+    let mut out = finish(dxf, check, &flat, &sheet.model, &part)?;
     out.warnings = sheet.warnings;
     Ok(out)
 }

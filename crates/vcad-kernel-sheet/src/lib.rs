@@ -43,6 +43,7 @@ pub mod materials;
 pub mod model;
 pub mod nested_check;
 pub mod nesting;
+pub mod plate_side;
 pub mod poly2d;
 pub mod receipt;
 pub mod relief;
@@ -67,7 +68,8 @@ pub use flatten::{
     flatten_solid, BendReport, FlattenError, FlattenOptions, MeshView, PanelReport, RecoveredSheet,
 };
 pub use fold_check::{
-    check_dxf_folds_onto_part, check_dxf_folds_onto_solid, BendRow, DrawingPose, FOLD_CHECK_TOL_MM,
+    check_dxf_folds_onto_part, check_dxf_folds_onto_solid, BendRow, DrawingPose, SolidCheck,
+    FOLD_CHECK_TOL_MM,
 };
 pub use font::{text_to_polylines, text_width, FontError};
 pub use hem::{add_hem, HemKind, HemParams};

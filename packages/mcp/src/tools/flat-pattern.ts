@@ -49,7 +49,7 @@ interface FlatPatternGroup {
   thickness_mm: number;
   flat: { bbox: number[]; area_mm2: number; width_mm: number; height_mm: number };
   panels: SheetMetalFromSolid["panels"];
-  /** Face the DXF and the bend directions are seen from; null without bends. */
+  /** Face the DXF and the bend directions are seen from. A flat plate is drawn from its +Z side. */
   drawn_from: SheetMetalFromSolid["flatPattern"]["drawn_from"];
   bend_table: Array<{
     bend: number;

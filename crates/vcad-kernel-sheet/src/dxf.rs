@@ -186,10 +186,17 @@ fn write_bend_line(s: &mut String, a: Point2, b: Point2, direction: BendDirectio
 
 /// The face statement: a DXF `999` comment, ahead of the first section.
 fn write_face_comment(s: &mut String, flat: &FlatPattern) {
+    let n = flat.drawn_from.normal;
     if flat.creases.is_empty() {
+        let _ = writeln!(
+            s,
+            "999\nvcad flat pattern drawn from the side facing ({:.4}, {:.4}, {:.4}) in the part.",
+            n.x + 0.0,
+            n.y + 0.0,
+            n.z + 0.0
+        );
         return;
     }
-    let n = flat.drawn_from.normal;
     let _ = writeln!(
         s,
         "999\nvcad flat pattern drawn from the side of panel {} facing ({:.4}, {:.4}, {:.4}) in the part. BEND_UP: flange folds toward you as drawn. BEND_DOWN: away from you.",

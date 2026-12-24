@@ -456,10 +456,15 @@ impl<const N: usize> Near<N> {
     }
 
     fn to(&self, p: V3) -> f64 {
+        self.to_those(p, |_| true)
+    }
+
+    /// Distance to the nearest item that `counts`.
+    fn to_those(&self, p: V3, counts: impl Fn(usize) -> bool) -> f64 {
         let last = self.last.get();
         let mut best = match self.items.get(last) {
-            Some(item) => (self.distance)(p, *item),
-            None => return f64::INFINITY,
+            Some(item) if counts(last) => (self.distance)(p, *item),
+            _ => f64::INFINITY,
         };
         for (i, (item, (lo, hi))) in self.items.iter().zip(&self.boxes).enumerate() {
             if best < CLOSE_ENOUGH {
@@ -468,7 +473,7 @@ impl<const N: usize> Near<N> {
             let gap = (0..3)
                 .map(|k| (lo[k] - p[k]).max(p[k] - hi[k]).max(0.0))
                 .fold(0.0, f64::max);
-            if gap < best {
+            if gap < best && counts(i) {
                 let d = (self.distance)(p, *item);
                 if d < best {
                     best = d;
@@ -517,8 +522,17 @@ fn edge_points(triangles: &[[V3; 3]]) -> Vec<V3> {
         .collect()
 }
 
-/// Middle and normal of every facet big enough to matter.
-fn facets(triangles: &[[V3; 3]]) -> Vec<(V3, V3)> {
+#[derive(Clone, Copy)]
+struct Facet {
+    corners: [V3; 3],
+    middle: V3,
+    normal: V3,
+    /// How far the normal may be off, with corners a small step out (radians).
+    doubt: f64,
+}
+
+/// Every facet big enough to matter.
+fn facets(triangles: &[[V3; 3]]) -> Vec<Facet> {
     let sized = |t: &[V3; 3]| {
         let sides = [sub3(t[1], t[0]), sub3(t[2], t[1]), sub3(t[0], t[2])];
         let normal = cross3(sides[0], sides[1]);
@@ -529,9 +543,138 @@ fn facets(triangles: &[[V3; 3]]) -> Vec<(V3, V3)> {
             return None;
         }
         let middle = [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
-        Some((middle, normal.map(|x| x / double_area)))
+        Some(Facet {
+            corners: *t,
+            middle,
+            normal: normal.map(|x| x / double_area),
+            doubt: SMALL_STEP * longest.sqrt() / double_area,
+        })
     };
     triangles.iter().filter_map(sized).collect()
+}
+
+/// How far a facet and the one on the sheet's other face may be from parallel
+/// (radians): in a bend their facets need not line up.
+const OPPOSITE: f64 = 0.45;
+
+/// How many places of a kind are listed in an error.
+const LISTED: usize = 12;
+
+fn corner_key(p: V3) -> [i64; 3] {
+    p.map(|x| (x * 1e3).round() as i64)
+}
+
+/// Middle of the box around some points.
+fn centre(points: &[V3]) -> V3 {
+    [0, 1, 2].map(|k| {
+        let lo = points.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min);
+        let hi = points
+            .iter()
+            .map(|p| p[k])
+            .fold(f64::NEG_INFINITY, f64::max);
+        0.5 * (lo + hi) + 0.0
+    })
+}
+
+/// Facets that hang together by their corners.
+fn patches(facets: &[Facet]) -> Vec<Vec<Facet>> {
+    let mut at: std::collections::BTreeMap<[i64; 3], Vec<usize>> = Default::default();
+    for (i, f) in facets.iter().enumerate() {
+        for p in f.corners {
+            at.entry(corner_key(p)).or_default().push(i);
+        }
+    }
+    let mut seen = vec![false; facets.len()];
+    let mut all = Vec::new();
+    for first in 0..facets.len() {
+        if std::mem::replace(&mut seen[first], true) {
+            continue;
+        }
+        let mut patch = vec![first];
+        let mut next = 0;
+        while let Some(&i) = patch.get(next) {
+            next += 1;
+            for p in facets[i].corners {
+                for &j in &at[&corner_key(p)] {
+                    if !std::mem::replace(&mut seen[j], true) {
+                        patch.push(j);
+                    }
+                }
+            }
+        }
+        all.push(patch.into_iter().map(|i| facets[i]).collect());
+    }
+    all
+}
+
+/// What is wrong with facets that are neither a face of the sheet nor a wall
+/// cut straight through it: holes that stop short, with the metal left behind
+/// them, and slopes.
+fn not_through(wrong: &[Vec<Facet>], triangles: &[[V3; 3]]) -> String {
+    let (mut short, mut sloped) = (Vec::new(), Vec::new());
+    for patch in wrong {
+        let corners: Vec<V3> = patch.iter().flat_map(|f| f.corners).collect();
+        let [x, y, z] = centre(&corners);
+        let place = format!("({x:.2}, {y:.2}, {z:.2})");
+        let floor = patch[0];
+        let level = patch.iter().all(|f| dot3(f.normal, floor.normal) > 0.999);
+        match metal_behind(&floor, triangles).filter(|_| level) {
+            Some(left) => short.push(format!("{left:.2} mm left at {place}")),
+            None => sloped.push(place),
+        }
+    }
+    let list = |places: &[String]| {
+        let more = places.len().saturating_sub(LISTED);
+        let text = places[..places.len() - more].join(", ");
+        match more {
+            0 => text,
+            _ => format!("{text} and {more} more"),
+        }
+    };
+    let mut said = Vec::new();
+    if !short.is_empty() {
+        said.push(format!(
+            "{} hole(s) or pocket(s) don't go through: {}",
+            short.len(),
+            list(&short)
+        ));
+    }
+    if !sloped.is_empty() {
+        said.push(format!(
+            "{} countersink(s), chamfer(s) or other sloped cut(s): {}",
+            sloped.len(),
+            list(&sloped)
+        ));
+    }
+    format!(
+        "{}. A flat pattern only has cuts straight through the sheet",
+        said.join("; ")
+    )
+}
+
+/// How much metal is behind a facet, if it ends in a face parallel to it (mm).
+fn metal_behind(f: &Facet, triangles: &[[V3; 3]]) -> Option<f64> {
+    let mut nearest: Option<(f64, bool)> = None;
+    for [a, b, c] in triangles {
+        let n = cross3(sub3(*b, *a), sub3(*c, *a));
+        let size = dot3(n, n).sqrt();
+        let facing = dot3(n, f.normal);
+        if size < 1e-9 || facing.abs() < 1e-6 * size {
+            continue;
+        }
+        let depth = -dot3(sub3(*a, f.middle), n) / facing;
+        if depth < 1e-4 || nearest.is_some_and(|(d, _)| d <= depth) {
+            continue;
+        }
+        let hit = along3(f.middle, f.normal, -depth);
+        let inside = [(a, b), (b, c), (c, a)]
+            .iter()
+            .all(|(p, q)| dot3(cross3(sub3(**q, **p), sub3(hit, **p)), n) >= -1e-9 * size);
+        if inside {
+            nearest = Some((depth, facing < -0.999 * size));
+        }
+    }
+    nearest.and_then(|(depth, parallel)| parallel.then_some(depth))
 }
 
 /// How far the part's own facets cut the corner in each bend (mm), measured on
@@ -614,12 +757,23 @@ pub fn check_dxf_folds_onto_part(
     part: &[[Point3; 3]],
     tolerance: f64,
 ) -> Result<f64, String> {
-    check(dxf, bends, thickness, pose, part, tolerance, false)
+    check(dxf, bends, thickness, pose, part, tolerance, false).map(|c| c.off)
+}
+
+/// What [`check_dxf_folds_onto_solid`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolidCheck {
+    /// Largest distance between the folded DXF and the part (mm).
+    pub off: f64,
+    /// Holes and grooves in the sheet's edge, between its two faces: the middle
+    /// of each opening. They don't change what is cut, so they are not in the DXF.
+    pub edge_holes: Vec<[f64; 3]>,
 }
 
 /// [`check_dxf_folds_onto_part`] for a closed solid that anyone may have cut
 /// into. Every facet must also be a face of the sheet or a cut straight through
-/// it, so a countersink, chamfer or pocket is never left out without a word.
+/// it, so a countersink, chamfer or pocket is never left out without a word. Only holes
+/// in the sheet's edge are let through, and they are named.
 pub fn check_dxf_folds_onto_solid(
     dxf: &str,
     bends: &[BendRow],
@@ -627,7 +781,7 @@ pub fn check_dxf_folds_onto_solid(
     pose: DrawingPose,
     part: &[[Point3; 3]],
     tolerance: f64,
-) -> Result<f64, String> {
+) -> Result<SolidCheck, String> {
     check(dxf, bends, thickness, pose, part, tolerance, true)
 }
 
@@ -639,7 +793,7 @@ fn check(
     part: &[[Point3; 3]],
     tolerance: f64,
     solid: bool,
-) -> Result<f64, String> {
+) -> Result<SolidCheck, String> {
     let drawing = read_dxf(dxf)?;
     if drawing.bends.len() != bends.len() {
         return Err(format!(
@@ -716,18 +870,32 @@ fn check(
     } else {
         Vec::new()
     };
+    let normals: Vec<V3> = triangles
+        .iter()
+        .map(|t| {
+            let n = cross3(sub3(t[1], t[0]), sub3(t[2], t[0]));
+            let size = dot3(n, n).sqrt().max(1e-12);
+            n.map(|x| x / size)
+        })
+        .collect();
     let surface = Near::new(triangles.clone(), triangle_distance);
 
     // Every facet of a sheet is a face, with the other face one thickness
     // behind it, or the wall of a cut. These are not faces: middle, and how
     // far off.
-    let not_faces: Vec<(V3, f64)> = facets
+    let judged: Vec<(Facet, f64)> = facets
         .into_iter()
-        .map(|(middle, n)| {
-            let behind = |side: f64| surface.to(along3(middle, n, side * thickness));
-            (middle, behind(-1.0).min(behind(1.0)))
+        .map(|f| {
+            // The other face looks the other way. Without that, a round hole
+            // in the edge has facets that seem to be faces: one thickness
+            // away there is a face, only not parallel to them.
+            let most = -(OPPOSITE + f.doubt).min(FRAC_PI_2).cos();
+            let opposite = |i: usize| dot3(normals[i], f.normal) < most;
+            let behind = |side: f64| {
+                surface.to_those(along3(f.middle, f.normal, side * thickness), opposite)
+            };
+            (f, behind(-1.0).min(behind(1.0)))
         })
-        .filter(|&(_, off)| off > tolerance)
         .collect();
 
     // Any region may be the one that stays put. It is one whose own corners
@@ -744,7 +912,7 @@ fn check(
         .collect();
     let nearest = lying.iter().copied().fold(f64::INFINITY, f64::min);
 
-    let mut best: Option<(f64, String)> = None;
+    let mut best: Option<(f64, String, Vec<V3>)> = None;
     for base in (0..flats.len()).filter(|&b| lying[b] <= nearest + tolerance) {
         let folded = fold_up(&flats, &holes, &sides, &folds, base, thickness)?;
         let allowed = facet_depths(&folded, &folds, thickness, &onto, &triangles);
@@ -786,7 +954,44 @@ fn check(
             }
         }
         let edges = Near::new(edges, |p, [a, b]| segment_distance(p, a, b));
+        let walls = Near::new(walls, triangle_distance);
+        let mut most = 0.0f64;
+        let (mut odd, mut faces) = (Vec::new(), Vec::new());
+        for (f, off) in &judged {
+            let wall = walls.to(f.middle) - coarsest;
+            if *off > tolerance {
+                let d = (off - 2.0 * coarsest).min(wall);
+                if d > tolerance {
+                    odd.push(*f);
+                    continue;
+                }
+                most = most.max(d);
+            }
+            // A web as wide as the sheet is thick has walls that look like
+            // faces.
+            if wall > tolerance {
+                faces.push(f.corners);
+            }
+        }
+        let faces = Near::new(faces, triangle_distance);
+        let (mut edge_holes, mut drilled) = (Vec::new(), std::collections::BTreeSet::new());
+        let mut wrong: Vec<Vec<Facet>> = Vec::new();
+        for patch in patches(&odd) {
+            let corners = || patch.iter().flat_map(|f| f.corners);
+            let mouth: Vec<V3> = corners()
+                .filter(|p| walls.to(*p) - coarsest <= tolerance)
+                .collect();
+            if mouth.is_empty() || corners().any(|p| faces.to(p) <= tolerance) {
+                wrong.push(patch);
+            } else {
+                edge_holes.push(centre(&mouth));
+                drilled.extend(corners().map(corner_key));
+            }
+        }
         for c in &corners {
+            if drilled.contains(&corner_key(*c)) {
+                continue;
+            }
             let d = edges.to(*c);
             if d > worst.0 {
                 worst = (
@@ -798,30 +1003,25 @@ fn check(
                 );
             }
         }
-        let walls = Near::new(walls, triangle_distance);
-        for (c, off) in &not_faces {
-            let d = (off - 2.0 * coarsest).min(walls.to(*c) - coarsest);
-            if d > worst.0 {
-                worst = (
-                    d,
-                    format!(
-                        "the part at ({:.2}, {:.2}, {:.2}) is {d:.2} mm from being a face of the \
-                         sheet or a straight cut: a countersink, chamfer or pocket is not in a \
-                         flat pattern",
-                        c[0], c[1], c[2]
-                    ),
-                );
-            }
+        if !wrong.is_empty() {
+            // Said first: whatever else is off follows from it. Always over
+            // the limit.
+            worst = (
+                worst.0.max(2.0 * tolerance),
+                not_through(&wrong, &triangles),
+            );
+        } else if most > worst.0 {
+            worst.0 = most;
         }
         if best.as_ref().is_none_or(|b| worst.0 < b.0) {
-            best = Some(worst);
+            best = Some((worst.0, worst.1, edge_holes));
         }
     }
-    let (off, why) = best.ok_or("nothing to compare")?;
+    let (off, why, edge_holes) = best.ok_or("nothing to compare")?;
     if off > tolerance {
         return Err(format!("{why} (limit {tolerance:.2} mm)"));
     }
-    Ok(off)
+    Ok(SolidCheck { off, edge_holes })
 }
 
 /// A corner of the flat, where its two faces end up in the drawing's space,

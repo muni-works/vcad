@@ -18,6 +18,8 @@ pub struct FlatOptions {
     pub k_factor: Option<f64>,
     /// Smallest distance from a hole's edge to a bend (mm).
     pub hole_to_bend: Option<f64>,
+    /// Side a flat plate is drawn from: x, y or z with its sign.
+    pub from: Option<String>,
 }
 
 impl FlatOptions {
@@ -27,12 +29,25 @@ impl FlatOptions {
             ("--part", self.part.is_some()),
             ("--k-factor", self.k_factor.is_some()),
             ("--hole-to-bend", self.hole_to_bend.is_some()),
+            ("--from", self.from.is_some()),
         ];
         if let Some((flag, _)) = given.iter().find(|g| g.1) {
             bail!("{flag} is for flat patterns (.dxf), not for .{ext}");
         }
         Ok(())
     }
+}
+
+fn side(name: &str) -> Result<[f64; 3]> {
+    Ok(match name {
+        "+x" | "x" => [1.0, 0.0, 0.0],
+        "-x" => [-1.0, 0.0, 0.0],
+        "+y" | "y" => [0.0, 1.0, 0.0],
+        "-y" => [0.0, -1.0, 0.0],
+        "+z" | "z" => [0.0, 0.0, 1.0],
+        "-z" => [0.0, 0.0, -1.0],
+        _ => bail!("--from {name} is not one of +x, -x, +y, -y, +z, -z"),
+    })
 }
 
 fn pick(parts: Vec<FlatPart>, wanted: Option<&str>) -> Result<FlatPart> {
@@ -173,10 +188,31 @@ fn report(name: &str, dxf: &str, out: &SheetExport, given: Option<f64>) -> Strin
         out.fold_off,
         out.fold_limit
     );
+    let [nx, ny, nz] = out.seen_from;
+    let _ = writeln!(
+        s,
+        "drawn from   the side facing ({nx:.2}, {ny:.2}, {nz:.2}) in the part{}",
+        if out.bends.is_empty() {
+            ""
+        } else {
+            ". up: folds toward you as drawn, down: away from you"
+        }
+    );
     if out.bends.is_empty() {
         s.push_str("bends        none\n");
     } else {
         bend_table(&mut s, out, limit.as_ref());
+    }
+    if !out.edge_holes.is_empty() {
+        let _ = writeln!(
+            s,
+            "\nin the edge  {} hole(s) or groove(s), not in the DXF, to be made after cutting. Middle of each \
+             opening in the part:",
+            out.edge_holes.len()
+        );
+        for [x, y, z] in &out.edge_holes {
+            let _ = writeln!(s, "  ({x:.2}, {y:.2}, {z:.2})");
+        }
     }
     if out.facts.holes.is_empty() {
         s.push_str("\nholes        none\n");
@@ -224,12 +260,6 @@ fn report(name: &str, dxf: &str, out: &SheetExport, given: Option<f64>) -> Strin
 }
 
 fn bend_table(s: &mut String, out: &SheetExport, limit: Option<&BendLimit>) {
-    let [nx, ny, nz] = out.seen_from;
-    let _ = writeln!(
-        s,
-        "drawn from   the side facing ({nx:.2}, {ny:.2}, {nz:.2}) in the part. up: folds toward \
-         you as drawn, down: away from you"
-    );
     s.push_str(
         "\nbend  direction  angle   inside radius  K-factor  allowance  middle of the bend in the DXF\n",
     );
@@ -289,9 +319,10 @@ pub fn export_dxf(doc: &vcad_ir::Document, output: &Path, options: &FlatOptions)
     };
     positive("--k-factor", options.k_factor, 1.0)?;
     positive("--hole-to-bend", options.hole_to_bend, 1000.0)?;
+    let from = options.from.as_deref().map(side).transpose()?;
     let parts = flat_parts(doc).map_err(anyhow::Error::msg)?;
     let part = pick(parts, options.part.as_deref())?;
-    let out = flat_pattern(doc, &part, options.k_factor)
+    let out = flat_pattern(doc, &part, options.k_factor, from)
         .map_err(|why| anyhow::anyhow!("no flat pattern for '{}': {why}", part.name))?;
     let file = output.file_name().unwrap_or_default().to_string_lossy();
     let mut text = report(&part.name, &file, &out, options.hole_to_bend);
@@ -335,7 +366,7 @@ mod tests {
 
     fn only(source: &str, k_factor: Option<f64>) -> SheetExport {
         let doc = doc(source);
-        flat_pattern(&doc, &flat_parts(&doc).unwrap()[0], k_factor).unwrap()
+        flat_pattern(&doc, &flat_parts(&doc).unwrap()[0], k_factor, None).unwrap()
     }
 
     /// Outside size and volume of the STEP file `vcad export` writes.
@@ -612,5 +643,159 @@ mod tests {
         assert_eq!(ask("6061-T6", 3.0, 7.5), [""; 0]);
         assert_eq!(ask("5052-H32", 4.0, 6.0), [""; 0]);
         assert_eq!(ask("steel-mild", 2.0, 2.0), [""; 0]);
+    }
+
+    #[test]
+    fn a_plate_is_drawn_from_its_upper_side_or_the_one_asked_for() {
+        // Three holes that tell every turned or mirrored drawing apart.
+        let solid = r#"[let hole [fn [x y] [translate x y -5.0 [cylinder 2.0 20.0]]]]
+            [root PLACE [difference [union [hole 10.0 10.0] [union [hole 90.0 10.0] [hole 10.0 45.0]]]
+              [cube 100.0 60.0 4.0]] "steel"]"#;
+        let sheet = r#"[root PLACE [pipe [sheet-base-flange-rect 100.0 60.0 4.0 "steel-mild"]
+            [sheet-hole 0 10.0 10.0 4.0] [sheet-hole 0 90.0 10.0 4.0] [sheet-hole 0 10.0 45.0 4.0]]
+            "steel"]"#;
+        let place = |source: &str, by: &str| match by {
+            "" => source.replace("PLACE ", ""),
+            by => source.replace("PLACE ", &format!("[{by} ")).replacen(
+                "] \"steel\"]",
+                "]] \"steel\"]",
+                1,
+            ),
+        };
+        let look = |source: &str, from: Option<&str>| {
+            let options = FlatOptions {
+                from: from.map(Into::into),
+                ..Default::default()
+            };
+            let doc = doc(source);
+            let side = options.from.as_deref().map(side).transpose().unwrap();
+            let out = flat_pattern(&doc, &flat_parts(&doc).unwrap()[0], None, side).unwrap();
+            let mut at: Vec<_> = out
+                .facts
+                .holes
+                .iter()
+                .map(|h| h.at.map(|x| x.round() as i32))
+                .collect();
+            at.sort();
+            let (dxf, text) = export(source, &options).unwrap();
+            let said = out.seen_from.map(|x| format!("{x:.4}")).join(", ");
+            assert!(dxf.contains(&format!("drawn from the side facing ({said}) in the part.")));
+            assert!(text.contains("drawn from   the side facing"));
+            (out.seen_from.map(|x| x.round() as i32), at)
+        };
+        for source in [solid, sheet] {
+            let up = ([0, 0, 1], vec![[10, 10], [10, 45], [90, 10]]);
+            assert_eq!(look(&place(source, ""), None), up);
+            assert_eq!(look(&place(source, ""), Some("+z")), up);
+            // From below, X stays and Y turns over.
+            let down = ([0, 0, -1], vec![[10, -45], [10, -10], [90, -10]]);
+            assert_eq!(look(&place(source, ""), Some("-z")), down);
+        }
+        // Turned over in the part, it is again seen from +Z.
+        let over = ([0, 0, 1], vec![[10, -45], [10, -10], [90, -10]]);
+        assert_eq!(look(&place(solid, "rotate 180.0 0.0 0.0"), None), over);
+        // Upright: part (x, y, z) is now (x, -z, y), and from +Y the drawing's
+        // Y is the part's -Z.
+        let upright = place(solid, "rotate 90.0 0.0 0.0");
+        assert_eq!(
+            look(&upright, None),
+            ([0, 1, 0], vec![[10, -45], [10, -10], [90, -10]])
+        );
+        assert_eq!(
+            look(&upright, Some("-y")),
+            ([0, -1, 0], vec![[10, 10], [10, 45], [90, 10]])
+        );
+
+        let from = |f: &str| FlatOptions {
+            from: Some(f.into()),
+            ..Default::default()
+        };
+        let why = export(&place(solid, ""), &from("+x")).unwrap_err();
+        assert!(
+            why.to_string().contains("can't be drawn from (1, 0, 0)"),
+            "{why}"
+        );
+        assert!(export(&place(solid, ""), &from("up")).is_err());
+        assert!(
+            export(L_BENT, &from("+z")).is_err(),
+            "a bent part has its base panel"
+        );
+    }
+
+    /// Plain L drawn as sheet metal.
+    const L_BENT: &str = r#"[let part [pipe [sheet-base-flange-rect 60.0 40.0 2.0 "steel-mild"]
+        [sheet-edge-flange-at 0 1 30.0 90.0 2.0 "up" 0.42]]] [root part "steel-mild"]"#;
+
+    #[test]
+    fn a_hole_that_stops_short_is_named() {
+        let source = r#"[let hole [fn [x l] [translate x 30.0 -1.0 [cylinder 3.0 l]]]]
+            [let csk [translate 50.0 10.0 5.0 [cone 1.0 4.0 3.0]]]
+            [root [difference [union csk [union [hole 40.0 12.0] [union [hole 10.0 6.0] [hole 25.0 4.5]]]]
+              [cube 60.0 50.0 6.0]] "steel"]"#;
+        let why = export(source, &FlatOptions::default())
+            .unwrap_err()
+            .to_string();
+        for part in [
+            "2 hole(s) or pocket(s) don't go through: ",
+            "1.00 mm left at (10.00, ",
+            "2.50 mm left at (25.00, 30.00, 3.50)",
+            "1 countersink(s), chamfer(s) or other sloped cut(s): (50.00, 10.00, ",
+        ] {
+            assert!(why.contains(part), "{part} is not in: {why}");
+        }
+    }
+
+    #[test]
+    fn holes_drilled_into_the_edge_are_named_and_stay_out_of_the_dxf() {
+        let plate = |cut: &str| {
+            format!(
+                r#"[let into [fn [x r] [translate x -1.0 4.0 [rotate -90.0 0.0 0.0 [cylinder r 17.0]]]]]
+                [let tilted [translate 90.0 -1.0 4.0 [rotate -90.0 0.0 10.0 [cylinder 1.65 17.0]]]]
+                [root [difference {cut} [cube 120.0 60.0 8.0]] "7075-T6"]"#
+            )
+        };
+        let ask = |cut: &str| export(&plate(cut), &FlatOptions::default());
+        let (dxf, text) = ask("[union [into 30.0 1.65] tilted]").unwrap();
+        assert!(!dxf.contains("CIRCLE") && dxf.matches("LWPOLYLINE").count() == 1);
+        assert!(
+            text.contains("in the edge  2 hole(s) or groove(s), not in the DXF"),
+            "{text}"
+        );
+        assert!(text.contains("(30.00, 0.00, 4.00)"), "{text}");
+        assert!(text.contains("flat size    120.00 x 60.00") && text.contains("holes        none"));
+        // A groove along the edge doesn't change the outline either.
+        let (_, text) = ask("[translate -5.0 -1.0 3.0 [cube 200.0 3.0 2.0]]").unwrap();
+        assert!(text.contains("in the edge  1 "), "{text}");
+        // Not so: a hole that comes out of a face, a rebate, a cavity.
+        assert!(ask("[translate 0.0 0.0 3.0 [into 30.0 1.65]]").is_err());
+        assert!(ask("[translate -5.0 -1.0 3.0 [cube 200.0 9.0 20.0]]").is_err());
+        assert!(ask("[translate 20.0 20.0 3.0 [cube 20.0 20.0 2.0]]").is_err());
+    }
+
+    #[test]
+    fn a_web_thinner_than_the_plate_is_not_its_thickness() {
+        let source = r#"[let slot [fn [y] [translate 20.0 y -1.0 [cube 80.0 6.0 10.0]]]]
+            [root [difference [union [slot 7.0] [slot 47.0]] [cube 120.0 60.0 8.0]] "7075-T6"]"#;
+        let (dxf, text) = export(source, &FlatOptions::default()).unwrap();
+        assert!(text.contains("thickness    8.000"), "{text}");
+        assert_eq!(dxf.matches("LWPOLYLINE").count(), 3);
+    }
+
+    #[test]
+    fn a_plate_as_narrow_as_it_is_thick_is_still_a_plate() {
+        // A curved strip 5 wide in 4.85 sheet, standing upright.
+        let source = r#"[let at [fn [r a] #[[* r [cos [* a 0.017453292519943295]]] [* r [sin [* a 0.017453292519943295]]]]]]
+            [let outer [map [fn [k] [at 27.4 [* k 5.0]]] [range 0 19]]]
+            [let inner [map [fn [k] [at 22.4 [- 90.0 [* k 5.0]]]] [range 0 19]]]
+            [root [extrude 0.0 4.85 0.0 [sketch 0.0 26.15 0.0 1.0 0.0 0.0 0.0 0.0 1.0
+              #[[polygon [flatten [flatten #[outer inner]]]]]]] "3003-O"]"#;
+        let (_, text) = export(source, &FlatOptions::default()).unwrap();
+        for part in [
+            "thickness    4.850",
+            "flat size    27.40 x 27.40",
+            "facing (0.00, 1.00, 0.00)",
+        ] {
+            assert!(text.contains(part), "{part} is not in\n{text}");
+        }
     }
 }

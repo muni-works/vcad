@@ -4,7 +4,7 @@
   "date": "2026-12-24",
   "category": "feat",
   "title": "vcad export writes flat patterns",
-  "summary": "vcad export part.loon part.dxf writes the checked flat pattern with a list of holes, bends and sizes to check it by. It warns about tight bend radii and holes too close to a bend.",
+  "summary": "vcad export part.loon part.dxf writes the checked flat pattern with a list of holes, bends and sizes to check it by. It says which side is drawn and warns about tight bends and holes near them.",
   "features": [
     "sheet-metal",
     "flat-pattern",

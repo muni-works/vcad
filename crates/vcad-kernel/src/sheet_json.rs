@@ -45,7 +45,7 @@ use vcad_kernel_sheet::{
     sequence::BendStep,
     shop_catalog, BendDirection, BendRow, CutSegment, CutShape, DrawingPose, FlangePosition,
     FlatPattern, NestedPlacement, PlacedPart, ReliefParams, SheetMetalModel, ShopCatalog,
-    ShopProfile, Violation, FOLD_CHECK_TOL_MM,
+    ShopProfile, SolidCheck, Violation, FOLD_CHECK_TOL_MM,
 };
 
 /// One op in a sheet-metal evaluation chain. Tag uses the same wire spelling
@@ -307,7 +307,7 @@ struct FlatPatternDto {
     area_mm2: f64,
     /// `[min_x, min_y, max_x, max_y]`.
     bbox: [f64; 4],
-    /// Which face the flat is drawn from; null for a flat without bends.
+    /// Which face the flat is drawn from.
     drawn_from: Option<DrawnFromDto>,
     /// The finished DXF folded back up and compared with the part.
     fold_check: Option<FoldCheckDto>,
@@ -456,6 +456,9 @@ pub(crate) struct FoldCheckDto {
     pub(crate) max_off_mm: f64,
     /// How far off is still accepted (mm).
     limit_mm: f64,
+    /// Where holes drilled into the sheet's edge open. Not in the DXF.
+    #[serde(skip)]
+    pub(crate) edge_holes: Vec<[f64; 3]>,
 }
 
 const HEM_REFUSED: &str = "hems can't be checked yet, so there is no flat pattern for this part: \
@@ -480,16 +483,21 @@ pub(crate) fn checked_dxf(
             k_factor: c.k_factor,
         })
         .collect();
-    let check = if solid {
-        check_dxf_folds_onto_solid
+    let (t, tol) = (flat.thickness, FOLD_CHECK_TOL_MM);
+    let checked = if solid {
+        check_dxf_folds_onto_solid(&dxf, &rows, t, pose, part, tol)
     } else {
-        check_dxf_folds_onto_part
+        check_dxf_folds_onto_part(&dxf, &rows, t, pose, part, tol).map(|off| SolidCheck {
+            off,
+            edge_holes: Vec::new(),
+        })
     };
-    let off = check(&dxf, &rows, flat.thickness, pose, part, FOLD_CHECK_TOL_MM)
-        .map_err(|why| format!("the flat pattern folded back up is not the part: {why}"))?;
+    let checked =
+        checked.map_err(|why| format!("the flat pattern folded back up is not the part: {why}"))?;
     let check = FoldCheckDto {
-        max_off_mm: off,
+        max_off_mm: checked.off,
         limit_mm: FOLD_CHECK_TOL_MM,
+        edge_holes: checked.edge_holes,
     };
     Ok((dxf, check))
 }
@@ -1334,14 +1342,14 @@ fn flat_pattern_to_dto(flat: FlatPattern, fold_check: FoldCheckDto) -> FlatPatte
         creases,
         area_mm2: flat.area_mm2,
         bbox: [bbox.0 .0, bbox.0 .1, bbox.1 .0, bbox.1 .1],
-        drawn_from: has_bends.then_some(DrawnFromDto {
+        drawn_from: Some(DrawnFromDto {
             panel: flat.drawn_from.panel,
             normal: [
                 flat.drawn_from.normal.x,
                 flat.drawn_from.normal.y,
                 flat.drawn_from.normal.z,
             ],
-            note: DRAWN_FROM_NOTE,
+            note: if has_bends { DRAWN_FROM_NOTE } else { "" },
         }),
         fold_check: Some(fold_check),
     }
@@ -1849,6 +1857,16 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
         y: root.y_dir,
     };
     let (dxf, fold_check) = checked_dxf(&flat, pose, &part, true)?;
+    let edge_holes = (!fold_check.edge_holes.is_empty()).then(|| {
+        let at = |[x, y, z]: &[f64; 3]| format!("({x:.2}, {y:.2}, {z:.2})");
+        let places: Vec<String> = fold_check.edge_holes.iter().map(at).collect();
+        format!(
+            "{} hole(s) or groove(s) in the sheet's edge are not in the DXF and have to be made \
+             after cutting: {}",
+            places.len(),
+            places.join(", ")
+        )
+    });
     let shop = match req.shop_profile.as_deref() {
         Some(id) if !id.is_empty() => shop_catalog(id)
             .map_err(|e| e.to_string())?
@@ -1875,7 +1893,12 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
         recovered_volume_mm3: recovered.recovered_volume,
         panels: recovered.panels.clone(),
         bends: recovered.bends.clone(),
-        warnings: recovered.warnings.clone(),
+        warnings: recovered
+            .warnings
+            .iter()
+            .cloned()
+            .chain(edge_holes)
+            .collect(),
         cost: req.quantity.map(|q| {
             let rates = req.rates.clone().unwrap_or_else(CostRates::generic);
             estimate_cost(&recovered.model, &flat_for_cost, q.max(1), &rates)

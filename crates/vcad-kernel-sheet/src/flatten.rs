@@ -19,8 +19,9 @@
 //! 2. **Panel pairing.** A panel is a pair of antiparallel clusters that
 //!    overlap in projection and are separated by the *same* distance as every
 //!    other pair — that common separation is the material thickness. Picking
-//!    the **smallest** consistent separation is what stops a 100×50×5 plate
-//!    from being read as a 50 mm-thick part standing on edge.
+//!    the separation that most of the surface shares is what stops a 100×50×5
+//!    plate from being read as a 50 mm-thick part standing on edge, and an 8 mm
+//!    plate with a 7 mm web beside a slot from being read as 7 mm thick.
 //! 3. **Bend recognition.** For each pair of non-parallel panels, the bend
 //!    axis is `nP × nC`; the connecting band is the edge-connected run of
 //!    unassigned triangles whose normals are perpendicular to that axis
@@ -83,6 +84,9 @@ pub struct FlattenOptions {
     pub material: String,
     /// Manual K-factor override; skips the table.
     pub manual_k: Option<f64>,
+    /// Side a flat plate is drawn from, see
+    /// [`SheetMetalModel::draw_plate_from`]. Not for bent parts.
+    pub draw_from: Option<Vec3>,
 }
 
 impl Default for FlattenOptions {
@@ -95,6 +99,7 @@ impl Default for FlattenOptions {
             simplify_tol: 1.0e-4,
             material: "al-soft".to_string(),
             manual_k: None,
+            draw_from: None,
         }
     }
 }
@@ -137,12 +142,15 @@ pub enum FlattenError {
     FlatMismatch(String),
     /// Two bends meet in one point, and that is where unfolding failed.
     BendsMeet(Box<FlattenError>),
+    /// A side to draw from was given that the part doesn't have.
+    DrawnSide(String),
 }
 
 impl std::fmt::Display for FlattenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FlattenError::EmptyMesh => write!(f, "mesh is empty"),
+            FlattenError::DrawnSide(why) => write!(f, "{why}"),
             FlattenError::NoFacePairs => write!(
                 f,
                 "no constant-thickness wall found: the part has no pair of parallel, \
@@ -645,14 +653,22 @@ fn flatten_solid_checked(
     if pairs.is_empty() {
         return Err(FlattenError::NoFacePairs);
     }
-    // The material thickness is the *smallest* wall separation: a plate's
-    // length and width also pair up their side walls, and those pairings must
-    // lose.
+    // The material thickness is the separation with the most face area behind
+    // it, and the smaller one of two equals. A plate's side walls also pair up,
+    // across its length and width and across every web beside a slot. The
+    // smallest separation won't do: a web can be thinner than the plate.
+    let within = |sep: f64| (sep * opts.thickness_tol_frac).max(opts.plane_offset_tol * 2.0);
+    let shared = |sep: f64| -> f64 {
+        let same = pairs.iter().filter(|p| (p.sep - sep).abs() <= within(sep));
+        same.map(|p| clusters[p.inner].area).sum()
+    };
+    let most = pairs.iter().map(|p| shared(p.sep)).fold(0.0, f64::max);
     let thickness = pairs
         .iter()
         .map(|p| p.sep)
-        .fold(f64::INFINITY, |m, s| m.min(s));
-    let tol = (thickness * opts.thickness_tol_frac).max(opts.plane_offset_tol * 2.0);
+        .filter(|&sep| shared(sep) >= most * (1.0 - 1e-6))
+        .fold(f64::INFINITY, f64::min);
+    let tol = within(thickness);
     // Largest faces first, so which pair wins when a cluster could pair two
     // ways is a property of the geometry, not of cluster iteration order.
     pairs.sort_by(|a, b| {
@@ -661,6 +677,25 @@ fn flatten_solid_checked(
             .total_cmp(&clusters[a.outer].area)
             .then(a.outer.cmp(&b.outer))
     });
+    // A flat plate is one pair of faces that holds the whole part between them.
+    // Settled first, because a narrow one, about as wide as it is thick, has
+    // side walls that pair up as well as its faces do. An extruded L is such a
+    // slab too, as thick as the L is wide, but it has thinner walls.
+    let plate = pairs.iter().position(|p| {
+        let n = clusters[p.outer].n;
+        let along = verts.iter().map(|v| (v - Point3::origin()).dot(n));
+        let (lo, hi) = along.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+            (lo.min(x), hi.max(x))
+        });
+        let held = clusters[p.outer].area * p.sep;
+        p.sep <= thickness + within(thickness)
+            && hi - lo <= p.sep + opts.plane_offset_tol * 2.0
+            && (held - volume).abs() <= opts.volume_tol_frac * volume
+    });
+    let (thickness, pairs) = match plate {
+        Some(i) => (pairs[i].sep, vec![pairs.swap_remove(i)]),
+        None => (thickness, pairs),
+    };
     let mut kept: Vec<FacePair> = Vec::new();
     let mut used: Vec<usize> = Vec::new();
     for p in pairs {
@@ -761,6 +796,12 @@ fn flatten_solid_checked(
     let mut flat = crate::unfold::FlatPattern::from_model(&model);
     tamper(&mut flat);
     verify_flat(&geo, &found, &model, &flat, thickness).map_err(explain)?;
+    let mut model = model;
+    if geo.len() == 1 || opts.draw_from.is_some() {
+        model
+            .draw_plate_from(opts.draw_from)
+            .map_err(FlattenError::DrawnSide)?;
+    }
 
     // ── round-trip: does the recovered sheet account for the solid? ──
     let mut recovered: f64 = geo.iter().map(|g| g.area * thickness).sum();
@@ -1171,7 +1212,7 @@ fn detect_bend(
     if chain_i.is_empty() || chain_j.is_empty() {
         return Err(FlattenError::BadBend(format!(
             "panels {i} and {j} are joined by a curved band that does not reach both \
-             outer faces"
+             outer faces: a sharp outside corner is an extruded or milled angle, not a bent sheet"
         )));
     }
     let (h0, h1, length) = hinge_span(verts, &chain_i, axis);

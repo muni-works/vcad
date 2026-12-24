@@ -611,7 +611,7 @@ fn a_solid_with_a_hole_in_a_sloped_flange_unfolds_at_every_angle() {
             let solid = vcad_kernel::folded_sheet_solid(&model, 32).unwrap();
             // Far from the origin, where rounding is coarser.
             let solid = solid.translate(700.0, -300.0, 90.0);
-            let out = export_sheet_solid(&solid, "al-soft", Some(k))
+            let out = export_sheet_solid(&solid, "al-soft", Some(k), None)
                 .unwrap_or_else(|why| panic!("{what}: {why}"));
             let [a, b] = out.facts.size;
             assert!(

@@ -132,6 +132,11 @@ enum Commands {
         /// thickness + inside radius
         #[arg(long, value_name = "MM")]
         hole_to_bend: Option<f64>,
+        /// Flat pattern of a plate without bends: the side it is drawn from,
+        /// +x, -x, +y, -y, +z or -z of the part. Default +z (+y or +x if the
+        /// plate stands upright)
+        #[arg(long, value_name = "SIDE", allow_hyphen_values = true)]
+        from: Option<String>,
     },
 
     /// Autoroute a board (a .loon with EcadBoard / EcadPlace) and write .kicad_pcb
@@ -895,12 +900,14 @@ fn run_command(cli: Cli) -> Result<()> {
             part,
             k_factor,
             hole_to_bend,
+            from,
         }) => {
             let pose = cli_pose(&pose, pose_file.as_deref())?;
             let flat = sheet_dxf::FlatOptions {
                 part,
                 k_factor,
                 hole_to_bend,
+                from,
             };
             export_file(&input, &output, strict_brep, &pose, &flat)?;
         }

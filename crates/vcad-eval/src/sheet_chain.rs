@@ -236,12 +236,15 @@ pub fn flat_parts(doc: &Document) -> Result<Vec<FlatPart>, String> {
 ///
 /// A part drawn as sheet metal is unfolded from its own operations, any other
 /// one from its solid. `k_factor` is for solids: the bends of a part drawn as
-/// sheet metal have their own.
+/// sheet metal have their own. `side` is the side a plate without bends is drawn
+/// from; +Z if not given.
 pub fn flat_pattern(
     doc: &Document,
     part: &FlatPart,
     k_factor: Option<f64>,
+    side: Option<[f64; 3]>,
 ) -> Result<SheetExport, String> {
+    let side = side.map(|[x, y, z]| vcad_kernel::vcad_kernel_math::Vec3::new(x, y, z));
     let (doc, _) = crate::resolve::resolve_document_cloned(doc).map_err(|e| e.to_string())?;
     let shape = peel_rigid_placement(part.root, &doc.nodes).0;
     let node = doc.nodes.get(&shape).ok_or("the part's node is missing")?;
@@ -254,7 +257,7 @@ pub fn flat_pattern(
             );
         }
         let model = sheet_model(&node.op, &doc.nodes).map_err(|e| e.to_string())?;
-        let mut out = export_sheet_model(model)?;
+        let mut out = export_sheet_model(model, side)?;
         let chain = sheet_chain(&node.op, &doc.nodes).map_err(|e| e.to_string())?;
         // The model's bends are in the order of the flanges that make them.
         let flanges: Vec<&Value> = chain
@@ -290,5 +293,5 @@ pub fn flat_pattern(
     if let Some(why) = solids.first().and_then(|r| r.empty.as_ref()) {
         return Err(format!("the part is empty: {why}"));
     }
-    export_sheet_solid(solid, &part.material, k_factor)
+    export_sheet_solid(solid, &part.material, k_factor, side)
 }

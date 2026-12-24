@@ -123,7 +123,7 @@ export interface SheetMetalFlatPattern {
   area_mm2: number;
   /** `[min_x, min_y, max_x, max_y]`. */
   bbox: [number, number, number, number];
-  /** Face the flat and its bend labels are seen from; null without bends. */
+  /** Face the flat and its bend labels are seen from. */
   drawn_from: SheetMetalDrawnFrom | null;
   /** The finished DXF folded back up and compared with the part. */
   fold_check: SheetMetalFoldCheck | null;
