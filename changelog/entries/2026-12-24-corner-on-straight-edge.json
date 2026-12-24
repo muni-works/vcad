@@ -1,0 +1,13 @@
+{
+  "id": "2026-12-24-corner-on-straight-edge",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Corner lost beside a straight edge in STL",
+  "summary": "Where parts of a body met along a straight edge, the STL could lose a corner and fold triangles over a flat face next to it. The STEP was right. The corner now stays where it is.",
+  "features": [
+    "tessellation",
+    "stl",
+    "glb"
+  ]
+}

@@ -9758,13 +9758,110 @@ fn collapse_short_defective_edges(mesh: &mut TriangleMesh) {
     }
 }
 
+/// Remove triangles whose corners lie in one line, where the corners stand
+/// further apart than [`MICRO_DEFECT_EDGE`], without moving a point: the
+/// neighbour across the long side is split at the middle corner instead.
+///
+/// Such a triangle carries a T-junction on a straight edge. Merging two of its
+/// corners would move one of them along that edge by any distance, taking a
+/// real corner of the part with it.
+fn split_across_straight_triangles(mesh: &mut TriangleMesh) {
+    for _ in 0..8 {
+        let v = |i: u32| {
+            let p = &mesh.vertices[i as usize * 3..][..3];
+            Point3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+        };
+        let mut changes: Vec<(usize, [u32; 3])> = Vec::new();
+        let mut gone: Vec<usize> = Vec::new();
+        let mut by_edge: Option<vcad_kernel_math::hash::HashMap<(u32, u32), Vec<usize>>> = None;
+        let mut touched = vcad_kernel_math::hash::HashSet::default();
+        for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+            if touched.contains(&t) || !is_straight(v(tri[0]), v(tri[1]), v(tri[2])) {
+                continue;
+            }
+            let side = |k: usize| (v(tri[(k + 1) % 3]) - v(tri[k])).norm();
+            let long = (0..3).fold(0, |m, k| if side(k) > side(m) { k } else { m });
+            if (0..3).any(|k| side(k) <= MICRO_DEFECT_EDGE) {
+                continue;
+            }
+            let (from, to, middle) = (tri[long], tri[(long + 1) % 3], tri[(long + 2) % 3]);
+            let by_edge = by_edge.get_or_insert_with(|| {
+                let mut map: vcad_kernel_math::hash::HashMap<(u32, u32), Vec<usize>> =
+                    vcad_kernel_math::hash::HashMap::default();
+                for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+                    for k in 0..3 {
+                        map.entry((tri[k], tri[(k + 1) % 3])).or_default().push(t);
+                    }
+                }
+                map
+            });
+            let across = by_edge.get(&(to, from)).and_then(|users| {
+                users
+                    .iter()
+                    .copied()
+                    .find(|n| *n != t && !touched.contains(n))
+            });
+            let Some(across) = across else {
+                continue;
+            };
+            let corners = &mesh.indices[across * 3..][..3];
+            let Some(&apex) = corners.iter().find(|&&i| i != from && i != to) else {
+                continue;
+            };
+            touched.extend([t, across]);
+            if apex == middle {
+                // The same three points the other way round.
+                gone.extend([t, across]);
+            } else {
+                changes.push((t, [to, middle, apex]));
+                changes.push((across, [middle, from, apex]));
+            }
+        }
+        if changes.is_empty() && gone.is_empty() {
+            return;
+        }
+        // A piece belongs to the face of the neighbour it was cut from.
+        let triangles = mesh.indices.len() / 3;
+        let kinds = mesh.face_kinds.len() == triangles;
+        let ids = mesh.face_ids.len() == triangles;
+        for pair in changes.as_chunks::<2>().0 {
+            for (t, corners) in pair {
+                mesh.indices[t * 3..][..3].copy_from_slice(corners);
+            }
+            if kinds {
+                mesh.face_kinds[pair[0].0] = mesh.face_kinds[pair[1].0];
+            }
+            if ids {
+                mesh.face_ids[pair[0].0] = mesh.face_ids[pair[1].0];
+            }
+        }
+        gone.sort_unstable();
+        for t in gone.into_iter().rev() {
+            mesh.indices.drain(t * 3..t * 3 + 3);
+            if kinds {
+                mesh.face_kinds.remove(t);
+            }
+            if ids {
+                mesh.face_ids.remove(t);
+            }
+        }
+    }
+}
+
+/// Whether three points span no area.
+fn is_straight(a: Point3, b: Point3, c: Point3) -> bool {
+    (b - a).cross(c - a).norm_squared() <= 1e-24
+}
+
 /// Collapse exactly-degenerate triangles by merging their two closest
 /// corners. A DP fill or zip can emit a collinear triple; its plane
 /// normal normalizes to NaN, which the STEP writer emits verbatim as
 /// `DIRECTION('', (NaN, NaN, NaN))` — a file that cannot be re-imported.
-/// Merging (rather than dropping) keeps the neighbourhood paired; the
-/// vertex shift is bounded by the sliver's own size.
+/// Merging (rather than dropping) keeps the neighbourhood paired. Straight
+/// triangles with corners further apart are split away first
+/// ([`split_across_straight_triangles`]), so the shift stays small.
 fn collapse_zero_area_triangles(mesh: &mut TriangleMesh) {
+    split_across_straight_triangles(mesh);
     for _ in 0..4 {
         let v = |i: u32| {
             let k = i as usize * 3;
@@ -9934,6 +10031,60 @@ mod tests {
 
     use super::*;
     use vcad_kernel_primitives::{make_cone, make_cube, make_cylinder, make_sphere};
+
+    /// A 10 × 10 × 6 block whose front top edge has a corner in the middle of
+    /// it on the front face only. A triangle without area joins the two sides.
+    fn block_with_a_straight_triangle() -> TriangleMesh {
+        let mut m = TriangleMesh::new();
+        for z in [0.0, 6.0] {
+            m.vertices.extend([0.0, 0.0, z, 10.0, 0.0, z]);
+            m.vertices.extend([10.0, 10.0, z, 0.0, 10.0, z]);
+        }
+        m.vertices.extend([4.0, 0.0, 6.0]);
+        m.indices = vec![
+            0, 2, 1, 0, 3, 2, // bottom
+            4, 5, 6, 4, 6, 7, // top
+            0, 1, 8, 1, 5, 8, 0, 8, 4, // front, with the corner 8
+            4, 8, 5, // the straight one
+            1, 2, 6, 1, 6, 5, // right
+            2, 3, 7, 2, 7, 6, // back
+            3, 0, 4, 3, 4, 7, // left
+        ];
+        m
+    }
+
+    #[test]
+    fn a_straight_triangle_goes_without_moving_a_corner() {
+        let mut m = block_with_a_straight_triangle();
+        assert!(m.boundary_edges().is_empty());
+        let before = m.vertices.clone();
+        collapse_zero_area_triangles(&mut m);
+        assert_eq!(m.vertices, before);
+        assert!(m.boundary_edges().is_empty());
+        assert_eq!(m.indices.len(), 14 * 3);
+        assert!(m.indices.contains(&8), "the corner in the edge is gone");
+        assert!((mesh_signed_volume_f64(&m) - 600.0).abs() < 1e-9);
+        let at = |i: u32| {
+            let p = &m.vertices[i as usize * 3..][..3];
+            Point3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+        };
+        for t in m.indices.as_chunks::<3>().0 {
+            assert!(!is_straight(at(t[0]), at(t[1]), at(t[2])), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn a_straight_triangle_and_its_mirror_image_both_go() {
+        let mut m = block_with_a_straight_triangle();
+        // The top meets the corner already, and the pair adds nothing to it.
+        m.indices.drain(7 * 3..8 * 3);
+        m.indices.splice(6..9, [4, 8, 6, 8, 5, 6]);
+        m.indices.extend([4, 8, 5, 5, 8, 4]);
+        collapse_zero_area_triangles(&mut m);
+        assert_eq!(m.indices.len(), 14 * 3);
+        assert!(m.boundary_edges().is_empty());
+        assert!((mesh_signed_volume_f64(&m) - 600.0).abs() < 1e-9);
+    }
 
     /// A `Surface` that reports itself as `BSpline` but evaluates a bilinear
     /// patch — lets this crate (which has no nurbs dep) drive the BSpline
