@@ -1009,6 +1009,10 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
             // For conical faces, compute a point ON the surface at the angular
             // midpoint of boundary vertices and midway along the V range.
             // The centroid of boundary vertices is inside the cone, not on its surface.
+            // A band cut by a section is sampled inside its own two chains.
+            if let Some(p) = crate::cyl_band::band_sample_point(brep, face_id) {
+                return p;
+            }
             if let Some(cone) = surface
                 .as_any()
                 .downcast_ref::<vcad_kernel_geom::ConeSurface>()

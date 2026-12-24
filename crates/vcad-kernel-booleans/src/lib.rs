@@ -17,6 +17,7 @@
 mod api;
 pub mod bbox;
 pub mod classify;
+mod cone_section;
 mod cyl_band;
 mod freeze;
 pub mod merge;

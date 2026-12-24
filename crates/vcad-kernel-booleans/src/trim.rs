@@ -629,6 +629,15 @@ fn point_in_face_inner(brep: &BRepSolid, face_id: FaceId, point_3d: &Point3) -> 
             }
         }
 
+        // All the way round with a section cut out of a rim: its own two
+        // chains bound it (as on the cylinder above).
+        if unique_verts.len() >= 8 && face.inner_loops.is_empty() {
+            if let Some(inside) = crate::cyl_band::full_wrap_band_contains(brep, face_id, point_3d)
+            {
+                return inside;
+            }
+        }
+
         // Fall through to UV polygon test for partial cone faces
         let outer_uv = project_points_to_uv(surface.as_ref(), &outer_verts_3d);
         let (outer_uv, seam_cut) = unwrap_cylindrical_loop(&outer_uv);
