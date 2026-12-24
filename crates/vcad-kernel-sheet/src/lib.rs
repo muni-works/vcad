@@ -30,6 +30,7 @@ pub mod bend_table;
 pub mod cost;
 pub mod cut;
 pub mod dxf;
+pub mod dxf_facts;
 pub mod edge_flange;
 pub mod flatten;
 pub mod fold_check;
@@ -58,6 +59,7 @@ pub use cut::{cut_panel, round_hole, CutError, CutSegment, CutShape};
 pub use dxf::{
     flat_pattern_to_dxf, flat_pattern_to_dxf_with, nested_dxf, DxfOptions, NestedPlacement,
 };
+pub use dxf_facts::{dxf_facts, DrawnBend, DxfFacts, HoleAtBend};
 pub use edge_flange::{add_edge_flange, EdgeFlangeError, FlangePosition};
 pub use flatten::{
     flatten_solid, BendReport, FlattenError, FlattenOptions, MeshView, PanelReport, RecoveredSheet,

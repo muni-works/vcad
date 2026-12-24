@@ -1,0 +1,14 @@
+{
+  "id": "2026-12-24-dxf-from-the-command-line",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "feat",
+  "title": "vcad export writes flat patterns",
+  "summary": "vcad export part.loon part.dxf writes the checked flat pattern and a bend table with the sizes to check it by. Holes too close to a bend are a warning; the limit can be set.",
+  "features": [
+    "sheet-metal",
+    "flat-pattern",
+    "dxf",
+    "cli"
+  ]
+}

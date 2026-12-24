@@ -1,0 +1,17 @@
+{
+  "id": "2026-12-24-sheet-step-and-shop",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "STEP files of parts drawn as sheet metal",
+  "summary": "The command line and the Mac app refused them. A named shop's bend radius now also applies to the 3D part, which used the sheet's thickness, and holes in flanges are checked for bends too.",
+  "features": [
+    "sheet-metal",
+    "flat-pattern",
+    "dxf",
+    "cli"
+  ],
+  "mcpTools": [
+    "sheet_metal_create"
+  ]
+}

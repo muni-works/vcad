@@ -24,6 +24,7 @@ mod printer_cmd;
 mod raycast;
 mod render;
 mod repl;
+mod sheet_dxf;
 mod telemetry;
 mod tui;
 mod ui;
@@ -100,7 +101,8 @@ enum Commands {
         /// Input .vcad or .loon file
         input: PathBuf,
         /// Output file (format determined by extension: .stl, .glb, .step, .stp, .urdf, .kicad_sch,
-        /// .vcad — the evaluated document, assemblies included)
+        /// .vcad — the evaluated document, assemblies included — or .dxf, the flat pattern of a
+        /// bent sheet-metal part with its bend table beside it)
         output: PathBuf,
         /// Pose a jointed assembly first: `name=deg[,name=deg...]` (joint id
         /// or name; degrees, mm for sliders). Out-of-limit states are clamped
@@ -118,6 +120,18 @@ enum Commands {
         /// by exactly two faces), which otherwise is a stderr warning.
         #[arg(long)]
         strict_brep: bool,
+        /// Flat pattern: which part, if the file has several
+        #[arg(long, value_name = "NAME")]
+        part: Option<String>,
+        /// Flat pattern of an ordinary solid: K-factor of its bends. Parts
+        /// drawn as sheet metal set it per bend
+        #[arg(long, value_name = "K")]
+        k_factor: Option<f64>,
+        /// Flat pattern: warn when a hole's edge is nearer than this to the
+        /// start of a bend. Default: the part's shop profile, else 2.5 x
+        /// thickness + inside radius
+        #[arg(long, value_name = "MM")]
+        hole_to_bend: Option<f64>,
     },
 
     /// Autoroute a board (a .loon with EcadBoard / EcadPlace) and write .kicad_pcb
@@ -878,9 +892,17 @@ fn run_command(cli: Cli) -> Result<()> {
             strict_brep,
             pose,
             pose_file,
+            part,
+            k_factor,
+            hole_to_bend,
         }) => {
             let pose = cli_pose(&pose, pose_file.as_deref())?;
-            export_file(&input, &output, strict_brep, &pose)?;
+            let flat = sheet_dxf::FlatOptions {
+                part,
+                k_factor,
+                hole_to_bend,
+            };
+            export_file(&input, &output, strict_brep, &pose, &flat)?;
         }
         Some(Commands::Route {
             input,
@@ -1458,12 +1480,20 @@ fn export_file(
     output: &PathBuf,
     strict_brep: bool,
     pose: &[(String, f64)],
+    flat: &sheet_dxf::FlatOptions,
 ) -> Result<()> {
     use std::fs;
 
-    let doc = load_posed_document(input, pose)?;
-
     let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let dxf = ext.eq_ignore_ascii_case("dxf");
+    if !dxf {
+        flat.refuse_for(ext)?;
+    }
+    let doc = load_posed_document(input, pose)?;
+    if dxf {
+        return sheet_dxf::export_dxf(&doc, output, flat);
+    }
+
     // The evaluated document itself: what `vcad-render` (which does not read
     // `.loon`) and the app consume. Assemblies, joints and a `--pose` survive.
     if ext.eq_ignore_ascii_case("vcad") {
@@ -3403,7 +3433,7 @@ fn write_step_strict(
     // Evaluate the document through the kernel: booleans, transforms,
     // fillets, sweeps etc. all preserve BRep, so the result serializes to
     // AP214 with true analytic faces.
-    let roots = vcad_eval::checked::evaluate_root_solids(doc)
+    let roots = vcad_eval::checked::evaluate_root_solids_with_sheet_metal(doc)
         .map_err(|e| anyhow::anyhow!("failed to evaluate document: {e}"))?;
 
     if roots.is_empty() {
@@ -5182,7 +5212,7 @@ mod route_pour_tests {
         recorded["pcb"]["record"] = serde_json::json!({ "origin": "vcad", "y": "up" });
 
         std::fs::write(&input, recorded.to_string()).unwrap();
-        let export = export_file(&input, &output, false, &[]).unwrap_err();
+        let export = export_file(&input, &output, false, &[], &Default::default()).unwrap_err();
         let route = route_file(
             &input,
             &output,
@@ -5225,7 +5255,7 @@ mod route_pour_tests {
         assert!(!output.exists() && !dir.path().join("fab").exists());
 
         std::fs::write(&input, plain.to_string()).unwrap();
-        export_file(&input, &output, false, &[]).unwrap();
+        export_file(&input, &output, false, &[], &Default::default()).unwrap();
         assert!(output.exists());
     }
 
@@ -5321,7 +5351,14 @@ mod route_pour_tests {
         let dir = tempfile::tempdir().unwrap();
         let input = board_doc(dir.path());
         let files = user_files(dir.path(), "b");
-        export_file(&input, &dir.path().join("b.kicad_pcb"), false, &[]).unwrap();
+        export_file(
+            &input,
+            &dir.path().join("b.kicad_pcb"),
+            false,
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
         unchanged(&files);
     }
 
@@ -5610,7 +5647,7 @@ mod route_pour_tests {
         };
         let exported = dir.path().join("exp").join("cls.kicad_pcb");
         std::fs::create_dir_all(exported.parent().unwrap()).unwrap();
-        export_file(&src, &exported, false, &[]).unwrap();
+        export_file(&src, &exported, false, &[], &Default::default()).unwrap();
         check(&exported.with_extension("kicad_pro"));
         let routed = dir.path().join("rt").join("cls.kicad_pcb");
         std::fs::create_dir_all(routed.parent().unwrap()).unwrap();
@@ -5862,7 +5899,14 @@ mod tests {
         let src = dir.path().join("arm.loon");
         let out = dir.path().join("arm.vcad");
         std::fs::write(&src, ARM_LOON).unwrap();
-        export_file(&src, &out, false, &[("shoulder".into(), 45.0)]).unwrap();
+        export_file(
+            &src,
+            &out,
+            false,
+            &[("shoulder".into(), 45.0)],
+            &Default::default(),
+        )
+        .unwrap();
         let doc = Document::from_json(&std::fs::read_to_string(&out).unwrap()).unwrap();
         assert_eq!(doc.instances.as_ref().map(Vec::len), Some(2));
         let joint = &doc.joints.as_ref().unwrap()[0];
@@ -5990,7 +6034,7 @@ mod tests {
             std::fs::write(&input, src).unwrap();
             for ext in ["stl", "glb", "step"] {
                 let out = dir.join(format!("out.{ext}"));
-                let r = super::export_file(&input, &out, false, &[]);
+                let r = super::export_file(&input, &out, false, &[], &Default::default());
                 assert_eq!(r.is_ok(), ok, "{ext} {scale}: {r:?}");
                 assert_eq!(out.exists(), ok, "{ext} {scale}");
                 if let Err(e) = r {

@@ -121,6 +121,13 @@ pub fn evaluate_document_with_sheet_metal(
     evaluate_document(doc, options)
 }
 
+/// Like [`evaluate_root_solids`], but parts drawn as sheet metal are folded to
+/// solids too, instead of being left empty.
+pub fn evaluate_root_solids_with_sheet_metal(doc: &Document) -> Result<Vec<RootSolid>, EvalError> {
+    let _guard = FoldGuard::enable();
+    evaluate_root_solids(doc)
+}
+
 /// Evaluate a full document into an EvaluatedScene.
 ///
 /// If the document declares `parameters` or `bindings`, the pre-pass
@@ -2102,7 +2109,7 @@ fn evaluate_op_timed(
         | CsgOp::SheetMetalBendRelief { .. }
             if FOLD_SHEET_METAL.with(|f| f.get()) =>
         {
-            let model = build_sheet_model(op, nodes)?;
+            let model = crate::sheet_chain::sheet_model(op, nodes)?;
             // 8 segments is plenty for a small-radius bend arc, and keeps the
             // fold's booleans cheap enough for interactive re-solve.
             let solid =
@@ -2122,264 +2129,10 @@ fn evaluate_op_timed(
     }
 }
 
-/// Resolve IR engraving primitives to root-panel-local polylines (text →
-/// single-stroke font polylines via the kernel).
-fn resolve_ir_engravings(
-    engravings: Option<&Vec<vcad_ir::SheetMetalEngraving>>,
-) -> Result<Vec<Vec<vcad_kernel_math::Point2>>, String> {
-    use vcad_kernel_math::Point2;
-    let mut out = Vec::new();
-    for (i, e) in engravings.into_iter().flatten().enumerate() {
-        match e {
-            vcad_ir::SheetMetalEngraving::Polyline { points } => {
-                if points.len() < 2 {
-                    return Err(format!("engraving #{i}: polyline needs >= 2 points"));
-                }
-                out.push(points.iter().map(|p| Point2::new(p.x, p.y)).collect());
-            }
-            vcad_ir::SheetMetalEngraving::Text {
-                text,
-                x,
-                y,
-                height,
-                angle,
-            } => {
-                let strokes = vcad_kernel::vcad_kernel_sheet::text_to_polylines(
-                    text, *x, *y, *height, *angle,
-                )
-                .map_err(|e| format!("engraving #{i} ({text:?}): {e}"))?;
-                out.extend(strokes);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Build a [`vcad_kernel_sheet::SheetMetalModel`] from a sheet-metal op chain.
-/// Edge flanges reference their `parent` node, so this recurses down the chain
-/// (mirroring [`collect_transform_chain`]) and applies each flange in order.
-/// Handles rectangular + polygon base flanges and edge flanges; the model's
-/// `material` is threaded from the IR (NOT hardcoded), so the bend table picks
-/// the right K-factor when no `manual_k` override is given.
-fn build_sheet_model(
-    op: &CsgOp,
-    nodes: &HashMap<NodeId, vcad_ir::Node>,
-) -> Result<vcad_kernel::vcad_kernel_sheet::SheetMetalModel, EvalError> {
-    use vcad_kernel::vcad_kernel_sheet::{
-        add_edge_flange, base_flange_polygon_with_holes, base_flange_rect, cut_panel,
-        edge_flange::EdgeFlangeParams,
-        jog::{add_jog, JogParams},
-        relief::{apply_bend_relief, ReliefParams},
-        BendTable, FlangePosition,
-    };
-    use vcad_kernel_math::Point2;
-    let sm = |e: String| EvalError::SheetMetal(e);
-    match op {
-        CsgOp::SheetMetalBaseFlangeRect {
-            width,
-            depth,
-            thickness,
-            material,
-            engravings,
-            ..
-        } => {
-            let mut model =
-                base_flange_rect(*width, *depth, *thickness).map_err(|e| sm(e.to_string()))?;
-            model.material = material.clone();
-            model.engravings = resolve_ir_engravings(engravings.as_ref()).map_err(sm)?;
-            Ok(model)
-        }
-
-        CsgOp::SheetMetalBaseFlangePolygon {
-            outline,
-            holes,
-            thickness,
-            material,
-            engravings,
-            ..
-        } => {
-            let to_pts = |v: &Vec<vcad_ir::Vec2>| {
-                v.iter().map(|p| Point2::new(p.x, p.y)).collect::<Vec<_>>()
-            };
-            let outer = to_pts(outline);
-            let hole_loops: Vec<Vec<Point2>> = holes.iter().map(to_pts).collect();
-            let mut model = base_flange_polygon_with_holes(outer, hole_loops, *thickness)
-                .map_err(|e| sm(e.to_string()))?;
-            model.material = material.clone();
-            model.engravings = resolve_ir_engravings(engravings.as_ref()).map_err(sm)?;
-            Ok(model)
-        }
-
-        CsgOp::SheetMetalEdgeFlange {
-            parent,
-            panel_id,
-            edge_index,
-            length,
-            angle,
-            radius,
-            direction,
-            manual_k,
-        } => {
-            let parent_op = &nodes.get(parent).ok_or(EvalError::MissingNode(*parent))?.op;
-            let mut model = build_sheet_model(parent_op, nodes)?;
-            let r = radius.unwrap_or(model.thickness);
-            let material = model.material.clone();
-            add_edge_flange(
-                &mut model,
-                &BendTable::builtin(),
-                EdgeFlangeParams {
-                    panel: *panel_id,
-                    edge_index: *edge_index,
-                    length: *length,
-                    angle: *angle,
-                    radius: r,
-                    direction: to_bend_direction(direction),
-                    position: FlangePosition::MaterialInside,
-                    // Inherit the base flange's material so the bend-table
-                    // K-factor matches the actual sheet (steel ≠ aluminium).
-                    material,
-                    manual_k: *manual_k,
-                },
-            )
-            .map_err(|e| sm(e.to_string()))?;
-            Ok(model)
-        }
-
-        // A hem builds fine as a model (`vcad_kernel_sheet::add_hem` is a 180°
-        // edge flange), but `folded_sheet_solid` refuses any bend past
-        // MAX_BEND_ANGLE ≈ 169.6°: its tangent construction degenerates as the
-        // two panel planes become parallel. Refuse here, where we still know
-        // which op the designer wrote, rather than surfacing a bend index from
-        // deep inside the fold.
-        CsgOp::SheetMetalHem {
-            panel_id,
-            edge_index,
-            ..
-        } => Err(sm(format!(
-            "sheet-metal hem (panel {panel_id}, edge {edge_index}): the folded-solid \
-             builder cannot construct a 180° fold — its bend construction degenerates \
-             as the two panel planes become parallel. Its flat pattern is refused too, \
-             because it can't be folded back up and checked"
-        ))),
-
-        CsgOp::SheetMetalJog {
-            parent,
-            panel_id,
-            edge_index,
-            offset,
-            length,
-            radius,
-            direction,
-        } => {
-            let parent_op = &nodes.get(parent).ok_or(EvalError::MissingNode(*parent))?.op;
-            let mut model = build_sheet_model(parent_op, nodes)?;
-            let bend_radius = radius.unwrap_or(model.thickness);
-            add_jog(
-                &mut model,
-                &BendTable::builtin(),
-                JogParams {
-                    panel: *panel_id,
-                    edge_index: *edge_index,
-                    offset: *offset,
-                    length: *length,
-                    bend_radius,
-                    direction: to_bend_direction(direction),
-                },
-            )
-            .map_err(|e| sm(e.to_string()))?;
-            Ok(model)
-        }
-
-        CsgOp::SheetMetalCut {
-            parent,
-            panel_id,
-            shape,
-        } => {
-            let parent_op = &nodes.get(parent).ok_or(EvalError::MissingNode(*parent))?.op;
-            let mut model = build_sheet_model(parent_op, nodes)?;
-            cut_panel(&mut model, *panel_id, &to_cut_shape(shape))
-                .map_err(|e| sm(e.to_string()))?;
-            Ok(model)
-        }
-
-        CsgOp::SheetMetalBendRelief {
-            parent,
-            width,
-            depth,
-        } => {
-            let parent_op = &nodes.get(parent).ok_or(EvalError::MissingNode(*parent))?.op;
-            let mut model = build_sheet_model(parent_op, nodes)?;
-            // `None` fields fall back to the kernel's formula defaults
-            // (`max(1.5·t, 1)` wide, `R + t` deep) — the same ones the DFM
-            // rule and the web path use.
-            apply_bend_relief(
-                &mut model,
-                &ReliefParams {
-                    width_mm: *width,
-                    depth_mm: *depth,
-                    die_width_mm: None,
-                },
-            )
-            .map_err(|e| sm(e.to_string()))?;
-            Ok(model)
-        }
-
-        _ => Err(sm(format!(
-            "sheet-metal chain references {}, which is not a sheet-metal operation",
-            op_name(op)
-        ))),
-    }
-}
-
-/// Map the IR's cut onto the kernel's.
-fn to_cut_shape(shape: &vcad_ir::SheetMetalCutShape) -> vcad_kernel::vcad_kernel_sheet::CutShape {
-    use vcad_kernel::vcad_kernel_sheet::{CutSegment, CutShape};
-    let p = |v: &vcad_ir::Vec2| vcad_kernel_math::Point2::new(v.x, v.y);
-    match shape {
-        vcad_ir::SheetMetalCutShape::Circle { center, radius } => CutShape::Circle {
-            center: p(center),
-            radius: *radius,
-        },
-        vcad_ir::SheetMetalCutShape::Outline { segments } => CutShape::Outline(
-            segments
-                .iter()
-                .map(|s| match s {
-                    vcad_ir::SketchSegment2D::Line { start, end } => CutSegment::Line {
-                        start: p(start),
-                        end: p(end),
-                    },
-                    vcad_ir::SketchSegment2D::Arc {
-                        start,
-                        end,
-                        center,
-                        ccw,
-                    } => CutSegment::Arc {
-                        start: p(start),
-                        end: p(end),
-                        center: p(center),
-                        ccw: *ccw,
-                    },
-                })
-                .collect(),
-        ),
-    }
-}
-
-/// Map the IR's fold direction onto the kernel's.
-fn to_bend_direction(
-    d: &vcad_ir::SheetMetalDirection,
-) -> vcad_kernel::vcad_kernel_sheet::BendDirection {
-    use vcad_kernel::vcad_kernel_sheet::BendDirection;
-    match d {
-        vcad_ir::SheetMetalDirection::Up => BendDirection::Up,
-        vcad_ir::SheetMetalDirection::Down => BendDirection::Down,
-    }
-}
-
 /// Split `root` into the shape under its outermost chain of rigid
 /// Translate/Rotate nodes and the placement that chain composes to. A root
 /// that is not such a chain (or whose chain holds a Scale) comes back whole.
-fn peel_rigid_placement(
+pub(crate) fn peel_rigid_placement(
     root: NodeId,
     nodes: &HashMap<NodeId, vcad_ir::Node>,
 ) -> (NodeId, Option<Transform>) {

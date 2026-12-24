@@ -54,6 +54,13 @@ pub fn evaluate_root_solids(doc: &Document) -> Result<Vec<RootSolid>, EvalError>
     evaluate::evaluate_root_solids(doc)
 }
 
+/// [`evaluate::evaluate_root_solids_with_sheet_metal`], refusing wrong round
+/// shapes.
+pub fn evaluate_root_solids_with_sheet_metal(doc: &Document) -> Result<Vec<RootSolid>, EvalError> {
+    let _refuse = RefuseUnevenScaleGuard::enable();
+    evaluate::evaluate_root_solids_with_sheet_metal(doc)
+}
+
 /// [`crate::evaluate_node`], refusing wrong round shapes. Don't pass a
 /// `cache` that the unchecked function has filled.
 pub fn evaluate_node(

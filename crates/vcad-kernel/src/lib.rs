@@ -81,6 +81,7 @@ pub use cam_verify::verify_toolpaths;
 pub mod turning_profile;
 pub use turning_profile::{turning_profile, FaceEnd, TurningAxis, TurningProfileError};
 
+pub mod sheet_export;
 pub mod sheet_fold;
 pub mod sheet_json;
 pub use sheet_fold::folded_sheet_solid;

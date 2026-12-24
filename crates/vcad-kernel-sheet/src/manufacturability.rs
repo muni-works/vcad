@@ -25,7 +25,7 @@
 
 use crate::model::{BendId, PanelId, SheetMetalModel};
 use serde::{Deserialize, Serialize};
-use vcad_kernel_math::Point2;
+use vcad_kernel_math::{Point2, Vec2};
 
 /// A shop's manufacturing capabilities. Drives every rule in
 /// [`check_manufacturability`]. Saved per-user and exportable as a JSON
@@ -405,18 +405,33 @@ pub fn check_manufacturability(model: &SheetMetalModel, shop: &ShopProfile) -> V
             }
         }
 
-        // Holes on the parent panel that crowd this bend line. The hinge
-        // segment and the holes are both in parent-panel-local 2D.
-        if let Some(parent) = model.panels.get(bend.parent) {
-            for (hole_index, hole) in parent.holes.iter().enumerate() {
+        // Holes on either side that crowd this bend. In the flat, the sheet
+        // starts to bend at the hinge on the parent's side and one allowance
+        // further out on the child's.
+        let Some(parent) = model.panels.get(bend.parent) else {
+            continue;
+        };
+        let shift = (h1 - h0) / hinge_len.max(1e-12) * bend.allowance(t);
+        let shift = Vec2::new(shift.y, -shift.x);
+        for (panel_id, shift) in [(bend.parent, Vec2::new(0.0, 0.0)), (bend.child, shift)] {
+            let Some(panel) = model.panels.get(panel_id) else {
+                continue;
+            };
+            // Where a point of this panel lies in the parent's coordinates.
+            let (from, to) = (&panel.frame_flat, &parent.frame_flat);
+            let in_parent = |p: Point2| {
+                let d = from.to_world(p) - to.origin;
+                Point2::new(d.dot(to.x_dir), d.dot(to.y_dir))
+            };
+            for (hole_index, hole) in panel.holes.iter().enumerate() {
                 let d = hole
                     .iter()
-                    .map(|&p| dist_point_segment(p, h0, h1))
+                    .map(|&p| dist_point_segment(in_parent(p), h0 + shift, h1 + shift))
                     .fold(f64::INFINITY, f64::min);
                 if d.is_finite() && d + 1e-9 < shop.min_hole_to_bend_mm {
                     out.push(Violation::HoleTooCloseToBend {
                         bend_id,
-                        panel_id: bend.parent,
+                        panel_id,
                         hole_index,
                         actual_mm: d,
                         required_mm: shop.min_hole_to_bend_mm,
@@ -503,7 +518,7 @@ fn segments_intersect(a0: Point2, a1: Point2, b0: Point2, b1: Point2) -> bool {
         && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
 }
 
-fn dist_segment_segment(a0: Point2, a1: Point2, b0: Point2, b1: Point2) -> f64 {
+pub(crate) fn dist_segment_segment(a0: Point2, a1: Point2, b0: Point2, b1: Point2) -> f64 {
     if segments_intersect(a0, a1, b0, b1) {
         return 0.0;
     }
@@ -579,6 +594,34 @@ mod tests {
             assert!((required_mm - 5.0).abs() < 1e-6);
         }
         assert_eq!(f.severity(), Severity::Error);
+    }
+
+    #[test]
+    fn flags_a_hole_in_the_flange_too_close_to_its_bend() {
+        let mut m = base_flange_rect(100.0, 50.0, 1.0).unwrap();
+        add_edge_flange(&mut m, &BendTable::builtin(), flange(0, 1, 30.0, 1.0)).unwrap();
+        let near = |m: &SheetMetalModel| -> Vec<(usize, f64)> {
+            check_manufacturability(m, &ShopProfile::generic())
+                .into_iter()
+                .filter_map(|v| match v {
+                    Violation::HoleTooCloseToBend {
+                        panel_id,
+                        actual_mm,
+                        ..
+                    } => Some((panel_id, actual_mm)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let hole = |y: f64| [(20.0, y), (20.0, y + 4.0), (24.0, y)].map(|(x, y)| Point2::new(x, y));
+        m.panels[1].holes.push(hole(3.1).into());
+        assert_eq!(near(&m), []);
+        m.panels[1].holes.push(hole(2.0).into());
+        let is = near(&m);
+        assert!(
+            is.len() == 1 && is[0].0 == 1 && (is[0].1 - 2.0).abs() < 1e-9,
+            "{is:?}"
+        );
     }
 
     #[test]

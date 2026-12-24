@@ -204,9 +204,8 @@ fn assembly_step_roots(doc: &Document) -> Result<Option<Vec<vcad_eval::RootSolid
 pub fn export_step(doc: &Document) -> Result<(Vec<u8>, usize), String> {
     let roots = match assembly_step_roots(doc)? {
         Some(r) => r,
-        None => {
-            vcad_eval::checked::evaluate_root_solids(doc).map_err(|e| format!("evaluate: {e}"))?
-        }
+        None => vcad_eval::checked::evaluate_root_solids_with_sheet_metal(doc)
+            .map_err(|e| format!("evaluate: {e}"))?,
     };
     if roots.is_empty() {
         return Err("document has no geometry to export".into());
@@ -556,6 +555,22 @@ mod tests {
         assert_eq!(parts, 1);
         assert_eq!(&bytes[0..4], b"glTF");
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
+    }
+
+    #[test]
+    fn a_part_drawn_as_sheet_metal_has_a_step_file() {
+        let d = vcad_loon::eval_vcad(
+            r#"[let part [pipe [sheet-base-flange-rect 60.0 40.0 2.0 "al-soft"]
+                 [sheet-edge-flange "east" 45.0 90.0]]] [root part "al-soft"]"#,
+            None,
+        )
+        .unwrap();
+        let (bytes, parts) = export_step(&d).unwrap();
+        assert_eq!(parts, 1);
+        let (lo, hi) = Solid::from_step_buffer(&bytes).unwrap().bounding_box();
+        for (i, by_hand) in [64.0, 40.0, 49.0].into_iter().enumerate() {
+            assert!((hi[i] - lo[i] - by_hand).abs() < 0.03, "{lo:?} {hi:?}");
+        }
     }
 
     #[test]

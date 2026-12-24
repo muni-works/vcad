@@ -431,6 +431,7 @@ phyz-based articulated physics via `vcad-kernel-physics`:
 **Rust CLI:**
 ```bash
 vcad export input.vcad output.stl   # Export to STL/GLB/STEP
+vcad export part.loon part.dxf      # Flat pattern + part.bends.txt (--part, --k-factor, --hole-to-bend)
 vcad import input.step out.vcad
 vcad info input.vcad                # Show document info
 

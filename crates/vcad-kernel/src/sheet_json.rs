@@ -450,9 +450,9 @@ fn build_result(chain_json: &str) -> Result<SheetMetalEvalResult, String> {
 
 /// What came out of folding the finished DXF back up.
 #[derive(Debug, Clone, Serialize)]
-struct FoldCheckDto {
+pub(crate) struct FoldCheckDto {
     /// Largest distance between the folded DXF and the part (mm).
-    max_off_mm: f64,
+    pub(crate) max_off_mm: f64,
     /// How far off is still accepted (mm).
     limit_mm: f64,
 }
@@ -462,7 +462,7 @@ const HEM_REFUSED: &str = "hems can't be checked yet, so there is no flat patter
 
 /// Write the DXF and fold it back up from its text; no DXF when it doesn't
 /// give `part`. See [`vcad_kernel_sheet::fold_check`].
-fn checked_dxf(
+pub(crate) fn checked_dxf(
     flat: &FlatPattern,
     pose: DrawingPose,
     part: &[[Point3; 3]],
@@ -488,7 +488,7 @@ fn checked_dxf(
 
 /// The folded part as triangles: the panels and bends the STEP file's solid is
 /// joined from (`the_check_folds_onto_the_solid` compares the two).
-fn folded_triangles(model: &SheetMetalModel) -> Result<Vec<[Point3; 3]>, String> {
+pub(crate) fn folded_triangles(model: &SheetMetalModel) -> Result<Vec<[Point3; 3]>, String> {
     let (moved, mut triangles) = folded_pieces(model)?;
     let mesh = tessellate_model(&moved);
     let corner = |i: u32| {
@@ -506,7 +506,7 @@ fn folded_triangles(model: &SheetMetalModel) -> Result<Vec<[Point3; 3]>, String>
 }
 
 /// [`checked_dxf`] for an authored part.
-fn checked_dxf_of_model(
+pub(crate) fn checked_dxf_of_model(
     model: &SheetMetalModel,
     flat: &FlatPattern,
 ) -> Result<(String, FoldCheckDto), String> {
@@ -919,6 +919,14 @@ fn chain_relief_params(
         depth_mm: depth.or(shop_params.depth_mm),
         die_width_mm: shop_params.die_width_mm,
     }
+}
+
+/// Build the part a chain describes. The chain is the JSON
+/// [`evaluate_sheet_metal_chain`] takes.
+pub fn sheet_metal_model(chain_json: &str) -> Result<SheetMetalModel, String> {
+    let chain: Vec<ChainOp> =
+        serde_json::from_str(chain_json).map_err(|e| format!("chain JSON: {e}"))?;
+    build_model(&chain, &BendTable::builtin())
 }
 
 fn build_model(chain: &[ChainOp], table: &BendTable) -> Result<SheetMetalModel, String> {

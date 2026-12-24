@@ -34,6 +34,7 @@ pub mod placement;
 pub mod provenance;
 pub mod sensitivity;
 pub mod sheet_build;
+pub mod sheet_chain;
 pub mod sim_extract;
 pub mod step_doc;
 pub mod step_sources;
