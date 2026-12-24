@@ -49,6 +49,8 @@ pub struct KitArgs {
     pub spec: PathBuf,
     /// Output `.3mf`. Defaults to the spec path with a `.3mf` extension.
     pub output: Option<PathBuf>,
+    /// Write a part whose surface isn't closed.
+    pub allow_open: bool,
 }
 
 /// A kit spec: parts, their plate assignments, and their XY placements.
@@ -163,7 +165,7 @@ type LoadedPart = (Vec<[f64; 3]>, Vec<[usize; 3]>, f64, f64);
 
 /// Read an STL and recentre it: XY on its bounding-box centre, z likewise, so
 /// placement is "put the part's centre here" and the z-drop is a single add.
-fn load_part(path: &Path) -> Result<LoadedPart> {
+fn load_part(path: &Path, allow_open: bool) -> Result<LoadedPart> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -245,6 +247,18 @@ fn load_part(path: &Path) -> Result<LoadedPart> {
     if triangles.is_empty() {
         bail!("{} degenerated to no triangles when welded", path.display());
     }
+    // Checked as it is written, but placed where it is in the STL.
+    let positions: Vec<f32> = vertices
+        .iter()
+        .flat_map(|v| [0, 1, 2].map(|k| (v[k] + centre[k]) as f32))
+        .collect();
+    let indices: Vec<u32> = triangles.iter().flatten().map(|&i| i as u32).collect();
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let rules = crate::ExportRules {
+        allow_open,
+        ..Default::default()
+    };
+    rules.check_open(vcad_eval::closed::open_part(&name, &positions, &indices).as_slice())?;
 
     let radius = vertices
         .iter()
@@ -551,7 +565,7 @@ pub fn run(args: &KitArgs) -> Result<PathBuf> {
             base.join(&p.mesh)
         };
         if !cache.contains_key(&path) {
-            cache.insert(path.clone(), load_part(&path)?);
+            cache.insert(path.clone(), load_part(&path, args.allow_open)?);
         }
         let (vertices, triangles, radius, z_centre) = cache[&path].clone();
         parts.push(Placed {
@@ -705,6 +719,7 @@ mod tests {
         let out = run(&KitArgs {
             spec,
             output: Some(dir.path("kit.3mf")),
+            allow_open: false,
         })
         .expect("kit export");
         let bytes = std::fs::read(&out).unwrap();
@@ -784,11 +799,13 @@ mod tests {
         let a = run(&KitArgs {
             spec: spec.clone(),
             output: Some(dir.path("a.3mf")),
+            allow_open: false,
         })
         .unwrap();
         let b = run(&KitArgs {
             spec,
             output: Some(dir.path("b.3mf")),
+            allow_open: false,
         })
         .unwrap();
         assert_eq!(
@@ -814,6 +831,7 @@ mod tests {
         let err = run(&KitArgs {
             spec,
             output: Some(dir.path("out.3mf")),
+            allow_open: false,
         })
         .expect_err("clash must fail the export");
         let msg = err.to_string();
@@ -835,6 +853,7 @@ mod tests {
         let err = run(&KitArgs {
             spec,
             output: Some(dir.path("out.3mf")),
+            allow_open: false,
         })
         .expect_err("off-bed must fail the export");
         assert!(err.to_string().contains("off the"), "{err}");
@@ -858,6 +877,7 @@ mod tests {
         let out = run(&KitArgs {
             spec,
             output: Some(dir.path("out.3mf")),
+            allow_open: false,
         })
         .expect("two plates must not clash");
         let bytes = std::fs::read(&out).unwrap();
@@ -881,6 +901,7 @@ mod tests {
         let err = run(&KitArgs {
             spec,
             output: Some(dir.path("kit.3mf")),
+            allow_open: false,
         })
         .unwrap_err()
         .to_string();
@@ -892,7 +913,7 @@ mod tests {
         let dir = Dir::new("loonmesh");
         let loon = dir.path("part.loon");
         std::fs::write(&loon, "[cube 10 10 10]").unwrap();
-        let err = load_part(&loon).unwrap_err().to_string();
+        let err = load_part(&loon, false).unwrap_err().to_string();
         assert!(err.contains("must be an STL"), "{err}");
     }
 }

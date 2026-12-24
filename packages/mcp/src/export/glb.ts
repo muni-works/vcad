@@ -28,6 +28,10 @@ interface ExportWasm {
     f32Data: Float32Array,
     u32Data: Uint32Array,
   ): Uint8Array;
+  /** Why a mesh isn't closed (part, open edges, place), or undefined. */
+  openMeshPart(name: string, positions: Float32Array, indices: Uint32Array): string | undefined;
+  /** The same for each open shell of a STEP file. */
+  openStepParts(step: Uint8Array): string[];
   eulerXyzDegToQuat(xDeg: number, yDeg: number, zDeg: number): Float64Array;
 }
 

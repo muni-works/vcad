@@ -39,7 +39,7 @@ describe("isRemoteDeployment / maxInlineExportBytes", () => {
 
 describe("export_cad remote mode", () => {
   // Exercise the delivery branch through a tiny fake engine that returns a
-  // single-part scene with a trivial mesh. The GLB/STL byte writers live in
+  // single-part scene, a tetrahedron. The GLB/STL byte writers live in
   // kernel WASM, so the module still has to be initialized.
   beforeAll(async () => {
     await getKernelWasm();
@@ -51,9 +51,8 @@ describe("export_cad remote mode", () => {
         {
           name: "p",
           mesh: {
-            positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
-            indices: new Uint32Array([0, 1, 2]),
-            normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+            positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+            indices: new Uint32Array([0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3]),
           },
           material: undefined,
         },

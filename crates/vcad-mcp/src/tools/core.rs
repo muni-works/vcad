@@ -94,6 +94,8 @@ enum CoreTool {
         ir: Option<Value>,
         /// Output filename with extension (.stl, .3mf, .vcad, .glb, .step, .stp).
         filename: String,
+        /// Write an STL, 3MF or STEP even if the surface of a part isn't closed. Without it that is an error naming the part, the number of open edges and the place of the longest one.
+        allow_open: Option<bool>,
     },
 }
 
@@ -898,18 +900,25 @@ pub fn core_tools(info: InfoSource) -> Vec<ToolDef> {
                     return Err(ToolError::InvalidArgs(unsupported_export(&ext)));
                 }
                 let doc = resolve_doc(ctx, &args)?;
+                let allow_open = args.get("allow_open").and_then(Value::as_bool) == Some(true);
+                let whole = || -> Result<_, ToolError> {
+                    let scene = evaluate_whole(&doc)?;
+                    if !allow_open {
+                        let open = vcad_eval::closed::open_scene_parts(&doc, &scene);
+                        vcad_eval::closed::refuse_open(&open).map_err(|e| {
+                            ToolError::InvalidArgs(format!(
+                                "{e}. `allow_open: true` writes the file anyway"
+                            ))
+                        })?;
+                    }
+                    Ok(meshes(&doc, &scene))
+                };
                 let bytes = match ext.as_str() {
                     "vcad" => serde_json::to_vec(&doc)
                         .map_err(|e| ToolError::InvalidArgs(e.to_string()))?,
-                    "3mf" => {
-                        let scene = evaluate_whole(&doc)?;
-                        threemf_bytes(&meshes(&doc, &scene))
-                            .map_err(|e| ToolError::InvalidArgs(format!("3mf: {e}")))?
-                    }
-                    _ => {
-                        let scene = evaluate_whole(&doc)?;
-                        stl_bytes(&meshes(&doc, &scene))
-                    }
+                    "3mf" => threemf_bytes(&whole()?)
+                        .map_err(|e| ToolError::InvalidArgs(format!("3mf: {e}")))?,
+                    _ => stl_bytes(&whole()?),
                 };
                 let path = export_path(filename);
                 if let Some(parent) = path.parent() {

@@ -1,0 +1,19 @@
+{
+  "id": "2026-12-24-open-parts-refused",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "feat",
+  "title": "Export stops at a part that isn't closed",
+  "summary": "STL, STEP, 3MF and G-code export now fail when a part's surface has open edges, and name the part, their number and the longest one's place. --allow-open writes the file anyway.",
+  "features": [
+    "export",
+    "stl",
+    "step",
+    "3mf",
+    "gcode",
+    "cli"
+  ],
+  "mcpTools": [
+    "export_cad"
+  ]
+}

@@ -15,13 +15,16 @@ use stepperoni::{StepFile, StepValue};
 use crate::StepError;
 
 /// Edge-use histogram of one `CLOSED_SHELL`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ShellEdgeUse {
     /// Name of the `MANIFOLD_SOLID_BREP` owning the shell, if any.
     pub solid_name: Option<String>,
     /// `uses -> number of EDGE_CURVEs referenced that many times` within
     /// the shell. A watertight shell has only the key `2`.
     pub histogram: BTreeMap<usize, usize>,
+    /// Both ends, in file units, of each edge not used exactly twice, in
+    /// entity-id order.
+    pub open_edges: Vec<([f64; 3], [f64; 3])>,
 }
 
 impl ShellEdgeUse {
@@ -59,7 +62,7 @@ impl fmt::Display for ShellEdgeUse {
 }
 
 /// Edge-use audit over every `CLOSED_SHELL` in a STEP file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EdgeUseReport {
     /// One entry per `CLOSED_SHELL`, in entity-id order.
     pub shells: Vec<ShellEdgeUse>,
@@ -160,6 +163,12 @@ fn edge_use_of(file: &StepFile) -> EdgeUseReport {
                 }
             }
         }
+        let mut open: Vec<u64> = uses
+            .iter()
+            .filter(|(_, n)| **n != 2)
+            .map(|(id, _)| *id)
+            .collect();
+        open.sort_unstable();
         let mut histogram = BTreeMap::new();
         for n in uses.into_values() {
             *histogram.entry(n).or_default() += 1;
@@ -167,9 +176,33 @@ fn edge_use_of(file: &StepFile) -> EdgeUseReport {
         report.shells.push(ShellEdgeUse {
             solid_name: owner.get(&shell_id).cloned(),
             histogram,
+            open_edges: open
+                .into_iter()
+                .map(|id| (edge_end(file, id, 1), edge_end(file, id, 2)))
+                .collect(),
         });
     }
     report
+}
+
+/// The point at one end (argument 1 or 2) of an `EDGE_CURVE`; the origin if
+/// the file doesn't say.
+fn edge_end(file: &StepFile, edge: u64, end: usize) -> [f64; 3] {
+    let arg = |id: u64, n: usize| file.get(id).and_then(|e| e.args.get(n));
+    let point = || {
+        let vertex = *refs(arg(edge, end)).first()?;
+        let StepValue::List(xyz) = arg(*refs(arg(vertex, 1)).first()?, 1)? else {
+            return None;
+        };
+        let number = |v: &StepValue| match v {
+            StepValue::Real(r) => Some(*r),
+            StepValue::Integer(i) => Some(*i as f64),
+            _ => None,
+        };
+        let v: Vec<f64> = xyz.iter().filter_map(number).collect();
+        <[f64; 3]>::try_from(v).ok()
+    };
+    point().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -207,5 +240,11 @@ mod tests {
         let msg = report.open_shells().next().unwrap().to_string();
         assert!(msg.contains("4 of 12 edges"), "{msg}");
         assert!(msg.contains("1x: 4"), "{msg}");
+        let open = &report.shells[0].open_edges;
+        assert_eq!(open.len(), 4);
+        for (a, b) in open {
+            let len: f64 = (0..3).map(|k| (a[k] - b[k]).abs()).sum();
+            assert!((len - 10.0).abs() < 1e-9, "{a:?} {b:?}");
+        }
     }
 }

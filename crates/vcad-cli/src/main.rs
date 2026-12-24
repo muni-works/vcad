@@ -79,6 +79,9 @@ enum Commands {
         /// Output .3mf (defaults to the spec path with a .3mf extension)
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Write a 3MF even if the surface of a part isn't closed
+        #[arg(long)]
+        allow_open: bool,
     },
 
     /// Interactive REPL for building geometry
@@ -120,6 +123,11 @@ enum Commands {
         /// by exactly two faces), which otherwise is a stderr warning.
         #[arg(long)]
         strict_brep: bool,
+        /// Write an STL or STEP even if the surface of a part isn't closed.
+        /// Without this flag that is an error naming the part, the number of
+        /// open edges and the place of the longest one
+        #[arg(long)]
+        allow_open: bool,
         /// Flat pattern: which part, if the file has several
         #[arg(long, value_name = "NAME")]
         part: Option<String>,
@@ -609,6 +617,9 @@ enum Commands {
         /// Print reasoning for smart defaults
         #[arg(long)]
         explain: bool,
+        /// Write the file even if the surface of a part isn't closed
+        #[arg(long)]
+        allow_open: bool,
     },
 
     /// Lint an EXPORTED mesh for FDM printability, in a chosen orientation
@@ -691,6 +702,9 @@ enum Commands {
         /// Output .gcode.3mf (default: next to the input)
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Write a 3MF even if the surface of a part isn't closed
+        #[arg(long)]
+        allow_open: bool,
         /// Don't contact the printer; file checks only
         #[arg(long)]
         offline: bool,
@@ -895,6 +909,7 @@ fn run_command(cli: Cli) -> Result<()> {
             input,
             output,
             strict_brep,
+            allow_open,
             pose,
             pose_file,
             part,
@@ -909,7 +924,11 @@ fn run_command(cli: Cli) -> Result<()> {
                 hole_to_bend,
                 from,
             };
-            export_file(&input, &output, strict_brep, &pose, &flat)?;
+            let rules = ExportRules {
+                strict_brep,
+                allow_open,
+            };
+            export_file(&input, &output, rules, &pose, &flat)?;
         }
         Some(Commands::Route {
             input,
@@ -1109,8 +1128,16 @@ fn run_command(cli: Cli) -> Result<()> {
         Some(Commands::EvalJson { file }) => {
             run_eval_json(&file)?;
         }
-        Some(Commands::Kit { spec, output }) => {
-            kit::run(&kit::KitArgs { spec, output })?;
+        Some(Commands::Kit {
+            spec,
+            output,
+            allow_open,
+        }) => {
+            kit::run(&kit::KitArgs {
+                spec,
+                output,
+                allow_open,
+            })?;
         }
         Some(Commands::Params { command }) => {
             run_params(command)?;
@@ -1187,6 +1214,7 @@ fn run_command(cli: Cli) -> Result<()> {
             bed_temp,
             smart,
             explain,
+            allow_open,
         }) => {
             slice_file(
                 &input,
@@ -1200,6 +1228,10 @@ fn run_command(cli: Cli) -> Result<()> {
                 bed_temp,
                 smart,
                 explain,
+                ExportRules {
+                    allow_open,
+                    ..Default::default()
+                },
             )?;
         }
         Some(Commands::Dfm {
@@ -1283,6 +1315,7 @@ fn run_command(cli: Cli) -> Result<()> {
             output,
             offline,
             confirm_print,
+            allow_open,
         }) => {
             run_print_command(
                 &input,
@@ -1291,6 +1324,10 @@ fn run_command(cli: Cli) -> Result<()> {
                 output,
                 offline,
                 confirm_print,
+                ExportRules {
+                    allow_open,
+                    ..Default::default()
+                },
             )?;
         }
         #[cfg(feature = "printer")]
@@ -1482,10 +1519,44 @@ fn load_posed_document(input: &PathBuf, pose: &[(String, f64)]) -> Result<vcad_i
     Ok(doc)
 }
 
+/// What an export refuses.
+#[derive(Debug, Clone, Copy, Default)]
+struct ExportRules {
+    /// Refuse a STEP with facets or an open shell (`--strict-brep`).
+    strict_brep: bool,
+    /// Write a part whose surface isn't closed (`--allow-open`).
+    allow_open: bool,
+}
+
+impl ExportRules {
+    /// Stop on open parts, or name them on stderr when they are allowed.
+    fn check_open(self, open: &[vcad_eval::closed::OpenPart]) -> Result<()> {
+        if self.allow_open {
+            for part in open {
+                eprintln!("warning: the surface isn't closed: {part}");
+            }
+            return Ok(());
+        }
+        vcad_eval::closed::refuse_open(open)
+            .map_err(|e| anyhow::anyhow!("{e}\n--allow-open writes the file anyway"))
+    }
+}
+
+/// Every mesh of a document, for a format that needs closed parts.
+fn checked_meshes(
+    doc: &vcad_ir::Document,
+    rules: ExportRules,
+) -> Result<Vec<crate::app::EvaluatedMesh>> {
+    let scene = crate::app::evaluate_scene(doc)?;
+    vcad_eval::checked::refuse_uneven_scale(doc, &scene).map_err(anyhow::Error::msg)?;
+    rules.check_open(&vcad_eval::closed::open_scene_parts(doc, &scene))?;
+    Ok(crate::app::scene_meshes(doc, scene))
+}
+
 fn export_file(
     input: &PathBuf,
     output: &PathBuf,
-    strict_brep: bool,
+    rules: ExportRules,
     pose: &[(String, f64)],
     flat: &sheet_dxf::FlatOptions,
 ) -> Result<()> {
@@ -1555,7 +1626,11 @@ fn export_file(
     }
 
     // Evaluate document to get meshes (not needed for loon)
-    let meshes = crate::app::evaluate_document(&doc)?;
+    let meshes = if ext.eq_ignore_ascii_case("stl") {
+        checked_meshes(&doc, rules)?
+    } else {
+        crate::app::evaluate_document(&doc)?
+    };
     // Fail closed: every root failing (warned above) must not leave an empty
     // file and exit 0 — that reads as a successful export of nothing.
     if meshes.iter().all(|m| m.indices.is_empty()) {
@@ -1588,7 +1663,7 @@ fn export_file(
             );
         }
         "step" | "stp" => {
-            export_step(&doc, output, strict_brep)?;
+            export_step(&doc, output, rules)?;
         }
         "urdf" => {
             export_urdf(&doc, output)?;
@@ -3405,8 +3480,8 @@ fn write_glb(doc: &vcad_ir::Document, output: &PathBuf) -> Result<usize> {
     Ok(count)
 }
 
-fn export_step(doc: &vcad_ir::Document, output: &PathBuf, strict_brep: bool) -> Result<()> {
-    let count = write_step_strict(doc, output, strict_brep)?;
+fn export_step(doc: &vcad_ir::Document, output: &PathBuf, rules: ExportRules) -> Result<()> {
+    let count = write_step_checked(doc, output, rules)?;
     println!(
         "Exported STEP ({} solid{}) to {}",
         count,
@@ -3420,20 +3495,21 @@ fn export_step(doc: &vcad_ir::Document, output: &PathBuf, strict_brep: bool) -> 
 /// of solids written. Mesh-only roots are refused by name (existing policy);
 /// print-free so the TUI can surface the error in its status line.
 fn write_step(doc: &vcad_ir::Document, output: &PathBuf) -> Result<usize> {
-    write_step_strict(doc, output, false)
+    write_step_checked(doc, output, ExportRules::default())
 }
 
-/// [`write_step`], with the option to refuse a tessellated result.
+/// [`write_step`], with the options to refuse a tessellated result and to
+/// write an open one.
 ///
 /// Every root whose solid is not a clean analytic B-rep is reported on
 /// stderr, naming the document node and the reason the writer fell back to
 /// facets. With `strict_brep` the same finding is an error instead: a CAM
 /// deliverable that silently arrives as 200 000 triangles is worse than one
 /// that fails to build.
-fn write_step_strict(
+fn write_step_checked(
     doc: &vcad_ir::Document,
     output: &PathBuf,
-    strict_brep: bool,
+    rules: ExportRules,
 ) -> Result<usize> {
     use vcad_kernel::Solid;
 
@@ -3508,7 +3584,7 @@ fn write_step_strict(
             }
         }
     }
-    if strict_brep && !degraded_roots.is_empty() {
+    if rules.strict_brep && !degraded_roots.is_empty() {
         anyhow::bail!(
             "--strict-brep: {} of {} root(s) would be written as tessellated facets: {}",
             degraded_roots.len(),
@@ -3536,7 +3612,7 @@ fn write_step_strict(
         .map_err(|e| anyhow::anyhow!("failed to audit STEP edge use: {e}"))?;
     if !edge_use.is_watertight() {
         let open: Vec<String> = edge_use.open_shells().map(|s| s.to_string()).collect();
-        if strict_brep {
+        if rules.strict_brep {
             anyhow::bail!(
                 "--strict-brep: {} of {} closed shell(s) are not watertight \
                  (every edge must be used by exactly two faces): {}",
@@ -3545,9 +3621,9 @@ fn write_step_strict(
                 open.join("; ")
             );
         }
-        for shell in &open {
-            eprintln!("warning: STEP shell is not watertight, {shell}");
-        }
+        rules.check_open(
+            &vcad_eval::closed::open_step_parts(&buffer).map_err(anyhow::Error::msg)?,
+        )?;
     }
 
     std::fs::write(output, buffer)?;
@@ -4160,14 +4236,12 @@ fn export_urdf(doc: &vcad_ir::Document, output: &PathBuf) -> Result<()> {
 
 /// Export from a document (for REPL use).
 pub fn export_file_from_doc(doc: &vcad_ir::Document, output: &PathBuf) -> Result<()> {
-    let meshes = crate::app::evaluate_document(doc)?;
-
     let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("");
     match ext.to_lowercase().as_str() {
         "stl" => {
             let mut combined_verts = Vec::new();
             let mut combined_idxs = Vec::new();
-            for mesh in &meshes {
+            for mesh in &crate::app::closed_meshes(doc)? {
                 let base_idx = (combined_verts.len() / 3) as u32;
                 combined_verts.extend_from_slice(&mesh.vertices);
                 for idx in &mesh.indices {
@@ -4178,7 +4252,7 @@ pub fn export_file_from_doc(doc: &vcad_ir::Document, output: &PathBuf) -> Result
             std::fs::write(output, stl_bytes)?;
         }
         "step" | "stp" => {
-            export_step(doc, output, false)?;
+            export_step(doc, output, ExportRules::default())?;
         }
         "urdf" => {
             export_urdf(doc, output)?;
@@ -4265,17 +4339,24 @@ fn run_print_command(
     output: Option<PathBuf>,
     offline: bool,
     confirm: bool,
+    rules: ExportRules,
 ) -> Result<()> {
     let ext = input
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("part")
+        .to_string();
     let (vertices, indices) = if ext == "stl" {
-        printer_cmd::load_stl(input)?
+        let (v, i) = printer_cmd::load_stl(input)?;
+        rules.check_open(vcad_eval::closed::open_part(&stem, &v, &i).as_slice())?;
+        (v, i)
     } else {
-        let doc = load_vcad_document(input)?;
-        let meshes = crate::app::evaluate_document(&doc)?;
+        let meshes = checked_meshes(&load_vcad_document(input)?, rules)?;
         let mut v = Vec::new();
         let mut i = Vec::new();
         for m in &meshes {
@@ -4285,11 +4366,6 @@ fn run_print_command(
         }
         (v, i)
     };
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("part")
-        .to_string();
     let fil = print_job::filament(profile)?;
     let job = print_job::prepare(&stem, vertices, indices, fil.clone())?;
     let out = output.unwrap_or_else(|| input.with_file_name(format!("{stem}.gcode.3mf")));
@@ -4346,12 +4422,13 @@ fn slice_file(
     bed_temp: Option<u32>,
     smart: bool,
     explain: bool,
+    rules: ExportRules,
 ) -> Result<()> {
     use vcad_slicer::{SliceResult, SliceSettings};
     use vcad_slicer_gcode::{GcodeSettings, PrinterProfile};
 
     let doc = load_vcad_document(input)?;
-    let meshes = crate::app::evaluate_document(&doc)?;
+    let meshes = checked_meshes(&doc, rules)?;
 
     if meshes.is_empty() {
         anyhow::bail!("No geometry to slice");
@@ -5219,7 +5296,14 @@ mod route_pour_tests {
         recorded["pcb"]["record"] = serde_json::json!({ "origin": "vcad", "y": "up" });
 
         std::fs::write(&input, recorded.to_string()).unwrap();
-        let export = export_file(&input, &output, false, &[], &Default::default()).unwrap_err();
+        let export = export_file(
+            &input,
+            &output,
+            Default::default(),
+            &[],
+            &Default::default(),
+        )
+        .unwrap_err();
         let route = route_file(
             &input,
             &output,
@@ -5262,7 +5346,14 @@ mod route_pour_tests {
         assert!(!output.exists() && !dir.path().join("fab").exists());
 
         std::fs::write(&input, plain.to_string()).unwrap();
-        export_file(&input, &output, false, &[], &Default::default()).unwrap();
+        export_file(
+            &input,
+            &output,
+            Default::default(),
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
         assert!(output.exists());
     }
 
@@ -5361,7 +5452,7 @@ mod route_pour_tests {
         export_file(
             &input,
             &dir.path().join("b.kicad_pcb"),
-            false,
+            ExportRules::default(),
             &[],
             &Default::default(),
         )
@@ -5654,7 +5745,14 @@ mod route_pour_tests {
         };
         let exported = dir.path().join("exp").join("cls.kicad_pcb");
         std::fs::create_dir_all(exported.parent().unwrap()).unwrap();
-        export_file(&src, &exported, false, &[], &Default::default()).unwrap();
+        export_file(
+            &src,
+            &exported,
+            Default::default(),
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
         check(&exported.with_extension("kicad_pro"));
         let routed = dir.path().join("rt").join("cls.kicad_pcb");
         std::fs::create_dir_all(routed.parent().unwrap()).unwrap();
@@ -5909,7 +6007,7 @@ mod tests {
         export_file(
             &src,
             &out,
-            false,
+            ExportRules::default(),
             &[("shoulder".into(), 45.0)],
             &Default::default(),
         )
@@ -6041,7 +6139,8 @@ mod tests {
             std::fs::write(&input, src).unwrap();
             for ext in ["stl", "glb", "step"] {
                 let out = dir.join(format!("out.{ext}"));
-                let r = super::export_file(&input, &out, false, &[], &Default::default());
+                let r =
+                    super::export_file(&input, &out, Default::default(), &[], &Default::default());
                 assert_eq!(r.is_ok(), ok, "{ext} {scale}: {r:?}");
                 assert_eq!(out.exists(), ok, "{ext} {scale}");
                 if let Err(e) = r {
@@ -6876,5 +6975,89 @@ mod floating_floor_tests {
         let message = floating_floor_message(&vertices, &indices).unwrap();
         assert!(message.contains("skipped"), "{message}");
         assert!(message.contains("64801 triangles"), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod closed_export_tests {
+    use super::*;
+
+    /// A tetrahedron with `indices` for its faces, moved up by 2.
+    fn lid(indices: &str) -> vcad_ir::Document {
+        serde_json::from_str(&format!(
+            r#"{{"version":"0.1","materials":{{}},"part_materials":{{}},
+            "nodes":{{
+              "1":{{"id":1,"name":"Lid","op":{{"type":"ImportedMesh",
+                "positions":[0,0,0, 3,0,0, 0,4,0, 0,0,1],"indices":[{indices}]}}}},
+              "2":{{"id":2,"name":null,"op":{{"type":"Translate","child":1,
+                "offset":{{"x":0,"y":0,"z":2}}}}}}}},
+            "roots":[{{"root":2,"material":"default"}}]}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_open_part_is_not_written_unless_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output) = (dir.path().join("lid.vcad"), dir.path().join("lid.stl"));
+        let export = |rules| export_file(&input, &output, rules, &[], &Default::default());
+
+        std::fs::write(&input, lid("0,1,3, 1,2,3, 2,0,3").to_json().unwrap()).unwrap();
+        let e = export(ExportRules::default()).unwrap_err().to_string();
+        assert!(
+            e.contains("'Lid' has 3 open edges, the longest (5 mm) at (0, 4, 2)"),
+            "{e}"
+        );
+        assert!(e.contains("--allow-open"), "{e}");
+        assert!(!output.exists());
+        // The same for G-code and 3MF, sliced from the document or laid out
+        // from its STL.
+        let sliced = ["lid.3mf", "lid.gcode"].map(|f| dir.path().join(f));
+        let slice = |out: &PathBuf, rules| {
+            let (n, p) = (None, "generic");
+            slice_file(
+                &input, out, p, n, None, None, false, None, None, false, false, rules,
+            )
+        };
+        for out in &sliced {
+            let e = slice(out, ExportRules::default()).unwrap_err().to_string();
+            assert!(e.contains("'Lid' has 3 open edges"), "{e}");
+            assert!(!out.exists());
+        }
+        // The REPL's export has no such flag.
+        assert!(export_file_from_doc(&lid("0,1,3, 1,2,3, 2,0,3"), &output).is_err());
+        assert!(!output.exists());
+
+        let allow = ExportRules {
+            allow_open: true,
+            ..Default::default()
+        };
+        export(allow).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap().len(), 84 + 3 * 50);
+        for out in &sliced {
+            slice(out, allow).unwrap();
+            assert!(out.exists());
+        }
+
+        let spec = dir.path().join("kit.json");
+        std::fs::write(&spec, r#"{"parts":[{"mesh":"lid.stl","x":50,"y":50}]}"#).unwrap();
+        let kit = |allow_open| {
+            kit::run(&kit::KitArgs {
+                spec: spec.clone(),
+                output: Some(dir.path().join("kit.3mf")),
+                allow_open,
+            })
+        };
+        let e = kit(false).unwrap_err().to_string();
+        assert!(
+            e.contains("'lid' has 3 open edges, the longest (5 mm) at (0, 4, 2)"),
+            "{e}"
+        );
+        assert!(!dir.path().join("kit.3mf").exists());
+        assert!(kit(true).unwrap().exists());
+
+        std::fs::write(&input, lid("0,2,1, 0,1,3, 1,2,3, 2,0,3").to_json().unwrap()).unwrap();
+        export(ExportRules::default()).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap().len(), 84 + 4 * 50);
     }
 }

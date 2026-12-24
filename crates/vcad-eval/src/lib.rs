@@ -20,6 +20,7 @@ pub mod antenna_extract;
 pub mod cache;
 pub mod cavity_extract;
 pub mod checked;
+pub mod closed;
 pub mod convert;
 pub mod diff;
 pub mod empty_difference;

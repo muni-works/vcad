@@ -894,7 +894,7 @@ impl App {
     pub fn export_stl(&self, path: &PathBuf) -> Result<()> {
         let mut combined_verts = Vec::new();
         let mut combined_idxs = Vec::new();
-        for mesh in &evaluate_document(&self.document)? {
+        for mesh in &closed_meshes(&self.document)? {
             let base_idx = (combined_verts.len() / 3) as u32;
             combined_verts.extend_from_slice(&mesh.vertices);
             for idx in &mesh.indices {
@@ -1304,8 +1304,18 @@ pub fn evaluate_document(doc: &Document) -> Result<Vec<EvaluatedMesh>> {
     Ok(scene_meshes(doc, scene))
 }
 
+/// [`evaluate_document`] for an STL: an error if the surface of a part isn't
+/// closed.
+pub fn closed_meshes(doc: &Document) -> Result<Vec<EvaluatedMesh>> {
+    let scene = evaluate_scene(doc)?;
+    vcad_eval::checked::refuse_uneven_scale(doc, &scene).map_err(anyhow::Error::msg)?;
+    vcad_eval::closed::refuse_open(&vcad_eval::closed::open_scene_parts(doc, &scene))
+        .map_err(anyhow::Error::msg)?;
+    Ok(scene_meshes(doc, scene))
+}
+
 /// Every mesh of an evaluated scene: root parts, then placed instances.
-fn scene_meshes(doc: &Document, scene: vcad_eval::EvaluatedScene) -> Vec<EvaluatedMesh> {
+pub fn scene_meshes(doc: &Document, scene: vcad_eval::EvaluatedScene) -> Vec<EvaluatedMesh> {
     let placed = placed_instance_meshes(doc, &scene);
     scene
         .parts

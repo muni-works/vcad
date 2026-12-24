@@ -714,6 +714,37 @@ fn native_exports_refuse_an_unevenly_scaled_ball() {
     assert!(failures.contains("can't be scaled like this"), "{r}");
 }
 
+#[test]
+fn native_exports_refuse_an_open_part_unless_allowed() {
+    let fake = Arc::new(FakeApp::default());
+    let doc = serde_json::from_value(json!({
+        "version": "0.1", "materials": {}, "part_materials": {},
+        "nodes": {"1": {"id": 1, "name": "Lid", "op": {"type": "ImportedMesh",
+            "positions": [0,0,0, 3,0,0, 0,4,0, 0,0,1], "indices": [0,1,3, 1,2,3, 2,0,3]}}},
+        "roots": [{"root": 1, "material": "default"}],
+    }))
+    .unwrap();
+    let front = fake.open(doc, Some("Lid")).unwrap();
+    let h = H::new(Server::new(
+        Arc::new(AppStore::with_bridge(fake.clone())),
+        ServerConfig::default(),
+    ));
+    let out = tempfile::tempdir().unwrap();
+    for name in ["lid.stl", "lid.3mf"] {
+        let path = out.path().join(name);
+        let mut args = json!({"document_id": front.0, "filename": path.to_str().unwrap()});
+        let r = h.call("export_cad", args.clone()).to_string();
+        assert!(
+            r.contains("'Lid' has 3 open edges, the longest (5 mm) at (0, 4, 0)"),
+            "{r}"
+        );
+        assert!(!path.exists(), "{name}");
+        args["allow_open"] = json!(true);
+        h.ok("export_cad", args);
+        assert!(path.exists(), "{name}");
+    }
+}
+
 // ── Solver tools reach the app's panel ───────────────────────────────
 
 #[test]

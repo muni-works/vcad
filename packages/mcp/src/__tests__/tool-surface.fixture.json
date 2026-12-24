@@ -1841,6 +1841,10 @@
             "type": "number"
           },
           "description": "Pose the assembly before evaluating: map of joint id (or joint name) → state — degrees for revolute/ball joints, mm for sliders. Joints not listed keep their stored state, so omitting this renders the document exactly as stored. States outside a joint's declared limits are clamped and reported in `pose.warnings`; an unknown joint key is an error."
+        },
+        "allow_open": {
+          "type": "boolean",
+          "description": "Write an STL or STEP even if the surface of a part isn't closed. Without it that is an error naming the part, the number of open edges and the place of the longest one. A file with an open part is no use for making it."
         }
       },
       "required": [

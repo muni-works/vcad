@@ -7682,6 +7682,20 @@ pub fn document_to_step_buffer(doc_json: &str) -> Result<Vec<u8>, JsError> {
     vcad_kernel::Solid::solids_to_step_buffer(&refs).map_err(|e| JsError::new(&e.to_string()))
 }
 
+/// Why the surface of a part isn't closed, or nothing if it is: the number of
+/// open edges and the place of the longest one.
+#[wasm_bindgen(js_name = openMeshPart)]
+pub fn open_mesh_part(name: &str, positions: &[f32], indices: &[u32]) -> Option<String> {
+    vcad_eval::closed::open_part(name, positions, indices).map(|p| p.to_string())
+}
+
+/// The same for each open shell of a STEP file.
+#[wasm_bindgen(js_name = openStepParts)]
+pub fn open_step_parts(step: &[u8]) -> Result<Vec<String>, JsError> {
+    let open = vcad_eval::closed::open_step_parts(step).map_err(|e| JsError::new(&e))?;
+    Ok(open.iter().map(ToString::to_string).collect())
+}
+
 /// Enumerate the B-rep faces of every visible scene root.
 ///
 /// The mesh-based inspection tools (`inspect_cad`, `measure`) are

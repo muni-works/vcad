@@ -6,6 +6,7 @@ import { refuseMissingParts, type Engine } from "@vcad/engine";
 import type { Document, Transform3D } from "@vcad/ir";
 import { writeFileSync } from "node:fs";
 import { toStlBytes } from "../export/stl.js";
+import { refuseOpenScene, refuseOpenStep } from "../export/closed.js";
 import { toGlbBytes } from "../export/glb.js";
 import { sceneExportUnits, withPartsOnce } from "../export/scene-units.js";
 import { resolveWithinRoot } from "./safe-path.js";
@@ -102,6 +103,13 @@ export const exportCadSchema = {
         "export those as STL.",
     },
     joint_state: jointStateSchemaProp,
+    allow_open: {
+      type: "boolean" as const,
+      description:
+        "Write an STL or STEP even if the surface of a part isn't closed. Without it that is an " +
+        "error naming the part, the number of open edges and the place of the longest one. A file " +
+        "with an open part is no use for making it.",
+    },
   },
   required: ["filename"],
 };
@@ -137,6 +145,7 @@ export function exportCad(
   // Export the posed assembly, not just the zero pose.
   const { doc: ir, pose } = applyJointState(stored, args.joint_state);
   const filename = String(args.filename ?? "");
+  const allowOpen = args.allow_open === true;
 
   // STEP: BRep-preserving export. Sheet-metal documents export the FOLDED
   // body (true cylindrical bend faces — the zero-data-entry upload path for
@@ -165,6 +174,7 @@ export function exportCad(
         );
       }
       const bytes = new TextEncoder().encode(foldedStep);
+      if (!allowOpen) refuseOpenStep(bytes);
       return deliver(filename, bytes, {
         format: stepExt,
         parts: 1,
@@ -174,6 +184,7 @@ export function exportCad(
     // General path: BRep evaluation of scene roots. Throws with the
     // offending root names when a part is mesh-only (e.g. imported mesh).
     const bytes = engine.documentStep(ir);
+    if (!allowOpen) refuseOpenStep(bytes);
     return deliver(filename, bytes, {
       format: stepExt,
       note: "BRep AP214 export — analytic faces (planes/cylinders/spheres/cones/tori/NURBS) preserved through booleans; ready for CNC quoting.",
@@ -212,6 +223,7 @@ export function exportCad(
 
   switch (ext) {
     case "stl":
+      if (!allowOpen) refuseOpenScene(scene, once);
       bytes = toStlBytes(scene, filename);
       break;
     case "glb":
