@@ -143,7 +143,7 @@ function sameHole(a: P2[], b: P2[]): boolean {
  * mirror image: calling a left-hand and a right-hand bracket "one pattern × 2"
  * would send the shop half the parts it needs, backwards.
  */
-function* placings(a: P2[], b: P2[]): Generator<{ turn: number; move: (p: P2) => P2 }> {
+function* placings(a: P2[], b: P2[]): Generator<{ turned: boolean; move: (p: P2) => P2 }> {
   const n = a.length;
   if (n < 3 || b.length !== n) return;
   const middle = (ring: P2[]) => [0, 1].map((k) => ring.reduce((sum, p) => sum + p[k]!, 0) / n) as P2;
@@ -159,13 +159,15 @@ function* placings(a: P2[], b: P2[]): Generator<{ turn: number; move: (p: P2) =>
       along += px * qx + py * qy;
       across += px * qy - py * qx;
     });
-    const turn = Math.atan2(across, along);
-    const [c, s] = [Math.cos(turn), Math.sin(turn)];
+    const size = Math.hypot(along, across);
+    const [c, s] = [along / size, across / size];
     const move = ([x, y]: P2): P2 => [
       mb[0] + c * (x - ma[0]) - s * (y - ma[1]),
       mb[1] + s * (x - ma[0]) + c * (y - ma[1]),
     ];
-    if (a.every((p, i) => apart(move(p), b[(i + k) % n]!) <= SAME_MM)) yield { turn, move };
+    if (a.every((p, i) => apart(move(p), b[(i + k) % n]!) <= SAME_MM)) {
+      yield { turned: c < 0 || !near(s, 0, 1e-6), move };
+    }
   }
 }
 
@@ -180,7 +182,7 @@ function samePattern(a: SheetMetalFromSolid, b: SheetMetalFromSolid): boolean {
   const [ra, rb] = [fa, fb].map((f) => (f.silhouette_2d ?? []) as P2[][]);
   if (!near(a.thickness, b.thickness, 1e-3) || !ra[0] || !rb[0]) return false;
   const [edgeA, edgeB] = [fa.edge_holes ?? [], fb.edge_holes ?? []];
-  for (const { turn, move } of placings(ra[0], rb[0])) {
+  for (const { turned, move } of placings(ra[0], rb[0])) {
     const holes = paired(ra.slice(1).map((r) => r.map(move)), rb.slice(1), sameHole);
     const bends =
       holes &&
@@ -213,7 +215,7 @@ function samePattern(a: SheetMetalFromSolid, b: SheetMetalFromSolid): boolean {
     if (edgeA.length === 0 && edgeB.length === 0) return true;
     // Edge holes are listed where they are in the part, so both parts have to
     // lie the same way.
-    const still = near(turn, 0, 1e-6) && apart(move([0, 0]), [0, 0]) <= SAME_MM;
+    const still = !turned && apart(move([0, 0]), [0, 0]) <= SAME_MM;
     const at = (p: number[], q: number[]) => p.every((x, i) => near(x, q[i]!));
     const drawn = at(fa.drawn_from?.normal ?? [], fb.drawn_from?.normal ?? []);
     const edges = paired(
