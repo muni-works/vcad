@@ -67,6 +67,8 @@ interface FlatPatternGroup {
     solid_volume_mm3: number;
     recovered_volume_mm3: number;
     error_frac: number;
+    /** The finished DXF folded back up and compared with the solid. */
+    fold_check: SheetMetalFromSolid["flatPattern"]["fold_check"];
     status: "verified";
   };
   violations: SheetMetalFromSolid["violations"];
