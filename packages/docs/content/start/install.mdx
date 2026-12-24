@@ -51,7 +51,7 @@ vcad import-step <input.step> <output.vcad>
 vcad info <input.vcad>
 ```
 
-`export` evaluates the parametric document and writes the result to the target format, inferred from the file extension. STL and STEP export, and the 3MF and G-code files of `slice`, `kit` and `print`, stop with an error if the surface of a part isn't closed, naming the part, the number of open edges and the place of the longest one; `--allow-open` writes the file anyway. `import-step` reads a STEP AP214 file and converts it into a `.vcad` document you can open in the web app or manipulate in Rust. `info` prints a summary of the document: part count, operation count, bounding box, and total volume.
+`export` evaluates the parametric document and writes the result to the target format, inferred from the file extension. STL and STEP export, and the 3MF and G-code files of `slice`, `kit` and `print`, stop with an error if the surface of a part isn't closed, naming the part, the number of open edges and the place of the longest one; `--allow-open` writes the file anyway. For STL, 3MF and G-code files, a warning names parts with faces back to back and no material between them, and where. `import-step` reads a STEP AP214 file and converts it into a `.vcad` document you can open in the web app or manipulate in Rust. `info` prints a summary of the document: part count, operation count, bounding box, and total volume.
 
 The CLI is useful for CI/CD pipelines (convert on commit), batch processing (export a directory of `.vcad` files to STL), and quick inspection without opening the browser.
 

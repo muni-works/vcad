@@ -44,7 +44,7 @@ impl fmt::Display for OpenPart {
 }
 
 /// Up to three decimals, without trailing zeros.
-fn short(v: f64) -> f64 {
+pub(crate) fn short(v: f64) -> f64 {
     (v * 1e3).round() / 1e3 + 0.0
 }
 
@@ -109,6 +109,15 @@ fn summary(name: &str, open: impl Iterator<Item = ([f64; 3], [f64; 3])>) -> Opti
 
 /// Check every part and placed instance of an evaluated document.
 pub fn open_scene_parts(doc: &Document, scene: &EvaluatedScene) -> Vec<OpenPart> {
+    named_meshes(doc, scene, open_part)
+}
+
+/// Run a check over every part and placed instance of an evaluated document.
+pub(crate) fn named_meshes<T>(
+    doc: &Document,
+    scene: &EvaluatedScene,
+    check: impl Fn(&str, &[f32], &[u32]) -> Option<T>,
+) -> Vec<T> {
     let roots: Vec<_> = doc
         .roots
         .iter()
@@ -119,14 +128,14 @@ pub fn open_scene_parts(doc: &Document, scene: &EvaluatedScene) -> Vec<OpenPart>
             .then(|| root_name(doc, roots[i].root))
             .flatten()
             .unwrap_or_else(|| format!("part_{}", i + 1));
-        open_part(&name, &p.mesh.positions, &p.mesh.indices)
+        check(&name, &p.mesh.positions, &p.mesh.indices)
     });
     let placed = crate::placed_instance_meshes(doc, scene);
     parts
         .chain(
             placed
                 .iter()
-                .filter_map(|(name, m)| open_part(name, &m.positions, &m.indices)),
+                .filter_map(|(name, m)| check(name, &m.positions, &m.indices)),
         )
         .collect()
 }

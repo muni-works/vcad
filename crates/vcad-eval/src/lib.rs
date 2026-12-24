@@ -26,6 +26,7 @@ pub mod diff;
 pub mod empty_difference;
 pub mod empty_root;
 pub mod evaluate;
+pub mod film;
 pub mod incremental;
 pub mod kinematics;
 pub mod mesh_inline;

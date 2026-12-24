@@ -1550,6 +1550,9 @@ fn checked_meshes(
     let scene = crate::app::evaluate_scene(doc)?;
     vcad_eval::checked::refuse_uneven_scale(doc, &scene).map_err(anyhow::Error::msg)?;
     rules.check_open(&vcad_eval::closed::open_scene_parts(doc, &scene))?;
+    for film in vcad_eval::film::scene_films(doc, &scene) {
+        eprintln!("warning: {film}");
+    }
     Ok(crate::app::scene_meshes(doc, scene))
 }
 
