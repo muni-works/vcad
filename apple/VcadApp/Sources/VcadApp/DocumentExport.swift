@@ -34,16 +34,21 @@ enum DocumentExportFormat: CaseIterable, Sendable {
 /// A kernel call's failure: `vcad_last_error`'s message.
 struct KernelError: Error, Equatable, CustomStringConvertible {
     let message: String
-    init(_ message: String) { self.message = message }
+    /// The export was refused because the surface of a part isn't closed.
+    let isOpen: Bool
+    init(_ message: String, isOpen: Bool = false) { self.message = message; self.isOpen = isOpen }
     var description: String { message }
     /// The render was cancelled through its progress callback.
     var isCancelled: Bool { message == "cancelled" }
 }
 
 enum KernelExport {
-    /// Write `json` to `url` as `format`. Blocking; returns parts written.
+    /// Write `json` to `url` as `format`. Blocking; returns parts written. An STL
+    /// or STEP with a part whose surface isn't closed needs `allowOpen`.
     nonisolated static func export(json: Data, baseDir: String?, to url: URL,
-                                   format: DocumentExportFormat) -> Result<Int, KernelError> {
+                                   format: DocumentExportFormat,
+                                   allowOpen: Bool = false) -> Result<Int, KernelError> {
+        let code = format.ffiCode | (allowOpen ? UInt32(VCAD_EXPORT_ALLOW_OPEN) : 0)
         let base = Array((baseDir ?? "").utf8)
         let out = Array(url.path.utf8)
         let n: Int32 = json.withUnsafeBytes { raw in
@@ -52,11 +57,12 @@ enum KernelExport {
                 out.withUnsafeBufferPointer { o in
                     vcad_export_document(doc.baseAddress, doc.count,
                                          b.count > 0 ? b.baseAddress : nil, b.count,
-                                         o.baseAddress, o.count, format.ffiCode)
+                                         o.baseAddress, o.count, code)
                 }
             }
         }
-        return n > 0 ? .success(Int(n)) : .failure(KernelError(vcadLastError("\(format.label) export failed")))
+        return n > 0 ? .success(Int(n))
+            : .failure(KernelError(vcadLastError("\(format.label) export failed"), isOpen: n == VCAD_EXPORT_OPEN))
     }
 }
 
@@ -144,7 +150,7 @@ extension EditorModel {
 
     /// File ▸ Export as `format`, off the main thread. A source with no
     /// document (the sandbox) still exports STL from the on-screen meshes.
-    func exportDocument(as format: DocumentExportFormat, to url: URL) {
+    func exportDocument(as format: DocumentExportFormat, to url: URL, allowOpen: Bool = false) {
         guard let json = exportableDocumentData() else {
             if format == .stl, exportSTL(to: url) { return }
             presentExportError("Nothing to export as \(format.label).")
@@ -152,15 +158,19 @@ extension EditorModel {
         }
         let base = exportBaseDir
         Task.detached(priority: .userInitiated) {
-            let result = KernelExport.export(json: json, baseDir: base, to: url, format: format)
+            let result = KernelExport.export(json: json, baseDir: base, to: url, format: format, allowOpen: allowOpen)
             await MainActor.run {
-                if case let .failure(error) = result { presentExportError(error.message) }
+                guard case let .failure(error) = result else { return }
+                presentExportError(error.message, anyway: error.isOpen ? {
+                    self.exportDocument(as: format, to: url, allowOpen: true)
+                } : nil)
             }
         }
     }
 }
 
-@MainActor private func presentExportError(_ message: String) {
+/// `anyway` adds a second button that repeats this one export without the check.
+@MainActor func presentExportError(_ message: String, anyway: (@MainActor () -> Void)? = nil) {
     #if !os(macOS)
     GlassUI.shared.flash("Export failed: \(message)", symbol: "exclamationmark.triangle")
     #else
@@ -168,10 +178,14 @@ extension EditorModel {
     alert.alertStyle = .warning
     alert.messageText = "Export failed"
     alert.informativeText = message
+    if anyway != nil {
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Export Anyway")
+    }
     if let host = ReleaseWindowController.shared.hostWindow, host.styleMask.contains(.titled) {
-        alert.beginSheetModal(for: host)
-    } else {
-        alert.runModal()
+        alert.beginSheetModal(for: host) { if $0 == .alertSecondButtonReturn { anyway?() } }
+    } else if alert.runModal() == .alertSecondButtonReturn {
+        anyway?()
     }
     #endif
 }
