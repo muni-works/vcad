@@ -577,3 +577,56 @@ fn a_nested_sheet_is_read_back_and_compared() {
         assert!(check_nested_dxf(&bad, &parts).is_err(), "{what}");
     }
 }
+
+/// A sloped flange with a hole, drawn as an ordinary solid. The hole's thin
+/// triangles split the sloped face, and a hole could make 60° read as 120°.
+#[test]
+fn a_solid_with_a_hole_in_a_sloped_flange_unfolds_at_every_angle() {
+    use vcad_kernel::sheet_export::export_sheet_solid;
+    use vcad_kernel::sheet_json::sheet_metal_model;
+    let (t, r, k) = (4.0, 4.0, 0.43);
+    for degrees in [15.0, 30.0, 45.0, 60.0, 75.0, 120.0, 135.0, 150.0_f64] {
+        for other in [None, Some(90.0_f64), Some(60.0)] {
+            let mut ops = vec![
+                json!({"type": "BaseFlangeRect", "width": 150, "depth": 70, "thickness": t,
+                       "material": "al-soft"}),
+                json!({"type": "EdgeFlange", "panelId": 0, "edgeIndex": 1, "length": 45,
+                       "angle": degrees.to_radians(), "radius": r, "direction": "Up", "manualK": k}),
+                json!({"type": "Cut", "panelId": 1, "shape":
+                       {"type": "Circle", "center": {"x": 20, "y": 25}, "radius": 2.75}}),
+            ];
+            let mut turned = degrees;
+            let mut hand = 150.0 + 45.0;
+            if let Some(o) = other {
+                ops.push(
+                    json!({"type": "EdgeFlange", "panelId": 0, "edgeIndex": 3, "length": 35,
+                       "angle": o.to_radians(), "radius": r, "direction": "Down", "manualK": k}),
+                );
+                turned += o;
+                hand += 35.0;
+            }
+            hand += turned.to_radians() * (r + k * t);
+            let what = format!("{degrees} and {other:?}");
+            let model = sheet_metal_model(&json!(ops).to_string()).unwrap();
+            let solid = vcad_kernel::folded_sheet_solid(&model, 32).unwrap();
+            // Far from the origin, where rounding is coarser.
+            let solid = solid.translate(700.0, -300.0, 90.0);
+            let out = export_sheet_solid(&solid, "al-soft", Some(k))
+                .unwrap_or_else(|why| panic!("{what}: {why}"));
+            let [a, b] = out.facts.size;
+            assert!(
+                (a.max(b) - hand).abs() < 0.06,
+                "{what}: {a} x {b}, by hand {hand}"
+            );
+            assert!((a.min(b) - 70.0).abs() < 0.01, "{what}");
+            assert_eq!(out.facts.holes.len(), 1, "{what}");
+            let mut angles: Vec<f64> = out.bends.iter().map(|b| b.angle.to_degrees()).collect();
+            angles.sort_by(f64::total_cmp);
+            let mut wanted: Vec<f64> = std::iter::once(degrees).chain(other).collect();
+            wanted.sort_by(f64::total_cmp);
+            for (a, w) in angles.iter().zip(&wanted) {
+                assert!((a - w).abs() < 0.05, "{what}: {angles:?}");
+            }
+        }
+    }
+}

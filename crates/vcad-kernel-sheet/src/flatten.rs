@@ -389,12 +389,30 @@ fn build_tris(verts: &[Point3], tris: &[[usize; 3]]) -> Vec<Tri> {
 
 /// Edge-connected planar clusters. Two triangles join only if they share an
 /// edge *and* agree on the plane, so coplanar-but-disjoint faces stay apart.
+///
+/// A triangle thinner than the plane tolerance has no direction of its own,
+/// only rounding noise. It belongs to the face its corners lie on; left out, a
+/// row of them would cut that face in two.
 fn cluster_planes(
     tri: &[Tri],
+    verts: &[Point3],
     edges: &HashMap<(usize, usize), Vec<usize>>,
     opts: &FlattenOptions,
 ) -> (Vec<Cluster>, Vec<usize>) {
     let cos_tol = opts.plane_angle_tol_deg.to_radians().cos();
+    let sliver: Vec<bool> = tri
+        .iter()
+        .map(|t| {
+            let side = |k: usize| (verts[t.v[(k + 1) % 3]] - verts[t.v[k]]).norm();
+            let longest = side(0).max(side(1)).max(side(2));
+            2.0 * t.area < opts.plane_offset_tol * longest
+        })
+        .collect();
+    let lies_on = |t: usize, cl: &Cluster| {
+        tri[t].v.iter().all(|&v| {
+            ((verts[v] - Point3::origin()).dot(cl.n) - cl.d).abs() <= opts.plane_offset_tol
+        })
+    };
     let mut owner = vec![usize::MAX; tri.len()];
     let mut clusters: Vec<Cluster> = Vec::new();
     // Seed from the largest triangles so cluster planes are well conditioned.
@@ -423,10 +441,10 @@ fn cluster_planes(
                     if owner[nb] != usize::MAX {
                         continue;
                     }
-                    if tri[nb].n.dot(cl.n) < cos_tol {
-                        continue;
-                    }
-                    if (tri[nb].d - cl.d).abs() > opts.plane_offset_tol {
+                    // Measured at the corners. The two planes' distances from
+                    // the origin differ by the noise in their directions times
+                    // how far away the part is.
+                    if !(sliver[nb] || tri[nb].n.dot(cl.n) >= cos_tol) || !lies_on(nb, &cl) {
                         continue;
                     }
                     owner[nb] = cid;
@@ -549,7 +567,7 @@ fn flatten_solid_checked(
     let volume = mesh_volume(&verts, &faces).abs();
     let tri = build_tris(&verts, &faces);
     let edges = edge_map(&faces);
-    let (clusters, owner) = cluster_planes(&tri, &edges, opts);
+    let (clusters, owner) = cluster_planes(&tri, &verts, &edges, opts);
 
     let total_area: f64 = tri.iter().map(|t| t.area).sum();
     let min_face_area = total_area * 1.0e-4;
@@ -1134,6 +1152,35 @@ fn detect_bend(
         )));
     }
 
+    // Project each tangent line onto its own panel's mid-plane so it lands in
+    // that panel's 2D frame exactly.
+    let onto = |p: Point3, g: &PanelGeo| -> Point3 {
+        let r = p - g.origin;
+        p - g.normal * r.dot(g.normal)
+    };
+    let hinge_parent = (onto(h0, &geo[i]), onto(h1, &geo[i]));
+    let hinge_child = (onto(c0, &geo[j]), onto(c1, &geo[j]));
+
+    // The angle between the way the sheet runs out of one panel and into the
+    // other. The two normals alone can't tell it from its supplement: which
+    // face of a panel is called the outer one depends on their areas, and a
+    // hole can swap them on one panel and not on the other.
+    let across = hinge_child.0 - hinge_parent.0;
+    let across = across - axis * across.dot(axis);
+    let onward = |n: Vec3| {
+        let d = axis.cross(n);
+        if d.dot(across) < 0.0 {
+            d * -1.0
+        } else {
+            d
+        }
+    };
+    let angle = if across.norm() > 1e-3 * thickness {
+        onward(ni).dot(onward(nj)).clamp(-1.0, 1.0).acos()
+    } else {
+        angle
+    };
+
     // Radius from the arc's own area: A = θ·R·W for each cylindrical surface.
     // The inner surface is the one that touches both panels' inner faces.
     let inner = bridging
@@ -1170,20 +1217,14 @@ fn detect_bend(
         )));
     }
 
-    // Project each tangent line onto its own panel's mid-plane so it lands in
-    // that panel's 2D frame exactly.
-    let onto = |p: Point3, g: &PanelGeo| -> Point3 {
-        let r = p - g.origin;
-        p - g.normal * r.dot(g.normal)
-    };
     Ok(Some(RawBend {
         parent: i,
         child: j,
         angle,
         radius,
         length,
-        hinge_parent: (onto(h0, &geo[i]), onto(h1, &geo[i])),
-        hinge_child: (onto(c0, &geo[j]), onto(c1, &geo[j])),
+        hinge_parent,
+        hinge_child,
     }))
 }
 
