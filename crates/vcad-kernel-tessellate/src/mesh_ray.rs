@@ -5,7 +5,7 @@
 //! pipeline can classify its own output; the booleans crate re-exports
 //! everything for its callers.
 
-use std::collections::HashMap;
+use vcad_kernel_math::hash::HashMap;
 
 use vcad_kernel_math::Point3;
 
@@ -443,7 +443,7 @@ pub fn strip_membranes_once(mesh: &mut TriangleMesh) -> bool {
     // casting entirely. (A sealed two-cell complex would slip through,
     // but the defects this pass exists for always break edge pairing.)
     {
-        let mut counts: HashMap<(u32, u32), (u32, i32)> = HashMap::new();
+        let mut counts: HashMap<(u32, u32), (u32, i32)> = HashMap::default();
         for t in mesh.indices.chunks(3) {
             for k in 0..3 {
                 let (a, b) = (t[k], t[(k + 1) % 3]);

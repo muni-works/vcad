@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-23-same-file-every-run",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "The same part always exports the same file",
+  "summary": "Exporting a part twice could give two different files: the order of triangles was random, and on a busy computer a part with many cuts could be cut in another way. Both are fixed.",
+  "features": ["export", "boolean"]
+}

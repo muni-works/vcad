@@ -512,7 +512,7 @@ fn solids_with_no_right_flat_are_refused() {
     println!("hole in the bend: {why}");
 
     // The bend is 12 wide in the middle. Beside it and two notches the flange
-    // runs on 3 mm past the bend line, where the flat has no room for it.
+    // runs on 3 mm past the bend line.
     let past = block([8.0, 0.0, 19.0], [60.0, 4.0, 31.0])
         .union(&block([14.0, 0.0, 0.0], [60.0, 4.0, 50.0]))
         .union(&bend(19.0, 31.0))
@@ -520,6 +520,172 @@ fn solids_with_no_right_flat_are_refused() {
         .union(&block([0.0, 10.0, 0.0], [4.0, 40.0, 50.0]))
         .union(&block([0.0, 5.0, 0.0], [4.0, 14.0, 17.5]))
         .union(&block([0.0, 5.0, 32.5], [4.0, 14.0, 50.0]));
-    let why = flatten(&past).expect_err("flange past the bend line");
-    println!("past the bend line: {why}");
+    // There the flat keeps its size, with a gap between flange and base.
+    let mut is = flatten(&past).unwrap();
+    is.sort_by(f64::total_cmp);
+    assert!((is[1] - 93.048).abs() < 0.01, "{is:?}");
+}
+
+#[test]
+fn a_hem_is_an_error() {
+    let out = evaluate_sheet_metal_chain(
+        r#"[{"type":"BaseFlangeRect","width":100,"depth":50,"thickness":1.0,"material":"al-soft"},
+            {"type":"Hem","panelId":0,"edgeIndex":0,"kind":"Closed","length":8,"direction":"Up"}]"#,
+    );
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let why = out["error"].as_str().unwrap();
+    assert!(why.contains("hems can't be checked yet"), "{why}");
+    assert_eq!(out["dxf"], "");
+}
+
+/// Centres of the holes in a DXF.
+fn hole_centres(cuts: &[Vec<[f64; 2]>]) -> Vec<[f64; 2]> {
+    let middle = |p: &[[f64; 2]], k: usize| {
+        let of = |f: fn(f64, f64) -> f64, s| p.iter().map(|q| q[k]).fold(s, f);
+        0.5 * (of(f64::max, f64::NEG_INFINITY) + of(f64::min, f64::INFINITY))
+    };
+    cuts[1..]
+        .iter()
+        .map(|h| [middle(h, 0), middle(h, 1)])
+        .collect()
+}
+
+/// Plates with one or two folded ends and round holes in every flange, by
+/// hand: length of the flat, and how far every flange hole is from the one in
+/// the base.
+#[test]
+fn holes_in_flanges_land_where_worked_out_by_hand() {
+    // Thickness, inside radius, K-factor, fold directions of the two ends.
+    let plates: [(f64, f64, f64, &[&'static str]); 5] = [
+        (4.0, 4.0, 0.435, &["Up", "Up"]),
+        (3.0, 4.5, 0.42, &["Down", "Down"]),
+        (2.0, 2.0, 0.44, &["Down", "Down"]),
+        (4.5, 6.75, 0.42, &["Down", "Down"]),
+        (8.0, 12.0, 0.42, &["Up"]),
+    ];
+    const FLANGE: f64 = 45.0;
+    // The base hole, and each flange hole: from the bend, and along it.
+    let base_hole = [31.0, 22.0];
+    let flange_holes = [(18.0, 20.0), (26.0, 47.0)];
+    for (t, r, k, folds) in plates {
+        let what = format!("t {t} r {r}, {folds:?}");
+        let mut part = parts().swap_remove(0);
+        part.flanges = folds
+            .iter()
+            .zip([1, 3])
+            .map(|(&d, edge)| (0, edge, FLANGE, FRAC_PI_2, d))
+            .collect();
+        let mut solid = folded_sheet_solid(&model(&part, t, r, k), 32).unwrap();
+        let reach = r + 0.5 * t;
+        for (i, &fold) in folds.iter().enumerate() {
+            let (d, y) = flange_holes[i];
+            let x = [WIDE + reach, -reach][i];
+            // "Up" folds the base's flange to -Z.
+            let z = (reach + d) * if fold == "Up" { -1.0 } else { 1.0 };
+            let drill = Solid::cylinder(3.0, 2.0 * t, 48)
+                .rotate(0.0, 90.0, 0.0)
+                .translate(x - t, y, z);
+            solid = solid.difference(&drill);
+        }
+        let mesh = solid.to_mesh(96);
+        let positions: Vec<f64> = mesh.vertices.iter().map(|&x| f64::from(x)).collect();
+        let request = serde_json::json!({
+            "positions": positions, "indices": mesh.indices, "manualK": k,
+        });
+        let out: serde_json::Value =
+            serde_json::from_str(&flatten_solid_to_sheet_metal(&request.to_string())).unwrap();
+        assert!(out["error"].is_null(), "{what}: {}", out["error"]);
+        let cuts = polylines(out["dxf"].as_str().unwrap());
+        let allowance = FRAC_PI_2 * (r + k * t);
+        let long = WIDE + folds.len() as f64 * (FLANGE + allowance);
+        let is = size(&cuts[0], 0).max(size(&cuts[0], 1));
+        assert!((is - long).abs() < 0.05, "{what}: {is}, by hand {long}");
+
+        let holes = hole_centres(&cuts);
+        assert_eq!(holes.len(), 1 + folds.len(), "{what}");
+        let apart = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        for i in 0..folds.len() {
+            let (d, y) = flange_holes[i];
+            let to_edge = [WIDE - base_hole[0], base_hole[0]][i];
+            let hand = (to_edge + allowance + d).hypot(y - base_hole[1]);
+            assert!(
+                holes
+                    .iter()
+                    .any(|&a| holes.iter().any(|&b| (apart(a, b) - hand).abs() < 0.05)),
+                "{what}: no two holes are {hand} apart: {holes:?}"
+            );
+        }
+    }
+}
+
+/// A part whose solid has corners up to 0.02 mm beside a bend's tangent line.
+/// They put the line askew, and the flat came out with a slit along the bend.
+#[test]
+fn a_flat_has_no_hairline_slit_beside_the_bend() {
+    let (t, r, k) = (2.0, 2.0, 0.44);
+    let part = Part {
+        name: "slit",
+        base: vec![
+            [0.0, 0.0],
+            [80.0, 0.0],
+            [80.0, 35.0],
+            [55.0, 60.0],
+            [0.0, 60.0],
+        ],
+        hole: ([16.0, 16.0], 9.0),
+        flanges: vec![
+            (0, 0, 30.0, FRAC_PI_2, "Up"),
+            (1, 2, 15.0, FRAC_PI_2, "Up"),
+            (0, 3, 20.0, FRAC_PI_2, "Down"),
+        ],
+    };
+    // Through STEP, and with corners closer than 0.05 mm joined.
+    let step = folded_sheet_solid(&model(&part, t, r, k), 32)
+        .unwrap()
+        .to_step_buffer()
+        .unwrap();
+    let mesh = Solid::from_step_buffer(&step).unwrap().to_mesh(32);
+    let mut corners: Vec<[f64; 3]> = Vec::new();
+    let mut known = std::collections::BTreeMap::new();
+    let of: Vec<usize> = mesh
+        .vertices
+        .chunks(3)
+        .map(|p| {
+            let key = [p[0], p[1], p[2]].map(|x| (f64::from(x) * 20.0).round() as i64);
+            *known.entry(key).or_insert_with(|| {
+                corners.push([p[0], p[1], p[2]].map(f64::from));
+                corners.len() - 1
+            })
+        })
+        .collect();
+    let indices: Vec<usize> = mesh
+        .indices
+        .chunks(3)
+        .map(|c| [of[c[0] as usize], of[c[1] as usize], of[c[2] as usize]])
+        .filter(|c| c[0] != c[1] && c[1] != c[2] && c[2] != c[0])
+        .flatten()
+        .collect();
+    let request = serde_json::json!({
+        "positions": corners.concat(), "indices": indices, "manualK": k,
+    });
+    let out: serde_json::Value =
+        serde_json::from_str(&flatten_solid_to_sheet_metal(&request.to_string())).unwrap();
+    assert!(out["error"].is_null(), "{}", out["error"]);
+    // Five corners of the base, less two on the bends, and the flanges'.
+    let cuts = polylines(out["dxf"].as_str().unwrap());
+    assert!(cuts[0].len() <= 10, "{:?}", cuts[0]);
+}
+
+#[test]
+fn bends_meeting_in_a_point_say_what_to_do() {
+    let mut part = parts().swap_remove(0);
+    part.base[3][0] = 20.0;
+    part.flanges = vec![
+        (0, 1, 40.0, FRAC_PI_2, "Up"),
+        (0, 0, 40.0, FRAC_PI_2, "Down"),
+    ];
+    let solid = folded_sheet_solid(&model(&part, 3.0, 4.5, 0.42), 32).unwrap();
+    let why = flatten(&solid).expect_err("two bends in one point");
+    assert!(why.contains("add a cut-out in the corner"), "{why}");
+    assert!(why.contains("draw the part as sheet metal"), "{why}");
 }

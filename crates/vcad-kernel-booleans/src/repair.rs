@@ -6,7 +6,7 @@
 //! - remove local A-B-A spikes in loops
 //! - pair orphan half-edges into edges when endpoints match
 
-use std::collections::HashMap;
+use vcad_kernel_math::hash::HashMap;
 
 use vcad_kernel_math::Point3;
 use vcad_kernel_topo::{HalfEdgeId, Topology};
@@ -73,7 +73,7 @@ fn weld_boundary_vertices(topo: &mut Topology, tolerance: f64) {
     // Vertices on unpaired loop half-edges (either endpoint).
     let mut boundary: Vec<(VertexId, Point3)> = Vec::new();
     {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = vcad_kernel_math::hash::HashSet::default();
         for (he_id, he) in &topo.half_edges {
             if he.twin.is_some() || he.loop_id.is_none() {
                 continue;
@@ -86,7 +86,7 @@ fn weld_boundary_vertices(topo: &mut Topology, tolerance: f64) {
             }
         }
     }
-    let mut merge_map: HashMap<VertexId, VertexId> = HashMap::new();
+    let mut merge_map: HashMap<VertexId, VertexId> = HashMap::default();
     for i in 0..boundary.len() {
         if merge_map.contains_key(&boundary[i].0) {
             continue;
@@ -152,7 +152,7 @@ fn split_edges_at_interior_vertices_impl(topo: &mut Topology, tolerance: f64, bo
     // splits — snapping through them fuses distinct features.
     let mut verts: Vec<(vcad_kernel_topo::VertexId, Point3)> = Vec::new();
     {
-        let mut boundary_verts = std::collections::HashSet::new();
+        let mut boundary_verts = vcad_kernel_math::hash::HashSet::default();
         if boundary_only {
             for (he_id, he) in &topo.half_edges {
                 if he.loop_id.is_some() && he.twin.is_none() {
@@ -161,7 +161,7 @@ fn split_edges_at_interior_vertices_impl(topo: &mut Topology, tolerance: f64, bo
                 }
             }
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = vcad_kernel_math::hash::HashSet::default();
         for (_, he) in &topo.half_edges {
             if he.loop_id.is_none() {
                 continue;
@@ -359,7 +359,7 @@ fn pair_half_edges(topo: &mut Topology, tolerance: f64) {
     use vcad_kernel_topo::VertexId;
 
     // First pass: match by vertex IDs (fast and exact)
-    let mut id_candidates: HashMap<(VertexId, VertexId), HalfEdgeId> = HashMap::new();
+    let mut id_candidates: HashMap<(VertexId, VertexId), HalfEdgeId> = HashMap::default();
     let he_ids: Vec<_> = topo.half_edges.keys().collect();
 
     for he_id in &he_ids {
@@ -389,7 +389,7 @@ fn pair_half_edges(topo: &mut Topology, tolerance: f64) {
     }
 
     // Second pass: match remaining by position (for cases where vertex IDs differ but positions match)
-    let mut pos_candidates: HashMap<EdgeKey, HalfEdgeInfo> = HashMap::new();
+    let mut pos_candidates: HashMap<EdgeKey, HalfEdgeInfo> = HashMap::default();
 
     for he_id in he_ids {
         if topo.half_edges[he_id].twin.is_some() {

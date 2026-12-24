@@ -1,0 +1,17 @@
+{
+  "id": "2026-12-23-hems-and-jogs-refused",
+  "version": "0.11.0",
+  "date": "2026-12-23",
+  "category": "fix",
+  "title": "Sheet metal: hems and jogs are refused for now",
+  "summary": "A jog came out as a U instead of a Z: use two edge flanges with the same direction. A hem can't be folded as a solid yet, so its flat can't be checked. Both are errors now.",
+  "features": [
+    "sheet-metal",
+    "flat-pattern",
+    "dxf"
+  ],
+  "mcpTools": [
+    "sheet_metal_create",
+    "create_cad_loon"
+  ]
+}

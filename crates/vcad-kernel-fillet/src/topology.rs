@@ -1,7 +1,7 @@
 //! Topology analysis helpers for fillet/chamfer operations.
 
-use std::collections::HashMap;
 use vcad_kernel_geom::SurfaceKind;
+use vcad_kernel_math::hash::HashMap;
 use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_topo::{EdgeId, FaceId, HalfEdgeId, Topology, VertexId};
@@ -176,7 +176,7 @@ pub(crate) fn compute_centroid(faces: &[FaceInfo]) -> Point3 {
 
 /// Pair twin half-edges by matching (origin, destination) vertex pairs.
 pub(crate) fn pair_twin_half_edges(topo: &mut Topology) {
-    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::new();
+    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::default();
 
     let he_ids: Vec<HalfEdgeId> = topo.half_edges.keys().collect();
     for he_id in &he_ids {

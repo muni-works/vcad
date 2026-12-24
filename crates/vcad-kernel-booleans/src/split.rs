@@ -147,17 +147,17 @@ pub(crate) fn line_key(l: &vcad_kernel_geom::Line3d) -> [u64; 6] {
 
 /// Spans (world-space endpoints) of SSI lines over which a holed planar
 /// face is covered by its partner face, keyed by [`line_key`].
-pub(crate) type HoleChordSpans = std::collections::HashMap<[u64; 6], Vec<(Point3, Point3)>>;
+pub(crate) type HoleChordSpans = vcad_kernel_math::hash::HashMap<[u64; 6], Vec<(Point3, Point3)>>;
 
 thread_local! {
     /// Covered spans for cuts on operand A's faces (`[0]`, the extents of
     /// B's faces) and on operand B's (`[1]`).
     static HOLE_CHORDS: std::cell::RefCell<[HoleChordSpans; 2]> =
-        std::cell::RefCell::new([HoleChordSpans::new(), HoleChordSpans::new()]);
+        std::cell::RefCell::new([HoleChordSpans::default(), HoleChordSpans::default()]);
     /// Surface indices of the operand being split whose plane also carries
     /// a face of the other operand (see `split_face_by_curve`).
-    static HOLE_CHORD_COPLANAR: std::cell::RefCell<std::collections::HashSet<usize>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
+    static HOLE_CHORD_COPLANAR: std::cell::RefCell<vcad_kernel_math::hash::HashSet<usize>> =
+        std::cell::RefCell::new(vcad_kernel_math::hash::HashSet::default());
     /// Which operand's faces are being split: indexes `HOLE_CHORDS`.
     static HOLE_CHORD_OPERAND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -175,7 +175,10 @@ pub(crate) fn trust_hole_chords(cutting_a: HoleChordSpans, cutting_b: HoleChordS
 /// Select whose faces the splits that follow belong to: operand A
 /// (`true`) or operand B — and which of that operand's planar surfaces
 /// (by surface index) share their plane with a face of the other operand.
-pub(crate) fn hole_chords_cutting_a(a: bool, coplanar_surfaces: std::collections::HashSet<usize>) {
+pub(crate) fn hole_chords_cutting_a(
+    a: bool,
+    coplanar_surfaces: vcad_kernel_math::hash::HashSet<usize>,
+) {
     HOLE_CHORD_OPERAND.with(|o| o.set(usize::from(!a)));
     HOLE_CHORD_COPLANAR.with(|c| *c.borrow_mut() = coplanar_surfaces);
 }
@@ -1397,7 +1400,7 @@ fn crossing_on_rim_circle(
     }
     let (a, b) = (polygon[edge], polygon[(edge + 1) % polygon.len()]);
     let half = (b - a).norm() / 2.0;
-    let mut owners: std::collections::HashMap<usize, (bool, bool)> = Default::default();
+    let mut owners: vcad_kernel_math::hash::HashMap<usize, (bool, bool)> = Default::default();
     for (_, face) in &brep.topology.faces {
         let surface = &brep.geometry.surfaces[face.surface_index];
         let Some(cyl) = surface

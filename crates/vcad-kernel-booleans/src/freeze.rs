@@ -152,14 +152,15 @@ pub(crate) fn freeze_circle_loops(brep: &mut BRepSolid, segments: u32) {
                 .is::<vcad_kernel_geom::ConeSurface>()
         })
     };
-    let small_cone_loop: std::collections::HashSet<vcad_kernel_topo::LoopId> = brep
+    let small_cone_loop: vcad_kernel_math::hash::HashSet<vcad_kernel_topo::LoopId> = brep
         .topology
         .loops
         .keys()
         .filter(|&l| brep.topology.loop_len(l) <= 4 && on_cone(brep, l))
         .collect();
     let he_ids: Vec<HalfEdgeId> = brep.topology.half_edges.keys().collect();
-    let mut done: std::collections::HashSet<HalfEdgeId> = std::collections::HashSet::new();
+    let mut done: vcad_kernel_math::hash::HashSet<HalfEdgeId> =
+        vcad_kernel_math::hash::HashSet::default();
 
     for he_id in he_ids {
         if done.contains(&he_id) || !brep.topology.half_edges.contains_key(he_id) {

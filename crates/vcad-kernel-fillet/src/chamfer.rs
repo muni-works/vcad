@@ -1,7 +1,7 @@
 //! Chamfer operation — replaces edges with planar bevel faces.
 
-use std::collections::HashMap;
 use vcad_kernel_geom::{GeometryStore, Plane};
+use vcad_kernel_math::hash::HashMap;
 use vcad_kernel_math::Point3;
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_topo::{HalfEdgeId, Orientation, ShellType, Topology, VertexId};
@@ -45,7 +45,7 @@ pub fn chamfer_all_edges_checked(
 
     let trims = compute_trim_vertices(&faces, distance);
 
-    let mut vertex_edges: HashMap<VertexId, Vec<&crate::topology::EdgeInfo>> = HashMap::new();
+    let mut vertex_edges: HashMap<VertexId, Vec<&crate::topology::EdgeInfo>> = HashMap::default();
     for edge in &edges {
         vertex_edges.entry(edge.v_start).or_default().push(edge);
         vertex_edges.entry(edge.v_end).or_default().push(edge);
@@ -53,7 +53,7 @@ pub fn chamfer_all_edges_checked(
 
     let mut new_topo = Topology::new();
     let mut new_geom = GeometryStore::new();
-    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::new();
+    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::default();
 
     let get_or_create_vertex =
         |cache: &mut HashMap<[i64; 3], VertexId>, topo: &mut Topology, pos: Point3| -> VertexId {

@@ -377,17 +377,14 @@ fn build_result(chain_json: &str) -> Result<SheetMetalEvalResult, String> {
 /// What came out of folding the finished DXF back up.
 #[derive(Debug, Clone, Serialize)]
 struct FoldCheckDto {
-    /// Largest distance between the folded DXF and the part (mm); null when
-    /// it could not be compared.
-    max_off_mm: Option<f64>,
+    /// Largest distance between the folded DXF and the part (mm).
+    max_off_mm: f64,
     /// How far off is still accepted (mm).
     limit_mm: f64,
-    /// Why it could not be compared.
-    not_checked: Option<&'static str>,
 }
 
-const HEM_NOT_CHECKED: &str = "This flat has a hem. vcad can't build a 180° fold as a solid yet, \
-    so the flat was not folded back up and compared with the part. Check it by hand.";
+const HEM_REFUSED: &str = "hems can't be checked yet, so there is no flat pattern for this part: \
+    every flat is folded back up and compared, and vcad can't build a 180° fold";
 
 /// Write the DXF and fold it back up from its text; no DXF when it doesn't
 /// give `part`. See [`vcad_kernel_sheet::fold_check`].
@@ -409,9 +406,8 @@ fn checked_dxf(
     let off = check_dxf_folds_onto_part(&dxf, &rows, flat.thickness, pose, part, FOLD_CHECK_TOL_MM)
         .map_err(|why| format!("the flat pattern folded back up is not the part: {why}"))?;
     let check = FoldCheckDto {
-        max_off_mm: Some(off),
+        max_off_mm: off,
         limit_mm: FOLD_CHECK_TOL_MM,
-        not_checked: None,
     };
     Ok((dxf, check))
 }
@@ -441,13 +437,7 @@ fn checked_dxf_of_model(
     flat: &FlatPattern,
 ) -> Result<(String, FoldCheckDto), String> {
     if model.bends.iter().any(|b| b.angle > MAX_BEND_ANGLE) {
-        let dxf = flat_pattern_to_dxf(flat).map_err(|e| format!("dxf: {e}"))?;
-        let check = FoldCheckDto {
-            max_off_mm: None,
-            limit_mm: FOLD_CHECK_TOL_MM,
-            not_checked: Some(HEM_NOT_CHECKED),
-        };
-        return Ok((dxf, check));
+        return Err(HEM_REFUSED.into());
     }
     let part = folded_triangles(model)
         .map_err(|e| format!("the part could not be folded to check its flat pattern: {e}"))?;

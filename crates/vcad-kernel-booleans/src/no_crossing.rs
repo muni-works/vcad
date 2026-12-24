@@ -340,7 +340,7 @@ fn split_by_containment(
 /// harmless — every face of a non-crossing boundary classifies the same as
 /// its shell — it only costs extra point queries.
 fn face_components(solid: &BRepSolid) -> Vec<Vec<FaceId>> {
-    use std::collections::HashMap;
+    use vcad_kernel_math::hash::HashMap;
     let topo = &solid.topology;
     let faces: Vec<FaceId> = topo.faces.keys().collect();
     let mut parent: Vec<usize> = (0..faces.len()).collect();
@@ -359,7 +359,7 @@ fn face_components(solid: &BRepSolid) -> Vec<Vec<FaceId>> {
             (q.z * s).round() as i64,
         )
     };
-    let mut owner: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let mut owner: HashMap<(i64, i64, i64), usize> = HashMap::default();
     for (fi, &fid) in faces.iter().enumerate() {
         let face = &topo.faces[fid];
         let loops = std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied());
@@ -380,7 +380,7 @@ fn face_components(solid: &BRepSolid) -> Vec<Vec<FaceId>> {
             }
         }
     }
-    let mut groups: HashMap<usize, Vec<FaceId>> = HashMap::new();
+    let mut groups: HashMap<usize, Vec<FaceId>> = HashMap::default();
     for (fi, &fid) in faces.iter().enumerate() {
         let r = find(&mut parent, fi);
         groups.entry(r).or_default().push(fid);
@@ -882,7 +882,7 @@ mod vcad_kernel_sketch_probe {
             .collect();
         let mut faces = Vec::new();
         // slotmap keys are Hash + Eq — key the pairing map on them directly.
-        let mut he_pairs: std::collections::HashMap<
+        let mut he_pairs: vcad_kernel_math::hash::HashMap<
             (vcad_kernel_topo::VertexId, vcad_kernel_topo::VertexId),
             vcad_kernel_topo::HalfEdgeId,
         > = Default::default();

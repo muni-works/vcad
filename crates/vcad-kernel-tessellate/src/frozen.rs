@@ -30,7 +30,7 @@
 //! not by slotmap key, so correspondence survives rebuilding the model from
 //! scratch as long as the construction code takes the same branches.
 
-use std::collections::HashMap;
+use vcad_kernel_math::hash::HashMap;
 
 use vcad_kernel_geom::{
     ConeSurface, CylinderSurface, Plane, SphereSurface, Surface, SurfaceKind, TorusSurface,
@@ -496,7 +496,7 @@ pub fn canonical_index(brep: &BRepSolid) -> CanonicalIndex {
 
     let mut faces = Vec::new();
     let mut vertices = Vec::new();
-    let mut vertex_index: HashMap<VertexId, u32> = HashMap::new();
+    let mut vertex_index: HashMap<VertexId, u32> = HashMap::default();
 
     let shells = std::iter::once(solid.outer_shell).chain(solid.void_shells.iter().copied());
     for shell_id in shells {
@@ -559,8 +559,8 @@ pub fn signature_with_index(brep: &BRepSolid, ci: &CanonicalIndex) -> TopologySi
     // arena: the boolean pipeline can leave orphaned arena entities behind
     // in rebuild-order-dependent numbers, which must not perturb the
     // signature of the (isomorphic) solid.
-    let mut reachable_edges: std::collections::HashSet<vcad_kernel_topo::EdgeId> =
-        std::collections::HashSet::new();
+    let mut reachable_edges: vcad_kernel_math::hash::HashSet<vcad_kernel_topo::EdgeId> =
+        vcad_kernel_math::hash::HashSet::default();
     let mut face_hashes: Vec<u64> = Vec::with_capacity(ci.faces.len());
     for &face_id in &ci.faces {
         let face = &topo.faces[face_id];
@@ -859,7 +859,7 @@ impl PointGrid {
     fn new(quantum: f64) -> Self {
         Self {
             quantum,
-            cells: HashMap::new(),
+            cells: HashMap::default(),
             pts: Vec::new(),
         }
     }
@@ -965,7 +965,7 @@ fn capture_plan_inner(
     // logical node that straddle a cell boundary (f32 drift between two
     // faces' paths) still merge — a straddle-split node would silently
     // dodge the recipe-priority promotion below.
-    let mut dedup: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    let mut dedup: HashMap<[i64; 3], Vec<u32>> = HashMap::default();
     let cell = |p: &Point3| -> [i64; 3] {
         [
             (p.x / DEDUP_QUANTUM).round() as i64,
@@ -1267,7 +1267,7 @@ fn evaluate_plan_impl(
             NodeRecipe::TopoVertex { .. } => {}
         }
     }
-    let mut face_match: HashMap<u32, FaceId> = HashMap::new();
+    let mut face_match: HashMap<u32, FaceId> = HashMap::default();
     for (&slot, samples) in &slot_samples {
         let frame = plan
             .face_frames
@@ -1461,7 +1461,7 @@ impl FrozenMesh {
     /// Count of boundary (odd-parity) undirected edges. Zero for a
     /// watertight mesh.
     pub fn open_edge_count(&self) -> usize {
-        let mut counts: HashMap<(u32, u32), i64> = HashMap::new();
+        let mut counts: HashMap<(u32, u32), i64> = HashMap::default();
         for t in &self.triangles {
             for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
                 let key = (i.min(j), i.max(j));

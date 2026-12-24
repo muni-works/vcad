@@ -1,10 +1,10 @@
 //! Curved fillet support — torus blends for plane-cylinder and coaxial cylinder cases.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use vcad_kernel_geom::{
     CylinderSurface, GeometryStore, Plane, SphereSurface, Surface, SurfaceKind, TorusSurface,
 };
+use vcad_kernel_math::hash::HashMap;
 use vcad_kernel_math::{Dir3, Point3, Vec3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_topo::{EdgeId, FaceId, HalfEdgeId, Orientation, ShellType, Topology, VertexId};
@@ -201,7 +201,7 @@ fn fillet_edges_detailed_inner(
 
     let face_map: HashMap<FaceId, &FaceInfo> = faces.iter().map(|f| (f.face_id, f)).collect();
 
-    let mut vertex_edges: HashMap<VertexId, Vec<&EdgeInfo>> = HashMap::new();
+    let mut vertex_edges: HashMap<VertexId, Vec<&EdgeInfo>> = HashMap::default();
     for edge in &edges {
         vertex_edges.entry(edge.v_start).or_default().push(edge);
         vertex_edges.entry(edge.v_end).or_default().push(edge);
@@ -209,7 +209,7 @@ fn fillet_edges_detailed_inner(
 
     let mut new_topo = Topology::new();
     let mut new_geom = GeometryStore::new();
-    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::new();
+    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::default();
 
     let get_or_create_vertex =
         |cache: &mut HashMap<[i64; 3], VertexId>, topo: &mut Topology, pos: Point3| -> VertexId {
@@ -404,7 +404,7 @@ fn fillet_edges_detailed_inner(
 
     // 3. Build vertex faces for target edges
     let target_vertex_edges: HashMap<VertexId, Vec<&EdgeInfo>> = {
-        let mut map: HashMap<VertexId, Vec<&EdgeInfo>> = HashMap::new();
+        let mut map: HashMap<VertexId, Vec<&EdgeInfo>> = HashMap::default();
         for &edge in &target_edges {
             map.entry(edge.v_start).or_default().push(edge);
             map.entry(edge.v_end).or_default().push(edge);
@@ -489,13 +489,13 @@ fn plan_convex_junction_blends(
     let topo = &brep.topology;
     let geom = &brep.geometry;
 
-    let mut target_by_vertex: HashMap<VertexId, Vec<&EdgeInfo>> = HashMap::new();
+    let mut target_by_vertex: HashMap<VertexId, Vec<&EdgeInfo>> = HashMap::default();
     for edge in target_edges {
         target_by_vertex.entry(edge.v_start).or_default().push(edge);
         target_by_vertex.entry(edge.v_end).or_default().push(edge);
     }
 
-    let mut all_by_vertex: HashMap<VertexId, Vec<&EdgeInfo>> = HashMap::new();
+    let mut all_by_vertex: HashMap<VertexId, Vec<&EdgeInfo>> = HashMap::default();
     for edge in edges {
         all_by_vertex.entry(edge.v_start).or_default().push(edge);
         all_by_vertex.entry(edge.v_end).or_default().push(edge);
@@ -881,7 +881,7 @@ fn build_cylinder_bridge_quads(
     // Group plans by (cyl_face, quantized V.xy). Each group should end
     // up with exactly two entries — bottom junction + top junction.
     type Key = (FaceId, [i64; 2]);
-    let mut groups: HashMap<Key, Vec<&JunctionPlan>> = HashMap::new();
+    let mut groups: HashMap<Key, Vec<&JunctionPlan>> = HashMap::default();
     for plan in plans {
         let v_pos = brep.topology.vertices[plan.vertex].point;
         let xy_key = [

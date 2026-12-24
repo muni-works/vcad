@@ -1514,7 +1514,8 @@ pub enum CsgOp {
     /// stiffen and to remove sharp edges. Geometrically a half-turn bend
     /// producing a short back-flange that lies parallel to the parent. The
     /// preview draws the back-flange inside the parent's sheet, and STEP
-    /// export of the folded part refuses it; the flat pattern is right.
+    /// export of the folded part refuses it. A flat pattern is refused too,
+    /// because a hem can't be folded back up and checked yet.
     SheetMetalHem {
         /// Parent node (must produce a sheet-metal model).
         #[cfg_attr(feature = "ts-rs", ts(type = "number"))]

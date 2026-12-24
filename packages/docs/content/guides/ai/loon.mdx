@@ -327,7 +327,7 @@ plates. The chain is subject-last like everything else, so it threads through
   [pipe [sheet-base-flange-rect 200.0 120.0 3.0 "al-soft"]
         [sheet-edge-flange "east" 40.0 90.0]
         [sheet-edge-flange "west" 40.0 90.0]
-        [sheet-hem "north" 8.0]
+        [sheet-edge-flange "north" 20.0 90.0]
         [sheet-bend-relief]]]
 [root bracket "aluminum"]
 ```
@@ -352,7 +352,8 @@ form that takes the panel id, radius, direction and K-factor. Directions count
 from the panel's own outside face: on the base flange `"up"` folds to -Z and
 `"down"` to +Z, and on a flange the same direction twice gives a Z, one of each
 a U ([table](/architecture/kernel-features#text-and-sheet-metal)). `sheet-jog`
-is refused for now, it gave a U instead of a Z. Add
+and `sheet-hem` are refused for now: a jog gave a U instead of a Z, and the flat
+of a hem can't be checked yet. Add
 `-shop "sendcutsend"` to resolve every bend through a shop's published table,
 and `-engraved` to put part marking on the flat pattern's `ENGRAVE` layer.
 

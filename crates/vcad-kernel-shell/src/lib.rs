@@ -18,9 +18,9 @@
 //! - Each face is offset by translating along its normal
 //! - The resulting inner shell is connected to the outer shell
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use vcad_kernel_geom::{BilinearSurface, GeometryStore, Plane, Surface, SurfaceKind};
+use vcad_kernel_math::hash::{HashMap, HashSet};
 use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_tessellate::TriangleMesh;
@@ -158,7 +158,7 @@ pub fn shell_brep_analytical(
     // The offset direction is opposite to the face normal (inward).
     // For Forward orientation faces, surface normal = face normal, so offset = -thickness.
     // For Reversed orientation faces, surface normal = -face normal, so offset = +thickness.
-    let mut offset_surfaces: HashMap<FaceId, Box<dyn Surface>> = HashMap::new();
+    let mut offset_surfaces: HashMap<FaceId, Box<dyn Surface>> = HashMap::default();
 
     for &face_id in &shell.faces {
         if open_face_ids.contains(&face_id) {
@@ -192,8 +192,8 @@ pub fn shell_brep_analytical(
     let mut new_geom = GeometryStore::new();
 
     // Maps from old IDs to new IDs
-    let mut outer_vertex_map: HashMap<VertexId, VertexId> = HashMap::new();
-    let mut inner_vertex_map: HashMap<VertexId, VertexId> = HashMap::new();
+    let mut outer_vertex_map: HashMap<VertexId, VertexId> = HashMap::default();
+    let mut inner_vertex_map: HashMap<VertexId, VertexId> = HashMap::default();
 
     // Step 2a: Copy outer vertices
     for (old_vid, vertex) in &topo.vertices {
@@ -294,7 +294,7 @@ pub fn shell_brep_analytical(
 
     // Step 2c: Copy outer faces (all faces, including open ones)
     let mut outer_face_ids = Vec::new();
-    let mut he_map_outer: HashMap<(VertexId, VertexId), HalfEdgeId> = HashMap::new();
+    let mut he_map_outer: HashMap<(VertexId, VertexId), HalfEdgeId> = HashMap::default();
 
     for &old_face_id in &shell.faces {
         let face = &topo.faces[old_face_id];
@@ -319,7 +319,7 @@ pub fn shell_brep_analytical(
 
     // Step 2d: Create inner faces (offset surfaces, reversed orientation)
     let mut inner_face_ids = Vec::new();
-    let mut he_map_inner: HashMap<(VertexId, VertexId), HalfEdgeId> = HashMap::new();
+    let mut he_map_inner: HashMap<(VertexId, VertexId), HalfEdgeId> = HashMap::default();
 
     for &old_face_id in &shell.faces {
         if open_face_ids.contains(&old_face_id) {
@@ -495,7 +495,7 @@ pub fn shell_brep_open(
         return fail("cannot open every face of the solid".into());
     }
 
-    let mut vertex_faces: HashMap<VertexId, Vec<usize>> = HashMap::new();
+    let mut vertex_faces: HashMap<VertexId, Vec<usize>> = HashMap::default();
     for (i, lf) in faces.iter().enumerate() {
         for &v in &lf.verts {
             let list = vertex_faces.entry(v).or_default();
@@ -533,7 +533,7 @@ pub fn shell_brep_open(
     }
 
     // Offset surfaces for the kept faces.
-    let mut offset_surfaces: HashMap<usize, Box<dyn Surface>> = HashMap::new();
+    let mut offset_surfaces: HashMap<usize, Box<dyn Surface>> = HashMap::default();
     for (i, lf) in faces.iter().enumerate() {
         if is_open[i] {
             continue;
@@ -561,7 +561,7 @@ pub fn shell_brep_open(
     // walls are not perpendicular to it: a sloped (lofted, drafted) wall
     // lifted the rim off the opening (wrong cavity) or pushed a duct's far
     // rim outside the solid (rejected by the post-flight).
-    let mut inner_pos: HashMap<VertexId, Point3> = HashMap::new();
+    let mut inner_pos: HashMap<VertexId, Point3> = HashMap::default();
     for (&v, around) in &vertex_faces {
         let p = topo.vertices[v].point;
         let mut rows: Vec<(Vec3, f64)> = Vec::new();
@@ -597,8 +597,8 @@ pub fn shell_brep_open(
 
     let mut new_topo = Topology::new();
     let mut new_geom = GeometryStore::new();
-    let mut outer_map: HashMap<VertexId, VertexId> = HashMap::new();
-    let mut inner_map: HashMap<VertexId, VertexId> = HashMap::new();
+    let mut outer_map: HashMap<VertexId, VertexId> = HashMap::default();
+    let mut inner_map: HashMap<VertexId, VertexId> = HashMap::default();
     let mut ordered: Vec<VertexId> = vertex_faces.keys().copied().collect();
     ordered.sort();
     for &v in &ordered {
@@ -742,7 +742,7 @@ fn logical_faces(brep: &BRepSolid, shell_faces: &[FaceId]) -> Vec<LogicalFace> {
         }
         r
     }
-    let mut by_edge: HashMap<(VertexId, VertexId), usize> = HashMap::new();
+    let mut by_edge: HashMap<(VertexId, VertexId), usize> = HashMap::default();
     for (i, vs) in loops.iter().enumerate() {
         for k in 0..vs.len() {
             let (a, b) = (vs[k], vs[(k + 1) % vs.len()]);
@@ -759,7 +759,7 @@ fn logical_faces(brep: &BRepSolid, shell_faces: &[FaceId]) -> Vec<LogicalFace> {
         }
     }
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut group_of: HashMap<usize, usize> = HashMap::new();
+    let mut group_of: HashMap<usize, usize> = HashMap::default();
     for i in 0..shell_faces.len() {
         let r = find(&mut parent, i);
         let g = *group_of.entry(r).or_insert_with(|| {
@@ -795,7 +795,7 @@ fn logical_faces(brep: &BRepSolid, shell_faces: &[FaceId]) -> Vec<LogicalFace> {
 
     // Drop straight-edge subdivision vertices: in exactly two faces,
     // visited once in each, and collinear with its neighbours in both.
-    let mut count: HashMap<VertexId, usize> = HashMap::new();
+    let mut count: HashMap<VertexId, usize> = HashMap::default();
     for lf in &out {
         for &v in &lf.verts {
             *count.entry(v).or_default() += 1;
@@ -843,7 +843,7 @@ fn logical_faces(brep: &BRepSolid, shell_faces: &[FaceId]) -> Vec<LogicalFace> {
 /// its reverse and chain what is left. `None` unless the result is one
 /// simple loop.
 fn merge_loops<'a>(loops: impl Iterator<Item = &'a [VertexId]>) -> Option<Vec<VertexId>> {
-    let mut edges: HashSet<(VertexId, VertexId)> = HashSet::new();
+    let mut edges: HashSet<(VertexId, VertexId)> = HashSet::default();
     for vs in loops {
         for k in 0..vs.len() {
             let (a, b) = (vs[k], vs[(k + 1) % vs.len()]);
@@ -855,7 +855,7 @@ fn merge_loops<'a>(loops: impl Iterator<Item = &'a [VertexId]>) -> Option<Vec<Ve
             }
         }
     }
-    let mut next: HashMap<VertexId, VertexId> = HashMap::new();
+    let mut next: HashMap<VertexId, VertexId> = HashMap::default();
     for &(a, b) in &edges {
         if next.insert(a, b).is_some() {
             return None; // pinch vertex
@@ -1040,7 +1040,7 @@ fn compute_offset_vertex(
     // Find all faces adjacent to this vertex
     if let Some(start_he) = vertex.half_edge {
         let mut he_id = start_he;
-        let mut visited = std::collections::HashSet::new();
+        let mut visited = vcad_kernel_math::hash::HashSet::default();
         loop {
             if !visited.insert(he_id) {
                 break;
@@ -1255,7 +1255,7 @@ fn mesh_to_brep(mesh: &TriangleMesh) -> BRepSolid {
     let mut geom = GeometryStore::new();
 
     // Create vertices
-    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::new();
+    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::default();
 
     let get_or_create_vertex =
         |cache: &mut HashMap<[i64; 3], VertexId>, topo: &mut Topology, pos: Point3| -> VertexId {
@@ -1328,7 +1328,7 @@ fn mesh_to_brep(mesh: &TriangleMesh) -> BRepSolid {
 
 /// Pair twin half-edges by matching (origin, destination) vertex pairs.
 fn pair_twin_half_edges(topo: &mut Topology) {
-    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::new();
+    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::default();
 
     let he_ids: Vec<HalfEdgeId> = topo.half_edges.keys().collect();
     for he_id in &he_ids {

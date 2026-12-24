@@ -2343,8 +2343,8 @@ mod frozen_chain_tests {
             }
             k
         };
-        let mut net: std::collections::HashMap<([i64; 3], [i64; 3]), i64> =
-            std::collections::HashMap::new();
+        let mut net: vcad_kernel_math::hash::HashMap<([i64; 3], [i64; 3]), i64> =
+            vcad_kernel_math::hash::HashMap::default();
         for t in 0..mesh.indices.len() / 3 {
             for k in 0..3 {
                 let x = vkey(mesh.indices[t * 3 + k] as usize);

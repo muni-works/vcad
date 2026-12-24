@@ -51,7 +51,7 @@ use crate::bend_table::{BendTable, KFactorSource};
 use crate::model::{Bend, BendDirection, Frame, Panel, SheetMetalModel};
 use crate::poly2d::signed_area_f;
 use crate::unfold::{unfold, UnfoldError};
-use std::collections::{HashMap, HashSet};
+use vcad_kernel_math::hash::{HashMap, HashSet};
 use vcad_kernel_math::{Point2, Point3, Vec3};
 
 /// Borrowed triangle mesh: `positions` is `[x, y, z, ...]`, `indices` is
@@ -135,6 +135,8 @@ pub enum FlattenError {
     /// panels overlap, or a fold points the wrong way. Refused rather than
     /// emitted, because the cut part would be wrong.
     FlatMismatch(String),
+    /// Two bends meet in one point, and that is where unfolding failed.
+    BendsMeet(Box<FlattenError>),
 }
 
 impl std::fmt::Display for FlattenError {
@@ -172,6 +174,11 @@ impl std::fmt::Display for FlattenError {
             FlattenError::FlatMismatch(why) => {
                 write!(f, "flat pattern does not fold back into the solid: {why}")
             }
+            FlattenError::BendsMeet(why) => write!(
+                f,
+                "two bends meet in one point: add a cut-out in the corner between them, or draw \
+                 the part as sheet metal ({why})"
+            ),
         }
     }
 }
@@ -280,7 +287,7 @@ struct FacePair {
 }
 
 fn weld(mesh: MeshView<'_>) -> (Vec<Point3>, Vec<[usize; 3]>) {
-    let mut map: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let mut map: HashMap<(i64, i64, i64), usize> = HashMap::default();
     let mut verts: Vec<Point3> = Vec::new();
     let mut remap = vec![usize::MAX; mesh.positions.len() / 3];
     for (i, slot) in remap.iter_mut().enumerate() {
@@ -345,7 +352,7 @@ fn mesh_volume(verts: &[Point3], tris: &[[usize; 3]]) -> f64 {
 
 /// Undirected-edge → incident triangle ids.
 fn edge_map(tris: &[[usize; 3]]) -> HashMap<(usize, usize), Vec<usize>> {
-    let mut m: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    let mut m: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
     for (ti, t) in tris.iter().enumerate() {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -435,13 +442,13 @@ fn cluster_planes(
 /// Boundary loops of a triangle set, as vertex-index rings. A directed edge
 /// with no opposite twin inside the set is on the boundary.
 fn boundary_loops(tri: &[Tri], set: &[usize]) -> Vec<Vec<usize>> {
-    let mut dir: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut dir: HashMap<(usize, usize), usize> = HashMap::default();
     for &t in set {
         for k in 0..3 {
             *dir.entry((tri[t].v[k], tri[t].v[(k + 1) % 3])).or_insert(0) += 1;
         }
     }
-    let mut next: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut next: HashMap<usize, Vec<usize>> = HashMap::default();
     for &(a, b) in dir.keys() {
         if !dir.contains_key(&(b, a)) {
             next.entry(a).or_default().push(b);
@@ -629,7 +636,7 @@ fn flatten_solid_checked(
     // round-trip below is what turns that into a loud failure.
 
     // cluster id → panel index
-    let mut panel_of_cluster: HashMap<usize, usize> = HashMap::new();
+    let mut panel_of_cluster: HashMap<usize, usize> = HashMap::default();
     for (i, p) in kept.iter().enumerate() {
         panel_of_cluster.insert(p.outer, i);
         panel_of_cluster.insert(p.inner, i);
@@ -676,14 +683,23 @@ fn flatten_solid_checked(
             }
         }
     }
+    // What to tell the author if it fails from here on.
+    let meeting = bends_meet(&found);
+    let explain = |e: FlattenError| {
+        if meeting {
+            FlattenError::BendsMeet(Box::new(e))
+        } else {
+            e
+        }
+    };
     if geo.len() > 1 && found.len() + 1 != geo.len() {
         if found.len() >= geo.len() {
-            return Err(FlattenError::CyclicPanels);
+            return Err(explain(FlattenError::CyclicPanels));
         }
-        return Err(FlattenError::DisconnectedPanels {
+        return Err(explain(FlattenError::DisconnectedPanels {
             panels: geo.len(),
             bends: found.len(),
-        });
+        }));
     }
 
     for b in &found {
@@ -693,10 +709,10 @@ fn flatten_solid_checked(
 
     // ── assemble the model ───────────────────────────────────────────
     let root = pick_root(&geo, &found);
-    let model = assemble(&geo, &found, &kept, thickness, root, table, opts)?;
+    let model = assemble(&geo, &found, &kept, thickness, root, table, opts).map_err(explain)?;
     let mut flat = crate::unfold::FlatPattern::from_model(&model);
     tamper(&mut flat);
-    verify_flat(&geo, &found, &model, &flat, thickness)?;
+    verify_flat(&geo, &found, &model, &flat, thickness).map_err(explain)?;
 
     // ── round-trip: does the recovered sheet account for the solid? ──
     let mut recovered: f64 = geo.iter().map(|g| g.area * thickness).sum();
@@ -710,11 +726,11 @@ fn flatten_solid_checked(
         (recovered - volume).abs() / volume
     };
     if err > opts.volume_tol_frac {
-        return Err(FlattenError::VolumeMismatch {
+        return Err(explain(FlattenError::VolumeMismatch {
             mesh: volume,
             recovered,
             error_frac: err,
-        });
+        }));
     }
 
     let panels = geo
@@ -932,13 +948,13 @@ fn edge_walls(
     kept: &[FacePair],
     thickness: f64,
 ) -> HashSet<usize> {
-    let mut side_of: HashMap<usize, (usize, bool)> = HashMap::new();
+    let mut side_of: HashMap<usize, (usize, bool)> = HashMap::default();
     for (i, p) in kept.iter().enumerate() {
         side_of.insert(p.outer, (i, true));
         side_of.insert(p.inner, (i, false));
     }
     let mut seen = vec![false; tri.len()];
-    let mut walls = HashSet::new();
+    let mut walls = HashSet::default();
     for first in 0..tri.len() {
         if seen[first] || side_of.contains_key(&owner[first]) {
             continue;
@@ -946,7 +962,7 @@ fn edge_walls(
         // One connected patch: faces in the same plane need not be one face.
         seen[first] = true;
         let mut patch = vec![first];
-        let mut touches: HashSet<(usize, bool)> = HashSet::new();
+        let mut touches: HashSet<(usize, bool)> = HashSet::default();
         let mut next = 0;
         while let Some(&t) = patch.get(next) {
             next += 1;
@@ -1038,7 +1054,7 @@ fn detect_bend(
     }
 
     // Grow each seed's component; keep components that also touch panel j.
-    let mut visited: HashMap<usize, usize> = HashMap::new();
+    let mut visited: HashMap<usize, usize> = HashMap::default();
     let mut comps: Vec<BandComp> = Vec::new();
     for &s in &seeds {
         if visited.contains_key(&s) {
@@ -1205,6 +1221,21 @@ fn hinge_span(verts: &[Point3], edges: &[(usize, usize)], axis: Vec3) -> (Point3
     let mean = sum / weight;
     let line = Point3::origin() + (mean - axis * mean.dot(axis));
     (line + axis * lo, line + axis * hi, hi - lo)
+}
+
+/// Do two bends' tangent lines end in the same point?
+fn bends_meet(bends: &[RawBend]) -> bool {
+    let ends = |b: &RawBend| {
+        let ((a, b), (c, d)) = (b.hinge_parent, b.hinge_child);
+        [a, b, c, d]
+    };
+    bends.iter().enumerate().any(|(i, a)| {
+        bends[i + 1..].iter().any(|b| {
+            ends(a)
+                .iter()
+                .any(|p| ends(b).iter().any(|q| (*p - *q).norm() < 0.1))
+        })
+    })
 }
 
 /// How far (mm) a panel's corner may lie off its tangent line and still be put

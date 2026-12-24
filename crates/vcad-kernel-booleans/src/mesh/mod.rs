@@ -7,7 +7,7 @@ pub use vcad_kernel_tessellate::mesh_ray::{
     point_in_mesh, remove_interior_membranes, strip_membranes_once, MeshRayIndex,
 };
 
-use std::collections::HashMap;
+use vcad_kernel_math::hash::HashMap;
 
 use vcad_kernel_geom::{GeometryStore, Plane};
 use vcad_kernel_math::Point3;
@@ -102,7 +102,7 @@ pub fn mesh_to_brep(mesh: &TriangleMesh) -> BRepSolid {
 
     let mut topology = Topology::new();
     let mut geometry = GeometryStore::new();
-    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::new();
+    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::default();
 
     fn quantize(p: &Point3) -> [i64; 3] {
         [
@@ -172,7 +172,7 @@ pub fn mesh_to_brep(mesh: &TriangleMesh) -> BRepSolid {
 
 /// Pair twin half-edges by matching `(origin, destination)` vertex pairs.
 fn pair_twin_half_edges(topology: &mut Topology) {
-    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::new();
+    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::default();
     let he_ids: Vec<HalfEdgeId> = topology.half_edges.keys().collect();
     for he_id in he_ids {
         let he = &topology.half_edges[he_id];

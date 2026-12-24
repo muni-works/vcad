@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::time::Duration;
 use web_time::Instant;
 
 use vcad_ir::ecad::{Footprint, Pad, PadShape, Pcb, PcbLayer, Trace, TraceArc, Via, Zone};
@@ -1410,7 +1409,7 @@ fn evaluate_op_timed(
                             }
                         }
                     }
-                    if let Some(found) = union_tree(&grouped, Instant::now() + batch_budget()) {
+                    if let Some(found) = union_tree(&grouped, batch_budget()) {
                         return Ok(Some(found));
                     }
                 }
@@ -2257,9 +2256,8 @@ fn build_sheet_model(
         } => Err(sm(format!(
             "sheet-metal hem (panel {panel_id}, edge {edge_index}): the folded-solid \
              builder cannot construct a 180° fold — its bend construction degenerates \
-             as the two panel planes become parallel. Hems still unfold, flat-pattern \
-             and export to DXF on the sheet-metal path; only the kernel-direct fold \
-             (vcad info / export / render) is missing them"
+             as the two panel planes become parallel. Its flat pattern is refused too, \
+             because it can't be folded back up and checked"
         ))),
 
         CsgOp::SheetMetalJog {
@@ -3257,7 +3255,7 @@ fn union_group(operands: Vec<Solid>) -> Solid {
     if let Ok(clean) = union_fold_analytic(&operands) {
         return clean;
     }
-    if let Some(found) = union_tree(&operands, Instant::now() + batch_budget()) {
+    if let Some(found) = union_tree(&operands, batch_budget()) {
         return found;
     }
     union_fold(operands)
@@ -3316,7 +3314,7 @@ fn union_fold(operands: Vec<Solid>) -> Solid {
     acc
 }
 
-/// Pairwise halving reduction, smallest operands first, with the deadline
+/// Pairwise halving reduction, smallest operands first, with the budget
 /// checked before every union.
 ///
 /// Two things make this more than a plain halving:
@@ -3336,7 +3334,7 @@ fn union_fold(operands: Vec<Solid>) -> Solid {
 ///   to the authored order instead would chain a mesh boolean per operand, and
 ///   chained mesh booleans re-split each other's coplanar caps without bound
 ///   (the rana-60 stator reached 16 GB before it was stopped).
-fn union_tree(operands: &[Solid], deadline: Instant) -> Option<Solid> {
+fn union_tree(operands: &[Solid], mut budget: BatchBudget) -> Option<Solid> {
     if operands
         .iter()
         .any(|s| s.fidelity() != SolidFidelity::Analytic)
@@ -3372,7 +3370,7 @@ fn union_tree(operands: &[Solid], deadline: Instant) -> Option<Solid> {
                 next.push(a);
                 break;
             };
-            if Instant::now() >= deadline {
+            if !budget.spend(&a, &b) {
                 if trace {
                     eprintln!("[union-tree] budget exhausted at level {depth}");
                 }
@@ -3434,21 +3432,16 @@ fn union_tree(operands: &[Solid], deadline: Instant) -> Option<Solid> {
 /// face. If the tools cut one at a time leave such a gap too, there is no
 /// result to trust, and the part fails with [`EvalError::OpenCut`].
 fn cut_chain(base: Solid, tools: &[Solid]) -> Result<Solid, EvalError> {
-    let deadline = Instant::now() + batch_budget();
     let mut batched_gap = None;
 
-    if let Some(merged) = union_all(tools, deadline) {
-        // The union came in under budget; spending what is left on the one
-        // difference it was built for is the whole point of having built it.
-        if Instant::now() < deadline {
-            let batched = base.difference(&merged);
-            if batched.fidelity() == SolidFidelity::Analytic {
-                // A base that is open itself (an imported surface, say) has
-                // its gap from there, not from this cut.
-                batched_gap = batched.wide_crack().filter(|_| base.wide_crack().is_none());
-                if batched_gap.is_none() {
-                    return Ok(batched);
-                }
+    if let Some(merged) = union_all(tools, batch_budget()) {
+        let batched = base.difference(&merged);
+        if batched.fidelity() == SolidFidelity::Analytic {
+            // A base that is open itself (an imported surface, say) has
+            // its gap from there, not from this cut.
+            batched_gap = batched.wide_crack().filter(|_| base.wide_crack().is_none());
+            if batched_gap.is_none() {
+                return Ok(batched);
             }
         }
     }
@@ -3479,25 +3472,50 @@ fn closed_or_error(by_tool: Solid, batched_gap: f64) -> Result<Solid, EvalError>
     }
 }
 
-/// Wall-clock budget for the batched attempt on one difference chain.
+/// How much work the batched attempt on one chain may cost.
 ///
-/// 20 s. Every chain measured either fuses far inside it (the rana-60-cnc
-/// `can`'s thirty tools) or runs orders of magnitude past it (the `rotor`'s
-/// twenty extruded sketches, which had not finished in 30 minutes), so the
-/// exact figure is not delicate — anything from a few seconds to a minute
-/// separates the two populations. It sits at the high end of that range
-/// because a batched win is worth waiting for: the `can` goes from 539 s and
-/// 247 002 facets to 109 s and 379 analytic faces.
+/// Counted from the size of the solids, never from a clock: cutting in one go
+/// and cutting tool by tool give different meshes, so a time limit made the
+/// file depend on how busy the machine was.
 ///
-/// Override with `VCAD_BATCH_BUDGET_MS` when profiling.
-const BATCH_BUDGET: Duration = Duration::from_secs(20);
+/// The unit is one half-edge going into a union. Measured over some 370
+/// unions, a union takes 20 to 90 µs per unit, so the limit is reached after
+/// 12 to 54 s. The chains worth batching stay well below it, the largest one
+/// measured at 0.5 million. A runaway chain (twenty extruded sketches that had
+/// not fused in 30 minutes) is orders of magnitude past it, so the exact
+/// figure is not delicate.
+///
+/// Override with `VCAD_BATCH_BUDGET` when profiling.
+const BATCH_BUDGET: u64 = 600_000;
 
-fn batch_budget() -> Duration {
-    let ms = std::env::var("VCAD_BATCH_BUDGET_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or_else(|| BATCH_BUDGET.as_millis() as u64);
-    Duration::from_millis(ms)
+struct BatchBudget {
+    left: u64,
+}
+
+fn batch_budget() -> BatchBudget {
+    BatchBudget {
+        left: std::env::var("VCAD_BATCH_BUDGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(BATCH_BUDGET),
+    }
+}
+
+impl BatchBudget {
+    /// Pay for the union of `a` and `b`. `false` if it no longer fits.
+    fn spend(&mut self, a: &Solid, b: &Solid) -> bool {
+        let size = |s: &Solid| match s.as_brep() {
+            Some(brep) => brep.topology.half_edges.len() as u64,
+            None => 3 * s.num_triangles() as u64,
+        };
+        // Every solid is walked once, and the pairs between two large ones
+        // start to count from a few hundred half-edges on.
+        let (a, b) = (size(a), size(b));
+        let cost = a + b + a.saturating_mul(b) / 500;
+        let fits = cost <= self.left;
+        self.left = self.left.saturating_sub(cost);
+        fits
+    }
 }
 
 /// Fuse `tools` into one solid, or `None` if the fusion is not itself a
@@ -3510,7 +3528,7 @@ fn batch_budget() -> Duration {
 /// before each union. A pairwise halving reduction keeps each union between
 /// operands of comparable size and is asymptotically the better shape, but
 /// it cannot carry this guard: halving recurses to the leaves first and does
-/// its unions on the way back up, so a deadline can only be tested on the
+/// its unions on the way back up, so a budget can only be tested on the
 /// way down, before any of the expensive merges have started. The fold puts
 /// a check in front of every single union, which is what makes the budget
 /// actually bound the work.
@@ -3523,16 +3541,16 @@ fn batch_budget() -> Duration {
 ///
 /// Degradation stops the reduction where it happens: once any partial union
 /// has left analytic representation, no amount of further unioning brings it
-/// back, and the caller is going to discard the result anyway. `deadline`
-/// stops it for the same reason from the other direction: a reduction still
-/// running past the chain's batching budget has already cost more than the
+/// back, and the caller is going to discard the result anyway. `budget`
+/// stops it for the same reason from the other direction: a reduction that
+/// has used up the chain's batching budget has already cost more than the
 /// re-trims it was going to save, so it gives up and lets the caller cut the
 /// tools one at a time.
-fn union_all(tools: &[Solid], deadline: Instant) -> Option<Solid> {
+fn union_all(tools: &[Solid], mut budget: BatchBudget) -> Option<Solid> {
     let (first, rest) = tools.split_first()?;
     let mut merged = (first.fidelity() == SolidFidelity::Analytic).then(|| first.clone())?;
     for t in rest {
-        if Instant::now() >= deadline {
+        if !budget.spend(&merged, t) {
             return None;
         }
         merged = merged.union(t);
@@ -4388,6 +4406,21 @@ mod tests {
     use vcad_ir::ecad::PadType;
     use vcad_ir::Vec2;
 
+    #[test]
+    fn batch_budget_counts_size_not_time() {
+        let block = Solid::cube(1.0, 1.0, 1.0);
+        let mut budget = BatchBudget { left: 100 };
+        let mut unions = 0;
+        while budget.spend(&block, &block) {
+            unions += 1;
+            // Slow machine: must not change how many unions fit.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // A block has 24 half-edges, so a union of two costs 49.
+        assert_eq!(unions, 2);
+        assert!(!budget.spend(&block, &block), "spent stays spent");
+    }
+
     /// A sound combined cut is kept as it is, not cut again tool by tool.
     #[test]
     fn a_sound_combined_cut_stays() {
@@ -4400,7 +4433,7 @@ mod tests {
             (m.vertices, m.indices)
         };
 
-        let in_one = base.difference(&union_all(&tools, Instant::now() + batch_budget()).unwrap());
+        let in_one = base.difference(&union_all(&tools, batch_budget()).unwrap());
         assert_eq!(in_one.fidelity(), SolidFidelity::Analytic);
         assert_eq!(in_one.wide_crack(), None);
         let by_tool = tools.iter().fold(base.clone(), |a, t| a.difference(t));

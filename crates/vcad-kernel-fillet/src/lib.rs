@@ -727,7 +727,7 @@ mod tests {
         let ea = edges.iter().find(|e| e.edge_id == a).unwrap();
         let eb = edges.iter().find(|e| e.edge_id == b).unwrap();
         let set = [ea.v_start, ea.v_end, eb.v_start, eb.v_end];
-        let uniq: std::collections::HashSet<_> = set.iter().collect();
+        let uniq: vcad_kernel_math::hash::HashSet<_> = set.iter().collect();
         uniq.len() == 4
     }
 

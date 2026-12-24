@@ -512,13 +512,19 @@ fn boolean(subject: &[Poly], clip: &[Poly], op: BoolOp) -> Vec<Poly> {
     }
     // Lookup-only (never iterated): HashMap, not BTreeMap — the arrangement's
     // determinism comes from `sub_edges`/`boundary` ordering, not these maps.
-    let mut twin: std::collections::HashMap<(IPt, IPt), usize> =
-        std::collections::HashMap::with_capacity(directed.len());
+    let mut twin: vcad_kernel_math::hash::HashMap<(IPt, IPt), usize> =
+        vcad_kernel_math::hash::HashMap::with_capacity_and_hasher(
+            directed.len(),
+            Default::default(),
+        );
     for (idx, &(u, v)) in directed.iter().enumerate() {
         twin.insert((u, v), idx);
     }
-    let mut out_edges: std::collections::HashMap<IPt, Vec<usize>> =
-        std::collections::HashMap::with_capacity(directed.len());
+    let mut out_edges: vcad_kernel_math::hash::HashMap<IPt, Vec<usize>> =
+        vcad_kernel_math::hash::HashMap::with_capacity_and_hasher(
+            directed.len(),
+            Default::default(),
+        );
     for (idx, &(u, _)) in directed.iter().enumerate() {
         out_edges.entry(u).or_default().push(idx);
     }
@@ -634,8 +640,11 @@ fn boolean(subject: &[Poly], clip: &[Poly], op: BoolOp) -> Vec<Poly> {
     // ── Walk boundary loops ──────────────────────────────────────────────
     // The boundary of a union of faces is vertex-balanced, so loops always
     // close under the same next-edge rule.
-    let mut bout: std::collections::HashMap<IPt, Vec<usize>> =
-        std::collections::HashMap::with_capacity(boundary.len());
+    let mut bout: vcad_kernel_math::hash::HashMap<IPt, Vec<usize>> =
+        vcad_kernel_math::hash::HashMap::with_capacity_and_hasher(
+            boundary.len(),
+            Default::default(),
+        );
     for (idx, &(u, _)) in boundary.iter().enumerate() {
         bout.entry(u).or_default().push(idx);
     }

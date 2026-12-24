@@ -612,7 +612,7 @@
 ;   [pipe [sheet-base-flange-rect 200.0 120.0 3.0 "al-soft"]
 ;         [sheet-edge-flange "east" 40.0 90.0]
 ;         [sheet-edge-flange "west" 40.0 90.0]
-;         [sheet-hem "north" 8.0]
+;         [sheet-edge-flange "north" 20.0 90.0]
 ;         [sheet-bend-relief]]
 ;
 ; Modelling the same bracket as unioned plates loses every bend: the flat
@@ -678,7 +678,8 @@
   [SheetJog s panel edge offset length radius dir]]]
 
 ; Hem — a 180 degree fold that stiffens an edge and kills the sharp corner.
-; The flat is right; the 3D preview draws it inside the parent's sheet.
+; REFUSED with an error for now: it can't be folded as a solid yet, so its flat
+; can't be checked.
 [let sheet-hem [fn [edge length s]
   [SheetHem s 0 edge "closed" length 0.0 "up"]]]
 [let sheet-hem-open [fn [edge length gap s]

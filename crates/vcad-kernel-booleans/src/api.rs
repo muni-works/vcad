@@ -914,8 +914,8 @@ fn max_open_edge_gap(mesh: &TriangleMesh) -> f64 {
             (mesh.vertices[vi * 3 + 2] as f64 / quantum).round() as i64,
         ]
     };
-    let mut net: std::collections::HashMap<([i64; 3], [i64; 3]), i64> =
-        std::collections::HashMap::new();
+    let mut net: vcad_kernel_math::hash::HashMap<([i64; 3], [i64; 3]), i64> =
+        vcad_kernel_math::hash::HashMap::default();
     for t in 0..mesh.indices.len() / 3 {
         for k in 0..3 {
             let x = vkey(mesh.indices[t * 3 + k] as usize);
@@ -1196,8 +1196,8 @@ impl QuadricCtx {
             cylinders: Vec::new(),
             planes: Vec::new(),
         };
-        let mut plane_keys: std::collections::HashSet<(i64, i64, i64, i64)> =
-            std::collections::HashSet::new();
+        let mut plane_keys: vcad_kernel_math::hash::HashSet<(i64, i64, i64, i64)> =
+            vcad_kernel_math::hash::HashSet::default();
         for solid in [a, b] {
             for surface in &solid.geometry.surfaces {
                 let any = surface.as_any();

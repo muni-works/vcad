@@ -208,7 +208,7 @@ material. Use these for surgical edits, `create_cad_loon` for whole parts.
 ### Sheet metal
 
 - `sheet_metal_create` — build a part from a base flange plus a chain of
-  edge flanges and hems (jogs are refused for now); supports `shop_profile` catalogs (e.g.
+  edge flanges (hems and jogs are refused for now); supports `shop_profile` catalogs (e.g.
   `"sendcutsend"`) and bend relief. Returns a `document_id` plus flat-bbox
   and DFM summary.
 - `sheet_metal_unfold` — flat pattern (outlines, holes, creases) plus a

@@ -217,9 +217,9 @@ impl TriangleMesh {
 
     /// Build a map of undirected edge `(min_idx, max_idx)` → number of
     /// adjacent triangles. Used by boundary / non-manifold diagnostics.
-    fn edge_use_counts(&self) -> std::collections::HashMap<(u32, u32), u32> {
-        let mut counts: std::collections::HashMap<(u32, u32), u32> =
-            std::collections::HashMap::new();
+    fn edge_use_counts(&self) -> vcad_kernel_math::hash::HashMap<(u32, u32), u32> {
+        let mut counts: vcad_kernel_math::hash::HashMap<(u32, u32), u32> =
+            vcad_kernel_math::hash::HashMap::default();
         let tri_count = self.indices.len() / 3;
         for t in 0..tri_count {
             let tri = [
@@ -334,7 +334,8 @@ impl TriangleMesh {
                 (self.vertices[p + 2] as f64 * 1e5).round() as i64,
             ]
         };
-        let mut weld: std::collections::HashMap<[i64; 3], u32> = std::collections::HashMap::new();
+        let mut weld: vcad_kernel_math::hash::HashMap<[i64; 3], u32> =
+            vcad_kernel_math::hash::HashMap::default();
         let mut canon = vec![0u32; self.num_vertices()];
         for i in 0..self.num_vertices() as u32 {
             let key = quant(i);
@@ -382,8 +383,8 @@ impl TriangleMesh {
         // entries: two is the manifold case, a third only marks the edge
         // non-manifold below — further pushes would be unbounded memory on
         // degenerate input for no extra information.
-        let mut adj: std::collections::HashMap<(u32, u32), Vec<u32>> =
-            std::collections::HashMap::new();
+        let mut adj: vcad_kernel_math::hash::HashMap<(u32, u32), Vec<u32>> =
+            vcad_kernel_math::hash::HashMap::default();
         for t in 0..tri_count {
             let tri = [
                 canon[self.indices[3 * t] as usize],
@@ -463,13 +464,14 @@ impl TriangleMesh {
         if edges.is_empty() {
             return Vec::new();
         }
-        let mut adj: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        let mut adj: vcad_kernel_math::hash::HashMap<u32, Vec<u32>> =
+            vcad_kernel_math::hash::HashMap::default();
         for &(a, b) in &edges {
             adj.entry(a).or_default().push(b);
             adj.entry(b).or_default().push(a);
         }
-        let mut visited_edges: std::collections::HashSet<(u32, u32)> =
-            std::collections::HashSet::new();
+        let mut visited_edges: vcad_kernel_math::hash::HashSet<(u32, u32)> =
+            vcad_kernel_math::hash::HashSet::default();
         let ek = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
         let mut loops: Vec<Vec<u32>> = Vec::new();
         for &(start_a, start_b) in &edges {
@@ -886,8 +888,8 @@ fn worth_repairing(mesh: &TriangleMesh) -> bool {
         )
     };
     type K = (i64, i64, i64);
-    let mut counts: std::collections::HashMap<(K, K), (u32, i32)> =
-        std::collections::HashMap::new();
+    let mut counts: vcad_kernel_math::hash::HashMap<(K, K), (u32, i32)> =
+        vcad_kernel_math::hash::HashMap::default();
     for t in mesh.indices.chunks(3) {
         for k in 0..3 {
             let (a, b) = (vkey(t[k]), vkey(t[(k + 1) % 3]));
@@ -992,8 +994,8 @@ fn defective_edge_count(mesh: &TriangleMesh) -> usize {
         )
     };
     type K = (i64, i64, i64);
-    let mut counts: std::collections::HashMap<(K, K), (u32, i32)> =
-        std::collections::HashMap::new();
+    let mut counts: vcad_kernel_math::hash::HashMap<(K, K), (u32, i32)> =
+        vcad_kernel_math::hash::HashMap::default();
     for t in mesh.indices.chunks(3) {
         for k in 0..3 {
             let (a, b) = (vkey(t[k]), vkey(t[(k + 1) % 3]));
@@ -1034,7 +1036,8 @@ fn heal_t_junctions_pass(mesh: &mut TriangleMesh, drop_flat: bool, met_flat: &mu
     // dominate a chained boolean result.
     let mut candidates: Vec<u32> = Vec::new();
     {
-        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut seen: vcad_kernel_math::hash::HashSet<u32> =
+            vcad_kernel_math::hash::HashSet::default();
         for (&(a, b), &n) in counts.iter() {
             if n == 2 {
                 continue;
@@ -1078,8 +1081,8 @@ fn heal_t_junctions_pass(mesh: &mut TriangleMesh, drop_flat: bool, met_flat: &mu
     // stored ordered from the low-index endpoint to the high one, so both
     // triangles sharing the edge walk the same points in opposite directions
     // and stay paired.
-    let mut splits: std::collections::HashMap<(u32, u32), Vec<u32>> =
-        std::collections::HashMap::new();
+    let mut splits: vcad_kernel_math::hash::HashMap<(u32, u32), Vec<u32>> =
+        vcad_kernel_math::hash::HashMap::default();
     for &(lo, hi) in counts.keys() {
         let (a, b) = (pos(lo), pos(hi));
         let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
@@ -1308,7 +1311,8 @@ fn snap_boundary_rails(mesh: &mut TriangleMesh) {
     };
     let mut boundary_verts: Vec<u32> = Vec::new();
     {
-        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut seen: vcad_kernel_math::hash::HashSet<u32> =
+            vcad_kernel_math::hash::HashSet::default();
         for &(a, b) in &open {
             for v in [a, b] {
                 if seen.insert(v) {
@@ -1422,7 +1426,7 @@ fn bridge_boundary_slits(mesh: &mut TriangleMesh) {
 /// shut is exactly the "repair" a slicer gets blamed for.
 fn patch_continues_surface(
     patch: &[u32],
-    edge_normal: &std::collections::HashMap<(u32, u32), [f64; 3]>,
+    edge_normal: &vcad_kernel_math::hash::HashMap<(u32, u32), [f64; 3]>,
     pos: &dyn Fn(u32) -> [f64; 3],
     strict: bool,
 ) -> bool {
@@ -1479,7 +1483,8 @@ fn fill_closed_boundary_loops(
     // loops in that reversed direction (same construction the mesh-CSG
     // hole capper uses). A duplicate key marks a non-manifold boundary
     // vertex; loops through those are left alone.
-    let mut dir: std::collections::HashMap<(u32, u32), i32> = std::collections::HashMap::new();
+    let mut dir: vcad_kernel_math::hash::HashMap<(u32, u32), i32> =
+        vcad_kernel_math::hash::HashMap::default();
     for t in mesh.indices.chunks(3) {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -1489,14 +1494,15 @@ fn fill_closed_boundary_loops(
     // b → [a, …]: multiple unpaired edges may meet at one vertex (two
     // slits sharing a corner). Loops are chained edge-by-edge, choosing
     // the straightest continuation at such branch points.
-    let mut succ: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    let mut succ: vcad_kernel_math::hash::HashMap<u32, Vec<u32>> =
+        vcad_kernel_math::hash::HashMap::default();
     let mut patch_edges: Vec<(u32, u32)> = Vec::new();
     // Unit normal of the surface triangle that owns each unpaired edge —
     // used to decide whether a patch CONTINUES the surface (a defect
     // slit) or caps a designed cavity mouth (which meets its walls at a
     // steep angle and must be left open).
-    let mut edge_normal: std::collections::HashMap<(u32, u32), [f64; 3]> =
-        std::collections::HashMap::new();
+    let mut edge_normal: vcad_kernel_math::hash::HashMap<(u32, u32), [f64; 3]> =
+        vcad_kernel_math::hash::HashMap::default();
     for t in mesh.indices.chunks(3) {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -1548,7 +1554,8 @@ fn fill_closed_boundary_loops(
         0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
     };
 
-    let mut used: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    let mut used: vcad_kernel_math::hash::HashSet<(u32, u32)> =
+        vcad_kernel_math::hash::HashSet::default();
     let mut loops: Vec<Vec<u32>> = Vec::new();
     for &(b0, a0) in &patch_edges {
         if used.contains(&(b0, a0)) {
@@ -1598,7 +1605,7 @@ fn fill_closed_boundary_loops(
         if n < 3 || n > max_verts {
             continue;
         }
-        let set: std::collections::HashSet<u32> = lp.iter().copied().collect();
+        let set: vcad_kernel_math::hash::HashSet<u32> = lp.iter().copied().collect();
         if set.len() != n {
             continue;
         }
@@ -1857,8 +1864,8 @@ pub fn prune_redundant_patches(mesh: &mut TriangleMesh) {
         }
         out
     };
-    let mut uses: std::collections::HashMap<EdgeKey, (usize, i64)> =
-        std::collections::HashMap::new();
+    let mut uses: vcad_kernel_math::hash::HashMap<EdgeKey, (usize, i64)> =
+        vcad_kernel_math::hash::HashMap::default();
     for t in 0..ntri {
         for (e, s) in tri_edges(t, &mesh.indices).into_iter().flatten() {
             let entry = uses.entry(e).or_default();
@@ -1871,8 +1878,8 @@ pub fn prune_redundant_patches(mesh: &mut TriangleMesh) {
     }
 
     // Group triangles into patches across cleanly-paired edges.
-    let mut edge_tris: std::collections::HashMap<EdgeKey, Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut edge_tris: vcad_kernel_math::hash::HashMap<EdgeKey, Vec<usize>> =
+        vcad_kernel_math::hash::HashMap::default();
     for t in 0..ntri {
         for (e, _) in tri_edges(t, &mesh.indices).into_iter().flatten() {
             edge_tris.entry(e).or_default().push(t);
@@ -1946,8 +1953,8 @@ pub fn prune_redundant_patches(mesh: &mut TriangleMesh) {
     let mut removed = vec![false; n_patches];
     for pid in order {
         // Per-edge usage inside this patch.
-        let mut mine: std::collections::HashMap<EdgeKey, (usize, i64)> =
-            std::collections::HashMap::new();
+        let mut mine: vcad_kernel_math::hash::HashMap<EdgeKey, (usize, i64)> =
+            vcad_kernel_math::hash::HashMap::default();
         for &t in &patch_tris[pid] {
             for (e, s) in tri_edges(t, &mesh.indices).into_iter().flatten() {
                 let entry = mine.entry(e).or_default();
@@ -2033,8 +2040,8 @@ fn refill_defective_neighborhoods(mesh: &mut TriangleMesh) {
         let mut m = snapshot.clone();
         // Direction-aware: a same-winding double cover pairs cleanly in
         // undirected counts but must be carved out all the same.
-        let mut counts: std::collections::HashMap<(u32, u32), (u32, i32)> =
-            std::collections::HashMap::new();
+        let mut counts: vcad_kernel_math::hash::HashMap<(u32, u32), (u32, i32)> =
+            vcad_kernel_math::hash::HashMap::default();
         for t in m.indices.chunks(3) {
             for k in 0..3 {
                 let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -2046,14 +2053,15 @@ fn refill_defective_neighborhoods(mesh: &mut TriangleMesh) {
                 e.1 += if a < b { 1 } else { -1 };
             }
         }
-        let defective: std::collections::HashSet<(u32, u32)> = counts
+        let defective: vcad_kernel_math::hash::HashSet<(u32, u32)> = counts
             .iter()
             .filter(|&(_, &(n, net))| n != 2 || net != 0)
             .map(|(&e, _)| e)
             .collect();
         let ntri = m.indices.len() / 3;
         let mut del = vec![false; ntri];
-        let mut doomed_verts: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut doomed_verts: vcad_kernel_math::hash::HashSet<u32> =
+            vcad_kernel_math::hash::HashSet::default();
         for (t, tri) in m.indices.chunks(3).enumerate() {
             for k in 0..3 {
                 let (a, b) = (tri[k], tri[(k + 1) % 3]);
@@ -2065,7 +2073,7 @@ fn refill_defective_neighborhoods(mesh: &mut TriangleMesh) {
             }
         }
         for _ in 0..rings {
-            let mut next: std::collections::HashSet<u32> = doomed_verts.clone();
+            let mut next: vcad_kernel_math::hash::HashSet<u32> = doomed_verts.clone();
             for (t, tri) in m.indices.chunks(3).enumerate() {
                 if !del[t] && tri.iter().any(|v| doomed_verts.contains(v)) {
                     del[t] = true;
@@ -2145,7 +2153,8 @@ fn weld_coincident_vertices(mesh: &mut TriangleMesh) {
     let copy_normals = !mesh.normals.is_empty();
 
     let mut remap: Vec<u32> = vec![u32::MAX; n];
-    let mut dedup: std::collections::HashMap<[i64; 3], u32> = std::collections::HashMap::new();
+    let mut dedup: vcad_kernel_math::hash::HashMap<[i64; 3], u32> =
+        vcad_kernel_math::hash::HashMap::default();
     let mut new_vertices: Vec<f32> = Vec::with_capacity(mesh.vertices.len());
     let mut new_normals: Vec<f32> = Vec::with_capacity(mesh.normals.len());
     for (i, remap_i) in remap.iter_mut().enumerate() {
@@ -2225,7 +2234,7 @@ fn weld_coincident_vertices(mesh: &mut TriangleMesh) {
 fn fill_tiny_boundary_loops(
     mesh: &mut TriangleMesh,
     max_verts: usize,
-    sphere_keys: &std::collections::HashSet<[i64; 3]>,
+    sphere_keys: &vcad_kernel_math::hash::HashSet<[i64; 3]>,
 ) {
     if sphere_keys.is_empty() {
         return;
@@ -2234,7 +2243,7 @@ fn fill_tiny_boundary_loops(
     // Undirected boundary loops are reliable. For each loop, check the
     // existing adjacent triangle's vertex normals — use their average
     // as the outward reference and flip the fan winding if needed.
-    use std::collections::{HashMap, HashSet};
+    use vcad_kernel_math::hash::{HashMap, HashSet};
     let loops = mesh.boundary_loops();
     if loops.is_empty() {
         return;
@@ -2262,8 +2271,8 @@ fn fill_tiny_boundary_loops(
     // its adjacent triangle (there's exactly one). We use this third
     // corner's outward-normal side as the "outside" reference.
     let tri_count = mesh.indices.len() / 3;
-    let mut dir_counts: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut tri_third: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut dir_counts: HashMap<(u32, u32), u32> = HashMap::default();
+    let mut tri_third: HashMap<(u32, u32), u32> = HashMap::default();
     for t in 0..tri_count {
         let a = mesh.indices[3 * t];
         let b = mesh.indices[3 * t + 1];
@@ -2279,7 +2288,7 @@ fn fill_tiny_boundary_loops(
         fwd + bwd == 1
     };
     let _ = is_boundary;
-    let _ = HashSet::<u32>::new();
+    let _ = HashSet::<u32>::default();
 
     for loop_verts in &loops {
         let n = loop_verts.len();
@@ -3761,8 +3770,8 @@ fn triangulate_polygon_with_holes(
     let mut poly_indices: Vec<usize> = (0..refined_outer_2d.len()).collect();
 
     // Track which vertices have been used as bridge endpoints
-    let mut used_bridge_vertices: std::collections::HashSet<usize> =
-        std::collections::HashSet::new();
+    let mut used_bridge_vertices: vcad_kernel_math::hash::HashSet<usize> =
+        vcad_kernel_math::hash::HashSet::default();
 
     for &hole_idx in &hole_order {
         let inner_start = inner_starts[hole_idx];
@@ -4067,8 +4076,8 @@ fn bowyer_watson_2d(points: &[(f64, f64)]) -> Vec<(usize, usize, usize)> {
         }
 
         // Find boundary edges of the hole (edges not shared between bad triangles)
-        let mut edge_count: std::collections::HashMap<(usize, usize), usize> =
-            std::collections::HashMap::new();
+        let mut edge_count: vcad_kernel_math::hash::HashMap<(usize, usize), usize> =
+            vcad_kernel_math::hash::HashMap::default();
         for &ti in &bad_tris {
             let (a, b, c) = tris[ti];
             for &(e1, e2) in &[(a, b), (b, c), (c, a)] {
@@ -5737,7 +5746,7 @@ fn tessellate_spherical_face(
 fn delaunay_flip(
     tris: &mut [[u32; 3]],
     uv: &[(f64, f64)],
-    boundary: &std::collections::HashSet<(u32, u32)>,
+    boundary: &vcad_kernel_math::hash::HashSet<(u32, u32)>,
 ) {
     delaunay_flip_core(tris, uv, boundary, None);
 }
@@ -5758,7 +5767,7 @@ fn delaunay_flip(
 fn delaunay_flip_on_sphere(
     tris: &mut [[u32; 3]],
     uv: &[(f64, f64)],
-    boundary: &std::collections::HashSet<(u32, u32)>,
+    boundary: &vcad_kernel_math::hash::HashSet<(u32, u32)>,
     pts: &[Point3],
     pole: Point3,
 ) {
@@ -5768,10 +5777,10 @@ fn delaunay_flip_on_sphere(
 fn delaunay_flip_core(
     tris: &mut [[u32; 3]],
     uv: &[(f64, f64)],
-    boundary: &std::collections::HashSet<(u32, u32)>,
+    boundary: &vcad_kernel_math::hash::HashSet<(u32, u32)>,
     sphere: Option<(&[Point3], Point3)>,
 ) {
-    use std::collections::HashMap;
+    use vcad_kernel_math::hash::HashMap;
     let key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
     let orient = |t: &[u32; 3]| -> f64 {
         let (a, b, c) = (uv[t[0] as usize], uv[t[1] as usize], uv[t[2] as usize]);
@@ -5790,7 +5799,8 @@ fn delaunay_flip_core(
     // O(sweeps × edges): a bisected 20k-triangle B-spline face needs ~100
     // sweeps to settle, which made a 385-face FreeCAD part take minutes.
     // The stack only revisits the four edges around each flip.
-    let mut edges: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(tris.len() * 2);
+    let mut edges: HashMap<(u32, u32), Vec<usize>> =
+        HashMap::with_capacity_and_hasher(tris.len() * 2, Default::default());
     for (t, tri) in tris.iter().enumerate() {
         for k in 0..3 {
             edges
@@ -5908,9 +5918,9 @@ fn delaunay_flip_core(
 fn flip_sliver_triangles(
     tris: &mut [[u32; 3]],
     uv: &[(f64, f64)],
-    boundary: &std::collections::HashSet<(u32, u32)>,
+    boundary: &vcad_kernel_math::hash::HashSet<(u32, u32)>,
 ) {
-    use std::collections::HashMap;
+    use vcad_kernel_math::hash::HashMap;
     let key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
     let p = |v: u32| uv[v as usize];
     let orient = |a: u32, b: u32, c: u32| {
@@ -5922,7 +5932,7 @@ fn flip_sliver_triangles(
         (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)
     };
     for _ in 0..256 {
-        let mut edges: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        let mut edges: HashMap<(u32, u32), Vec<usize>> = HashMap::default();
         for (t, tri) in tris.iter().enumerate() {
             for k in 0..3 {
                 edges
@@ -6201,7 +6211,7 @@ fn tessellate_spherical_region(
     params: &TessellationParams,
     reversed: bool,
 ) -> Option<TriangleMesh> {
-    use std::collections::{HashMap, HashSet};
+    use vcad_kernel_math::hash::{HashMap, HashSet};
     let center = sphere.center;
     let radius = sphere.radius.abs();
     let outer = loops.first()?;
@@ -6256,7 +6266,7 @@ fn tessellate_spherical_region(
     }
 
     let key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
-    let mut boundary: HashSet<(u32, u32)> = HashSet::new();
+    let mut boundary: HashSet<(u32, u32)> = HashSet::default();
     let mut base = 0u32;
     for l in loops {
         let n = l.len() as u32;
@@ -6266,7 +6276,7 @@ fn tessellate_spherical_region(
         base += n;
     }
     let edge_map = |tris: &[[u32; 3]]| -> HashMap<(u32, u32), Vec<usize>> {
-        let mut m: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        let mut m: HashMap<(u32, u32), Vec<usize>> = HashMap::default();
         for (t, tri) in tris.iter().enumerate() {
             for k in 0..3 {
                 m.entry(key(tri[k], tri[(k + 1) % 3])).or_default().push(t);
@@ -8106,7 +8116,7 @@ fn tessellate_trimmed_region(
     params: &TessellationParams,
     reversed: bool,
 ) -> Option<TriangleMesh> {
-    use std::collections::{HashMap, HashSet};
+    use vcad_kernel_math::hash::{HashMap, HashSet};
     let outer = loops.first()?;
     if outer.len() < 3 {
         return None;
@@ -8368,7 +8378,7 @@ fn tessellate_trimmed_region(
     // viewport bore). It is left out below; the neighbour across the long
     // edge then holds a vertex on an unsplit edge, which is exactly the
     // T-junction the whole-mesh stitch closes.
-    let mut fold_backs: HashSet<[u32; 3]> = HashSet::new();
+    let mut fold_backs: HashSet<[u32; 3]> = HashSet::default();
     {
         const ON_EDGE: f64 = 1e-3;
         let on_segment = |v: Point3, a: Point3, b: Point3| {
@@ -8428,7 +8438,7 @@ fn tessellate_trimmed_region(
     }
 
     let key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
-    let mut boundary: HashSet<(u32, u32)> = HashSet::new();
+    let mut boundary: HashSet<(u32, u32)> = HashSet::default();
     let mut base = 0u32;
     for l in &loops_2d {
         let n = l.len() as u32;
@@ -8438,7 +8448,7 @@ fn tessellate_trimmed_region(
         base += n;
     }
     let edge_map = |tris: &[[u32; 3]]| -> HashMap<(u32, u32), Vec<usize>> {
-        let mut m: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        let mut m: HashMap<(u32, u32), Vec<usize>> = HashMap::default();
         for (t, tri) in tris.iter().enumerate() {
             for k in 0..3 {
                 m.entry(key(tri[k], tri[(k + 1) % 3])).or_default().push(t);
@@ -8633,7 +8643,7 @@ fn tessellate_trimmed_region(
                 (p.z / s).round() as i64,
             ]
         };
-        let mut first: HashMap<[i64; 3], u32> = HashMap::new();
+        let mut first: HashMap<[i64; 3], u32> = HashMap::default();
         for (i, p) in pts.iter().enumerate() {
             canon[i] = *first.entry(q(p)).or_insert(i as u32);
         }
@@ -9335,8 +9345,8 @@ fn tessellate_brep_strips(
     // fan-fill, we only fill boundary loops that touch at least one of
     // these positions — this makes the fill selective to convex fillet
     // vertex-blend armpit gaps, not e.g. plate-with-hole cutouts.
-    let mut sphere_vert_keys: std::collections::HashSet<[i64; 3]> =
-        std::collections::HashSet::new();
+    let mut sphere_vert_keys: vcad_kernel_math::hash::HashSet<[i64; 3]> =
+        vcad_kernel_math::hash::HashSet::default();
 
     for (face_ordinal, &face_id) in shell.faces.iter().enumerate() {
         let face_ordinal = face_ordinal as u32;
@@ -9515,8 +9525,8 @@ fn drop_exact_duplicate_triangles(mesh: &mut TriangleMesh) {
     };
     let ntri = mesh.indices.len() / 3;
     let tagged = mesh.face_kinds.len() == ntri;
-    let mut seen: std::collections::HashSet<[(i64, i64, i64); 3]> =
-        std::collections::HashSet::new();
+    let mut seen: vcad_kernel_math::hash::HashSet<[(i64, i64, i64); 3]> =
+        vcad_kernel_math::hash::HashSet::default();
     let mut indices = Vec::with_capacity(mesh.indices.len());
     let mut kinds = Vec::new();
     let mut ids = Vec::new();
@@ -9589,8 +9599,8 @@ fn collapse_short_defective_edges(mesh: &mut TriangleMesh) {
         }
     };
     for _ in 0..4 {
-        let mut counts: std::collections::HashMap<(u32, u32), (u32, i32)> =
-            std::collections::HashMap::new();
+        let mut counts: vcad_kernel_math::hash::HashMap<(u32, u32), (u32, i32)> =
+            vcad_kernel_math::hash::HashMap::default();
         for t in mesh.indices.chunks(3) {
             for k in 0..3 {
                 let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -9602,8 +9612,8 @@ fn collapse_short_defective_edges(mesh: &mut TriangleMesh) {
                 e.1 += if a < b { 1 } else { -1 };
             }
         }
-        let mut thin_at: std::collections::HashMap<(u32, u32), usize> =
-            std::collections::HashMap::new();
+        let mut thin_at: vcad_kernel_math::hash::HashMap<(u32, u32), usize> =
+            vcad_kernel_math::hash::HashMap::default();
         for t in mesh.indices.chunks(3) {
             if tri_width(mesh, t) < 0.1 {
                 for k in 0..3 {
@@ -9614,7 +9624,8 @@ fn collapse_short_defective_edges(mesh: &mut TriangleMesh) {
                 }
             }
         }
-        let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut remap: vcad_kernel_math::hash::HashMap<u32, u32> =
+            vcad_kernel_math::hash::HashMap::default();
         for (&(a, b), &(n, net)) in &counts {
             if n == 2 && net == 0 {
                 continue;
@@ -9691,7 +9702,8 @@ fn collapse_zero_area_triangles(mesh: &mut TriangleMesh) {
                 mesh.vertices[k + 2] as f64,
             ]
         };
-        let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut remap: vcad_kernel_math::hash::HashMap<u32, u32> =
+            vcad_kernel_math::hash::HashMap::default();
         for tri in mesh.indices.chunks(3) {
             let (a, b, c) = (tri[0], tri[1], tri[2]);
             let (pa, pb, pc) = (v(a), v(b), v(c));
@@ -10325,7 +10337,7 @@ mod tests {
 
     fn closed_against(mesh: &TriangleMesh, ring: usize) -> usize {
         // Open edges of a one-loop patch: exactly its boundary.
-        let mut count: std::collections::HashMap<(u32, u32), i32> = Default::default();
+        let mut count: vcad_kernel_math::hash::HashMap<(u32, u32), i32> = Default::default();
         for t in mesh.indices.chunks(3) {
             for k in 0..3 {
                 let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -10751,7 +10763,7 @@ mod tests {
         .expect("frame triangulates");
         assert!(!mesh.indices.is_empty());
         let mut total = 0.0_f64;
-        let mut signs = std::collections::HashSet::new();
+        let mut signs = vcad_kernel_math::hash::HashSet::default();
         for t in mesh.indices.chunks(3) {
             let v = |i: u32| {
                 (
@@ -11119,7 +11131,7 @@ mod face_id_tests {
             !mesh.face_ids.contains(&FACE_ID_UNKNOWN),
             "a cube has no bridging fill, so nothing should be untagged"
         );
-        let unique: std::collections::HashSet<u32> = mesh.face_ids.iter().copied().collect();
+        let unique: vcad_kernel_math::hash::HashSet<u32> = mesh.face_ids.iter().copied().collect();
         assert_eq!(unique.len(), 6, "six planes, got {unique:?}");
     }
 
@@ -11134,7 +11146,7 @@ mod face_id_tests {
         assert_eq!(mesh.face_ids.len(), tris);
         assert_eq!(mesh.face_kinds.len(), tris);
         // Cylinder: two planar caps + one lateral surface.
-        let unique: std::collections::HashSet<u32> = mesh
+        let unique: vcad_kernel_math::hash::HashSet<u32> = mesh
             .face_ids
             .iter()
             .copied()
@@ -11144,7 +11156,7 @@ mod face_id_tests {
         // Every triangle of a given id shares one surface kind: an id that
         // spans two kinds means the ordinals slipped against the tags.
         for id in unique {
-            let kinds: std::collections::HashSet<u8> = (0..tris)
+            let kinds: vcad_kernel_math::hash::HashSet<u8> = (0..tris)
                 .filter(|&t| mesh.face_ids[t] == id)
                 .map(|t| mesh.face_kinds[t])
                 .collect();
@@ -11181,7 +11193,7 @@ mod delaunay_flip_tests {
         }
         let before = tris.clone();
         let t = std::time::Instant::now();
-        delaunay_flip(&mut tris, &uv, &std::collections::HashSet::new());
+        delaunay_flip(&mut tris, &uv, &vcad_kernel_math::hash::HashSet::default());
         assert!(t.elapsed().as_secs_f64() < 2.0, "{:?}", t.elapsed());
         assert_eq!(tris, before, "co-circular quads must not flip");
     }
@@ -11205,7 +11217,7 @@ mod delaunay_flip_tests {
             tris.push([i, i + 1, c]);
         }
         tris.push([n as u32 + 1, 0, c]);
-        delaunay_flip(&mut tris, &uv, &std::collections::HashSet::new());
+        delaunay_flip(&mut tris, &uv, &vcad_kernel_math::hash::HashSet::default());
         for t in &tris {
             let (a, b, cc) = (uv[t[0] as usize], uv[t[1] as usize], uv[t[2] as usize]);
             let o = (b.0 - a.0) * (cc.1 - a.1) - (b.1 - a.1) * (cc.0 - a.0);

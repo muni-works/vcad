@@ -69,7 +69,8 @@
 //! take a multi-loop wall, the outline grouping
 //! (`Solid::smooth_face_groups`) is what hides those seams.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use vcad_kernel_math::hash::{HashMap, HashSet};
 
 use vcad_kernel_geom::Plane;
 use vcad_kernel_math::{Point3, Vec3};
@@ -239,7 +240,7 @@ fn plan_group(
         }
         None
     };
-    let mut by_dir: HashMap<(VertexId, VertexId), HalfEdgeId> = HashMap::new();
+    let mut by_dir: HashMap<(VertexId, VertexId), HalfEdgeId> = HashMap::default();
     let mut all: Vec<(HalfEdgeId, VertexId, VertexId)> = Vec::new();
     for f in members {
         for &(he, u, v) in &hes[f] {
@@ -283,8 +284,8 @@ fn plan_group(
     // What is left is the merged boundary. It must leave every vertex it
     // touches exactly once: a second exit is a pinch, or a seam whose two
     // sides were subdivided differently and therefore did not cancel.
-    let mut exit: HashMap<VertexId, HalfEdgeId> = HashMap::new();
-    let mut dest: HashMap<HalfEdgeId, VertexId> = HashMap::new();
+    let mut exit: HashMap<VertexId, HalfEdgeId> = HashMap::default();
+    let mut dest: HashMap<HalfEdgeId, VertexId> = HashMap::default();
     let mut kept: Vec<HalfEdgeId> = Vec::new();
     for &(he, u, v) in &all {
         if cancelled.contains(&he) {
@@ -300,7 +301,7 @@ fn plan_group(
         return refuse(4);
     }
     kept.sort_unstable();
-    let mut seen: HashSet<HalfEdgeId> = HashSet::new();
+    let mut seen: HashSet<HalfEdgeId> = HashSet::default();
     let mut outer: Option<Vec<HalfEdgeId>> = None;
     let mut inners: Vec<Vec<HalfEdgeId>> = Vec::new();
     for &start in &kept {
@@ -369,7 +370,7 @@ pub fn merge_coplanar_faces(brep: &mut BRepSolid) -> MergeReport {
     for shell in shells {
         let faces = brep.topology.shells[shell].faces.clone();
         let mut cands: Vec<Candidate> = Vec::new();
-        let mut hes: HashMap<FaceId, Vec<(HalfEdgeId, VertexId, VertexId)>> = HashMap::new();
+        let mut hes: HashMap<FaceId, Vec<(HalfEdgeId, VertexId, VertexId)>> = HashMap::default();
         for &face in &faces {
             let Some(c) = candidate(brep, face) else {
                 continue;
@@ -404,7 +405,7 @@ pub fn merge_coplanar_faces(brep: &mut BRepSolid) -> MergeReport {
         // Edge adjacency inside a class: opposite half-edges between the
         // same two vertices.
         let mut parent: Vec<usize> = (0..cands.len()).collect();
-        let mut owner: HashMap<(usize, VertexId, VertexId), usize> = HashMap::new();
+        let mut owner: HashMap<(usize, VertexId, VertexId), usize> = HashMap::default();
         for (i, c) in cands.iter().enumerate() {
             for &(_, u, v) in &hes[&c.face] {
                 owner.insert((class_of[i], u, v), i);
@@ -540,7 +541,7 @@ pub fn merge_coplanar_faces(brep: &mut BRepSolid) -> MergeReport {
         })
         .collect();
     if !needs_fix.is_empty() {
-        let mut first_out: HashMap<VertexId, HalfEdgeId> = HashMap::new();
+        let mut first_out: HashMap<VertexId, HalfEdgeId> = HashMap::default();
         for (he, h) in &topo.half_edges {
             if needs_fix.contains(&h.origin) {
                 let slot = first_out.entry(h.origin).or_insert(he);
@@ -622,7 +623,7 @@ fn folded_edges(mesh: &TriangleMesh) -> usize {
         ]
     };
     type EdgeKey = ([i64; 3], [i64; 3]);
-    let mut adj: HashMap<EdgeKey, (usize, [Vec3; 2])> = HashMap::new();
+    let mut adj: HashMap<EdgeKey, (usize, [Vec3; 2])> = HashMap::default();
     for t in mesh.indices.chunks(3) {
         let n = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
         let l = n.norm();

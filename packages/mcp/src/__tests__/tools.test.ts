@@ -950,8 +950,8 @@ describe("sheet-metal tools", () => {
     expect(cheap.rates.currency).toBe("USD");
   });
 
-  it("hem: closed hem creates an extra panel + 180° crease", () => {
-    const out = JSON.parse(
+  it("hem: is refused, its flat can't be checked", () => {
+    expect(() =>
       sheetMetalCreate(
         {
           width: 100,
@@ -961,24 +961,35 @@ describe("sheet-metal tools", () => {
           hems: [{ edge_index: 0, length: 6 }],
         },
         engine,
+      ),
+    ).toThrow(/hems can't be checked yet/);
+  });
+
+  it("flat labels follow the drawing, the setting stays beside them", () => {
+    const out = JSON.parse(
+      sheetMetalCreate(
+        {
+          width: 100,
+          depth: 50,
+          thickness: 1,
+          material: "al-soft",
+          flanges: [{ edge_index: 0, length: 6 }],
+        },
+        engine,
       ).content[0].text,
     );
-    expect(out.model.panel_count).toBe(2);
-    expect(out.model.bend_count).toBe(1);
-    // 180° fold ≈ π radians.
-    expect(out.model.bends[0].angle_rad).toBeCloseTo(Math.PI, 5);
-    // Provenance carries the hem tag.
-    expect(out.model.bends[0].k_factor_source).toContain(";hem:closed");
-
     const unfolded = JSON.parse(
       sheetMetalUnfold({ document_id: out.document_id }, engine).content[0]
         .text,
     );
     expect(unfolded.flat_pattern.creases).toHaveLength(1);
-    // The hem folds to -Z, away from a viewer of the flat (drawn from +Z).
+    // The flange folds to -Z, away from a viewer of the flat (drawn from +Z).
     expect(unfolded.dxf).toContain("0\nLINE\n8\nBEND_DOWN");
     expect(unfolded.flat_pattern.drawn_from.normal).toEqual([0, 0, 1]);
-    // The author's setting stays, next to the drawing's label and the reason.
+    expect(unfolded.flat_pattern.creases[0].seen_from).toContain(
+      "(0.00, 0.00, 1.00)",
+    );
+    expect(unfolded.flat_pattern.fold_check.max_off_mm).toBeLessThan(0.1);
     expect(out.model.bends[0].direction).toBe("Up");
     expect(out.model.bends[0].drawn_direction).toBe("Down");
     expect(out.model.direction_note).toContain("Bend by drawn_direction");
@@ -1082,7 +1093,7 @@ describe("sheet-metal tools", () => {
   });
 
   it("bend sequence: outermost bends form first", () => {
-    // U-channel with a hem on one of the sides. Hem (depth 2) should
+    // U-channel with a lip on one of the sides. The lip (depth 2) should
     // sort ahead of the parent flanges (depth 1).
     const { document_id } = JSON.parse(
       sheetMetalCreate(
@@ -1094,8 +1105,8 @@ describe("sheet-metal tools", () => {
           flanges: [
             { edge_index: 0, length: 20 },
             { edge_index: 2, length: 20 },
+            { edge_index: 2, length: 5, panel_id: 1 },
           ],
-          hems: [{ edge_index: 2, length: 5, panel_id: 1 }],
         },
         engine,
       ).content[0].text,

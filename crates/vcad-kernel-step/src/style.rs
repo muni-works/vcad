@@ -18,14 +18,14 @@
 //! three arguments. Curve styles (edge colours) are skipped: a black edge
 //! colour is not the body colour.
 
-use std::collections::{HashMap, HashSet};
+use vcad_kernel_math::hash::{HashMap, HashSet};
 
 use stepperoni::{StepFile, StepValue};
 
 /// `item id → surface colour` (linear 0..1 RGB as written) for every styled
 /// item in the file.
 pub(crate) fn styled_colors(file: &StepFile) -> HashMap<u64, [f64; 3]> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for ty in ["STYLED_ITEM", "OVER_RIDING_STYLED_ITEM"] {
         let mut items: Vec<_> = file.entities_of_type(ty);
         // Overrides are applied after plain styles; within a type, file
@@ -38,7 +38,7 @@ pub(crate) fn styled_colors(file: &StepFile) -> HashMap<u64, [f64; 3]> {
             let Some(styles) = e.args.get(1) else {
                 continue;
             };
-            if let Some(c) = resolve(file, styles, 0, &mut HashSet::new()) {
+            if let Some(c) = resolve(file, styles, 0, &mut HashSet::default()) {
                 out.insert(*item, c);
             }
         }
@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn solid_color_falls_back_to_face_majority() {
-        let mut c = HashMap::new();
+        let mut c = HashMap::default();
         c.insert(5, [1.0, 0.0, 0.0]);
         c.insert(6, [0.0, 1.0, 0.0]);
         c.insert(7, [0.0, 1.0, 0.0]);
@@ -173,6 +173,6 @@ mod tests {
         );
         c.insert(2, [0.0, 0.0, 1.0]);
         assert_eq!(solid_color(&c, 1, &[2], &[5, 6, 7]), Some([0.0, 0.0, 1.0]));
-        assert_eq!(solid_color(&HashMap::new(), 1, &[], &[]), None);
+        assert_eq!(solid_color(&HashMap::default(), 1, &[], &[]), None);
     }
 }

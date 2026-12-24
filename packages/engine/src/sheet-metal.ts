@@ -130,11 +130,9 @@ export interface SheetMetalFlatPattern {
 /** Result of folding the finished DXF back up onto the part. A flat that is
  *  off by more than the limit never gets here: it is an error. */
 export interface SheetMetalFoldCheck {
-  /** Largest distance found (mm); null when it could not be compared. */
-  max_off_mm: number | null;
+  /** Largest distance found (mm). */
+  max_off_mm: number;
   limit_mm: number;
-  /** Why it could not be compared. */
-  not_checked: string | null;
 }
 
 /** The base-panel face the viewer of a flat pattern looks at. */

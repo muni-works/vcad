@@ -1,8 +1,8 @@
 //! STEP file writer: converts BRepSolid to STEP format.
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
+use vcad_kernel_math::hash::HashMap;
 
 use crate::entities::{
     bilinear_planar_to_placement, compress_knots, cylinder_to_placement, plane_to_placement,
@@ -348,7 +348,7 @@ struct StepWriter<'a> {
     /// Vertices where three or more faces meet. A boundary between two
     /// faces ends at such a vertex, so orphan runs are split there: both
     /// sides of a twinless boundary then cut it at the same vertices.
-    junctions: std::collections::HashSet<VertexId>,
+    junctions: vcad_kernel_math::hash::HashSet<VertexId>,
     /// Whether the edge being emitted may be shared through `curve_cache`.
     /// Off for edges whose two sides are already twinned half-edges: those
     /// are complete, and sharing them could only over-use them.
@@ -378,17 +378,17 @@ impl<'a> StepWriter<'a> {
             solid,
             next_id: start_id,
             output: Vec::new(),
-            point_map: HashMap::new(),
-            vertex_map: HashMap::new(),
-            edge_map: HashMap::new(),
-            oriented_edge_map: HashMap::new(),
-            surface_map: HashMap::new(),
-            loop_map: HashMap::new(),
-            face_bound_map: HashMap::new(),
-            face_map: HashMap::new(),
+            point_map: HashMap::default(),
+            vertex_map: HashMap::default(),
+            edge_map: HashMap::default(),
+            oriented_edge_map: HashMap::default(),
+            surface_map: HashMap::default(),
+            loop_map: HashMap::default(),
+            face_bound_map: HashMap::default(),
+            face_map: HashMap::default(),
             plan: EdgeMergePlan::default(),
             chain_step: Vec::new(),
-            curve_cache: HashMap::new(),
+            curve_cache: HashMap::default(),
             junctions: Default::default(),
             share_curves: true,
         }
@@ -1176,7 +1176,7 @@ impl<'a> StepWriter<'a> {
     ) -> Option<Vec<(u64, bool)>> {
         let tol = fit_tol(radius);
         // Traversal-direction start vertex -> (edge, sense, end vertex).
-        let mut next: HashMap<u64, (u64, bool, u64)> = HashMap::new();
+        let mut next: HashMap<u64, (u64, bool, u64)> = HashMap::default();
         for c in self.curve_cache.values().flatten() {
             let CachedGeom::Arc {
                 center: cc,
@@ -1562,10 +1562,10 @@ impl<'a> StepWriter<'a> {
 /// those at the end of a real (non-orphan) edge, such as a cylinder's seam.
 /// Interior chord vertices of a twinless boundary touch only orphan
 /// half-edges of its two faces, so both sides cut it at the same vertices.
-fn junction_vertices(solid: &BRepSolid) -> std::collections::HashSet<VertexId> {
+fn junction_vertices(solid: &BRepSolid) -> vcad_kernel_math::hash::HashSet<VertexId> {
     let topo = &solid.topology;
-    let mut faces: HashMap<VertexId, Vec<FaceId>> = HashMap::new();
-    let mut out = std::collections::HashSet::new();
+    let mut faces: HashMap<VertexId, Vec<FaceId>> = HashMap::default();
+    let mut out = vcad_kernel_math::hash::HashSet::default();
     for (he_id, he) in &topo.half_edges {
         let Some(face) = he.loop_id.and_then(|l| topo.loops[l].face) else {
             continue;
@@ -1640,7 +1640,7 @@ mod tests {
     /// reader, or a layer both sides skip goes untested (the round-trip
     /// tests passed for months on files every conforming importer rejected).
     fn parse_entities(content: &str) -> HashMap<u64, String> {
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         for line in content.lines() {
             let Some(rest) = line.strip_prefix('#') else {
                 continue;

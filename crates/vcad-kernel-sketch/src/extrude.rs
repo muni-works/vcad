@@ -1,7 +1,7 @@
 //! Extrude operation: create a solid by sweeping a profile along a direction.
 
-use std::collections::HashMap;
 use std::f64::consts::PI;
+use vcad_kernel_math::hash::HashMap;
 
 use vcad_kernel_geom::{BilinearSurface, Circle3d, CylinderSurface, GeometryStore, Line3d, Plane};
 use vcad_kernel_math::{Dir3, Point2, Point3, Vec3};
@@ -227,7 +227,7 @@ pub fn extrude(profile: &SketchProfile, direction: Vec3) -> Result<BRepSolid, Sk
     // consecutive segments and by the cap/lateral construction — proximity
     // welding of genuinely distinct vertices is sew's job, and a coarser
     // grid here would alias real geometry instead of preventing it.
-    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::new();
+    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::default();
 
     let quantize_pt = |p: Point3| -> [i64; 3] {
         [
@@ -262,7 +262,7 @@ pub fn extrude(profile: &SketchProfile, direction: Vec3) -> Result<BRepSolid, Sk
     let mut all_faces = Vec::new();
 
     // Track half-edges for twin pairing: (origin_key, dest_key) -> HalfEdgeId
-    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::new();
+    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::default();
 
     // Build lateral faces (one per segment)
     // The profile goes CCW when viewed from +normal direction.
@@ -765,9 +765,9 @@ fn build_loop_walls(
 fn extrude_with_arcs(profile: &SketchProfile, direction: Vec3, arc_segs: usize) -> BRepSolid {
     let mut topo = Topology::new();
     let mut geom = GeometryStore::new();
-    let mut vertex_cache = VertexCache::new();
+    let mut vertex_cache = VertexCache::default();
     let mut all_faces = Vec::new();
-    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::new();
+    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::default();
 
     let (cap_bot, cap_top) = build_loop_walls(
         &mut topo,
@@ -889,9 +889,9 @@ pub fn extrude_with_holes(
 
     let mut topo = Topology::new();
     let mut geom = GeometryStore::new();
-    let mut vertex_cache = VertexCache::new();
+    let mut vertex_cache = VertexCache::default();
     let mut all_faces = Vec::new();
-    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::new();
+    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::default();
 
     // Lateral walls. Arcs stay analytic (one CylinderSurface face each, a
     // hole's walls `Reversed`), exactly as in a hole-free arc extrusion —
@@ -1173,7 +1173,7 @@ pub fn extrude_with_options(
 
     // Build faces
     let mut all_faces = Vec::new();
-    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::new();
+    let mut he_map: HashMap<([i64; 3], [i64; 3]), HalfEdgeId> = HashMap::default();
 
     let quantize_pt = |p: Point3| -> [i64; 3] {
         [
@@ -1467,7 +1467,7 @@ where
 }
 
 fn pair_twin_half_edges(topo: &mut Topology, he_map: &HashMap<([i64; 3], [i64; 3]), HalfEdgeId>) {
-    let mut paired = std::collections::HashSet::new();
+    let mut paired = vcad_kernel_math::hash::HashSet::default();
 
     for (&(origin_key, dest_key), &he_id) in he_map {
         if paired.contains(&(dest_key, origin_key)) {

@@ -19,8 +19,8 @@
 //! Domain: one **plane-plane** manifold edge whose endpoints are each
 //! touched only by this blend (cap ends, no miter chains yet).
 
-use std::collections::HashMap;
 use vcad_kernel_geom::{GeometryStore, Plane, SurfaceKind};
+use vcad_kernel_math::hash::HashMap;
 use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_topo::{EdgeId, FaceId, ShellType, Topology, VertexId};
@@ -229,7 +229,7 @@ pub fn loft_blend_edge_keyed(
 
     let mut new_topo = Topology::new();
     let mut new_geom = GeometryStore::new();
-    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::new();
+    let mut vertex_cache: HashMap<[i64; 3], VertexId> = HashMap::default();
     let mut all_faces: Vec<FaceId> = Vec::new();
 
     // The blend only touches faces meeting the edge's endpoints in their
@@ -593,7 +593,8 @@ pub fn apply_edge_blend(
     // Capture endpoint positions (in start→end order) before any rebuild.
     let edges = extract_edges(brep);
     let mut captured: Vec<(Point3, Point3)> = Vec::new();
-    let mut used: std::collections::HashSet<[i64; 3]> = std::collections::HashSet::new();
+    let mut used: vcad_kernel_math::hash::HashSet<[i64; 3]> =
+        vcad_kernel_math::hash::HashSet::default();
     for r in &resolved {
         let Some(e) = edges.iter().find(|e| e.edge_id == r.edge_id) else {
             outcome.skipped += 1;

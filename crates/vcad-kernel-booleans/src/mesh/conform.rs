@@ -42,7 +42,8 @@
 //! facet crossed by thousands of others. The caller then falls back to the
 //! BSP boolean.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use vcad_kernel_math::hash::{HashMap, HashSet};
 
 use vcad_kernel_math::predicates::{incircle, orient2d, orient3d, Sign};
 use vcad_kernel_math::{Point2, Point3, Vec3};
@@ -113,7 +114,8 @@ fn edge_key(a: V, b: V) -> (V, V) {
 /// Is `tris` a closed, consistently oriented 2-manifold at the index level:
 /// every directed edge present once, with its reverse?
 fn oriented_closed(tris: &[Tri]) -> bool {
-    let mut seen: HashSet<(V, V)> = HashSet::with_capacity(tris.len() * 3);
+    let mut seen: HashSet<(V, V)> =
+        HashSet::with_capacity_and_hasher(tris.len() * 3, Default::default());
     for t in tris {
         for k in 0..3 {
             if !seen.insert((t[k], t[(k + 1) % 3])) {
@@ -654,7 +656,8 @@ fn classify_patches(
     other: &MeshRayIndex<'_>,
     shift: Vec3,
 ) -> Option<Vec<bool>> {
-    let mut by_edge: HashMap<(V, V), [u32; 2]> = HashMap::with_capacity(tris.len() * 3 / 2);
+    let mut by_edge: HashMap<(V, V), [u32; 2]> =
+        HashMap::with_capacity_and_hasher(tris.len() * 3 / 2, Default::default());
     for (i, t) in tris.iter().enumerate() {
         for k in 0..3 {
             let slot = by_edge
@@ -727,9 +730,9 @@ fn clean(pos: &[[f32; 3]], tris: &[Tri], is_new: &[bool]) -> Option<Vec<Tri>> {
         let mut changed = false;
 
         // 1. Collapse short edges that end on an intersection point.
-        let mut remap: HashMap<V, V> = HashMap::new();
-        let mut busy: HashSet<V> = HashSet::new();
-        let mut ring: HashMap<V, Vec<V>> = HashMap::new();
+        let mut remap: HashMap<V, V> = HashMap::default();
+        let mut busy: HashSet<V> = HashSet::default();
+        let mut ring: HashMap<V, Vec<V>> = HashMap::default();
         for t in &tris {
             for k in 0..3 {
                 ring.entry(t[k]).or_default().push(t[(k + 1) % 3]);
@@ -784,7 +787,8 @@ fn clean(pos: &[[f32; 3]], tris: &[Tri], is_new: &[bool]) -> Option<Vec<Tri>> {
         }
 
         // 2. Flip the long edge of triangles with no usable height.
-        let mut by_dir: HashMap<(V, V), usize> = HashMap::with_capacity(tris.len() * 3);
+        let mut by_dir: HashMap<(V, V), usize> =
+            HashMap::with_capacity_and_hasher(tris.len() * 3, Default::default());
         for (i, t) in tris.iter().enumerate() {
             for k in 0..3 {
                 by_dir.insert((t[k], t[(k + 1) % 3]), i);
@@ -799,9 +803,9 @@ fn clean(pos: &[[f32; 3]], tris: &[Tri], is_new: &[bool]) -> Option<Vec<Tri>> {
                 0.0
             }
         };
-        let mut touched: HashSet<usize> = HashSet::new();
+        let mut touched: HashSet<usize> = HashSet::default();
         // Edges this pass has already created: `by_dir` predates them.
-        let mut created: HashSet<(V, V)> = HashSet::new();
+        let mut created: HashSet<(V, V)> = HashSet::default();
         let before_flips = tris.clone();
         for i in 0..tris.len() {
             if !flips_allowed {
@@ -884,7 +888,7 @@ pub fn conforming_csg(
     // never share an id (B is about to move).
     let mut original: Vec<[f32; 3]> = Vec::new();
     let load = |mesh: &TriangleMesh, original: &mut Vec<[f32; 3]>| -> Option<Vec<Tri>> {
-        let mut by_bits: HashMap<[u32; 3], V> = HashMap::new();
+        let mut by_bits: HashMap<[u32; 3], V> = HashMap::default();
         let ids: Vec<V> = mesh
             .vertices
             .as_chunks::<3>()
@@ -999,9 +1003,9 @@ fn arrange(
         param: vec![f64::NAN; pos.len()],
         pos,
         tris: tris.map(<[Tri]>::to_vec),
-        edge_pts: [HashMap::new(), HashMap::new()],
-        cons: [HashMap::new(), HashMap::new()],
-        pierce: HashMap::new(),
+        edge_pts: [HashMap::default(), HashMap::default()],
+        cons: [HashMap::default(), HashMap::default()],
+        pierce: HashMap::default(),
     };
     for (i, j) in candidate_pairs(&arr.pos, &arr.tris[0], &arr.tris[1]) {
         arr.intersect_pair(i, j)?;
@@ -1095,7 +1099,7 @@ fn arrange(
     // Whatever still shares a position is one vertex. Two sheets left face
     // to face (the whole of `A − A`, a tool flush with the wall it cuts)
     // then carry the same triangles in opposite senses, and cancel.
-    let mut bits: HashMap<[u32; 3], V> = HashMap::new();
+    let mut bits: HashMap<[u32; 3], V> = HashMap::default();
     let mut tris: Vec<Tri> = tris
         .iter()
         .map(|t| {
@@ -1108,7 +1112,7 @@ fn arrange(
         })
         .filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
         .collect();
-    let mut net: HashMap<Tri, i32> = HashMap::new();
+    let mut net: HashMap<Tri, i32> = HashMap::default();
     for t in &tris {
         *net.entry(sorted(t)).or_insert(0) += if even(t) { 1 } else { -1 };
     }
@@ -1135,7 +1139,7 @@ fn arrange(
     }
     // Compact to the vertices still referenced.
     let mut mesh = TriangleMesh::new();
-    let mut slot: HashMap<V, u32> = HashMap::new();
+    let mut slot: HashMap<V, u32> = HashMap::default();
     for t in &tris {
         for &v in t {
             let next = slot.len() as u32;

@@ -22,7 +22,7 @@
 //! Everything that fails verification falls back to the existing per-edge
 //! LINE path — the reconstruction is strictly opportunistic and fail-safe.
 
-use std::collections::HashMap;
+use vcad_kernel_math::hash::HashMap;
 
 use vcad_kernel_geom::{ConeSurface, CylinderSurface, Plane, SurfaceKind};
 use vcad_kernel_math::{Dir3, Point3, Vec3};
@@ -108,7 +108,7 @@ pub(crate) fn plan_edge_merges(solid: &BRepSolid) -> EdgeMergePlan {
         v1: VertexId,
         faces: Option<(vcad_kernel_topo::FaceId, vcad_kernel_topo::FaceId)>,
     }
-    let mut info: HashMap<EdgeId, EdgeInfo> = HashMap::new();
+    let mut info: HashMap<EdgeId, EdgeInfo> = HashMap::default();
     for (eid, edge) in &topo.edges {
         let he = edge.half_edge;
         let v0 = topo.half_edges[he].origin;
@@ -130,8 +130,8 @@ pub(crate) fn plan_edge_merges(solid: &BRepSolid) -> EdgeMergePlan {
     // Global vertex degree: edges plus orphan half-edges (edge == None). A
     // vertex is only merged through when nothing else in the model needs a
     // break there.
-    let mut vertex_edges: HashMap<VertexId, Vec<EdgeId>> = HashMap::new();
-    let mut orphan_touch: HashMap<VertexId, usize> = HashMap::new();
+    let mut vertex_edges: HashMap<VertexId, Vec<EdgeId>> = HashMap::default();
+    let mut orphan_touch: HashMap<VertexId, usize> = HashMap::default();
     for (eid, ei) in &info {
         if ei.v0 != ei.v1 {
             vertex_edges.entry(ei.v0).or_default().push(*eid);
@@ -164,7 +164,7 @@ pub(crate) fn plan_edge_merges(solid: &BRepSolid) -> EdgeMergePlan {
     };
 
     // Walk maximal chains through merge-through vertices.
-    let mut visited: HashMap<EdgeId, bool> = HashMap::new();
+    let mut visited: HashMap<EdgeId, bool> = HashMap::default();
     let mut raw_chains: Vec<(Vec<EdgeId>, Vec<VertexId>, bool)> = Vec::new();
     for (eid, ei) in &info {
         if visited.contains_key(eid) || ei.v0 == ei.v1 || ei.faces.is_none() {
@@ -565,7 +565,7 @@ fn validate_loop_consecutiveness(solid: &BRepSolid, plan: &mut EdgeMergePlan) {
             })
             .collect();
         let n = membership.len();
-        let mut counts: HashMap<usize, (usize, usize)> = HashMap::new(); // idx -> (count, blocks)
+        let mut counts: HashMap<usize, (usize, usize)> = HashMap::default(); // idx -> (count, blocks)
         for i in 0..n {
             if let Some(ci) = membership[i] {
                 let entry = counts.entry(ci).or_default();

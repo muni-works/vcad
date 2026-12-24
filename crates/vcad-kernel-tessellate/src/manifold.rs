@@ -43,7 +43,7 @@
 //! buffers, which is what makes STL diffing across regenerations a usable
 //! review tool.
 
-use std::collections::HashMap;
+use vcad_kernel_math::hash::HashMap;
 
 use crate::TriangleMesh;
 
@@ -224,10 +224,10 @@ pub fn check_manifold(mesh: &TriangleMesh) -> ManifoldReport {
     let nvert = mesh.num_vertices();
 
     let mut degenerate = 0usize;
-    let mut seen: HashMap<[u32; 3], usize> = HashMap::new();
+    let mut seen: HashMap<[u32; 3], usize> = HashMap::default();
     let mut duplicate = 0usize;
     // (undirected edge) -> (incidence count, net direction)
-    let mut edges: HashMap<(u32, u32), (usize, i32)> = HashMap::new();
+    let mut edges: HashMap<(u32, u32), (usize, i32)> = HashMap::default();
 
     for tri in mesh.indices.chunks(3) {
         let t = [tri[0], tri[1], tri[2]];
@@ -301,7 +301,7 @@ fn count_components(mesh: &TriangleMesh, nvert: usize) -> usize {
             }
         }
     }
-    let mut roots = std::collections::HashSet::new();
+    let mut roots = vcad_kernel_math::hash::HashSet::default();
     for v in 0..nvert as u32 {
         if used[v as usize] {
             roots.insert(find(&mut parent, v));
@@ -394,7 +394,8 @@ pub fn flip_coplanar_slivers(mesh: &mut TriangleMesh) {
 
     let mut any_flipped = false;
     for _ in 0..64 {
-        let mut edges: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(n_tris * 2);
+        let mut edges: HashMap<(u32, u32), Vec<usize>> =
+            HashMap::with_capacity_and_hasher(n_tris * 2, Default::default());
         for t in 0..n_tris {
             let tri = [
                 mesh.indices[t * 3],
@@ -570,14 +571,16 @@ fn cap_pinholes(mesh: &mut TriangleMesh) {
     // The surface holds each directed boundary edge once; a cap supplies
     // the reverse. Chain b -> a; a repeated key means the boundary pinches
     // at that vertex, and those loops are left alone.
-    let mut present: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    let mut present: vcad_kernel_math::hash::HashSet<(u32, u32)> =
+        vcad_kernel_math::hash::HashSet::default();
     for tri in mesh.indices.chunks(3) {
         for k in 0..3 {
             present.insert((tri[k], tri[(k + 1) % 3]));
         }
     }
-    let mut succ: HashMap<u32, u32> = HashMap::new();
-    let mut pinched: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut succ: HashMap<u32, u32> = HashMap::default();
+    let mut pinched: vcad_kernel_math::hash::HashSet<u32> =
+        vcad_kernel_math::hash::HashSet::default();
     // Sorted, not hash order: on a pinched boundary vertex two candidate
     // predecessors compete for the same key, and whichever wins changes
     // the capping. Sorting keeps the output a function of the input.
@@ -594,7 +597,8 @@ fn cap_pinholes(mesh: &mut TriangleMesh) {
     let mut starts: Vec<u32> = succ.keys().copied().collect();
     starts.sort_unstable();
 
-    let mut visited: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut visited: vcad_kernel_math::hash::HashSet<u32> =
+        vcad_kernel_math::hash::HashSet::default();
     let mut added: Vec<u32> = Vec::new();
     for start in starts {
         if visited.contains(&start) {
@@ -655,7 +659,7 @@ fn cap_pinholes(mesh: &mut TriangleMesh) {
 /// Returns `None` when the mesh has no branching edges or when the round
 /// changed nothing, so the caller's loop terminates.
 fn repair_branching(mesh: &TriangleMesh, eps: f64) -> Option<TriangleMesh> {
-    let mut counts: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut counts: HashMap<(u32, u32), usize> = HashMap::default();
     for tri in mesh.indices.chunks(3) {
         for k in 0..3 {
             let (u, v) = (tri[k], tri[(k + 1) % 3]);
@@ -706,7 +710,7 @@ fn clean_pass(
     // representative found, which makes the mapping input-order-determined
     // rather than hash-order-determined.
     let cell = if eps > 0.0 { eps } else { 1.0 };
-    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::default();
     let mut reps: Vec<[f64; 3]> = Vec::new();
     let mut remap = vec![0u32; nvert];
     for i in 0..nvert {
@@ -784,13 +788,14 @@ fn clean_pass(
     }
 
     // --- 3. cancel double covers ------------------------------------------
-    let mut net: HashMap<[u32; 3], (i32, usize)> = HashMap::new();
+    let mut net: HashMap<[u32; 3], (i32, usize)> = HashMap::default();
     for t in &tris {
         let slot = net.entry(tri_key(t)).or_insert((0, 0));
         slot.0 += if tri_positive(t) { 1 } else { -1 };
         slot.1 += 1;
     }
-    let mut emitted: std::collections::HashSet<[u32; 3]> = std::collections::HashSet::new();
+    let mut emitted: vcad_kernel_math::hash::HashSet<[u32; 3]> =
+        vcad_kernel_math::hash::HashSet::default();
     let mut kept: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
     for t in &tris {
         let key = tri_key(t);

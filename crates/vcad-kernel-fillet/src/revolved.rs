@@ -299,7 +299,7 @@ fn extract_profile(brep: &BRepSolid) -> Option<Profile> {
     // (r, t) points; on-axis nodes are joined by the axis itself.
     let key = |p: P2| -> (i64, i64) { ((p.0 / tol).round() as i64, (p.1 / tol).round() as i64) };
     let mut nodes: Vec<P2> = Vec::new();
-    let mut node_of = std::collections::HashMap::new();
+    let mut node_of = vcad_kernel_math::hash::HashMap::default();
     let mut node = |p: P2, nodes: &mut Vec<P2>| -> usize {
         let p = if p.0.abs() < tol { (0.0, p.1) } else { p };
         *node_of.entry(key(p)).or_insert_with(|| {
