@@ -298,10 +298,13 @@ vcad export bracket.loon bracket.dxf                   # the flat pattern
 vcad export frame.loon plate.dxf --part plate --k-factor 0.42 --hole-to-bend 12
 ```
 
-The DXF comes with a bend table, printed and written beside it as `bracket.bends.txt`: angle, inside radius, K-factor and where it comes from, direction and the side it is seen from, and the position of every bend. It also has what is needed to check the part with calipers: the flat's size measured in the DXF, the outside size of the bent part, and the result of the fold check.
+The DXF comes with a text, printed and written beside it as `bracket.bends.txt`: thickness, material, every hole with its size and place, and a bend table with angle, inside radius, K-factor, where the last two come from, direction and the side it is seen from. It also has what is needed to check the part with calipers: the flat's size measured in the DXF, the outside size of the bent part, and the result of the fold check. A flat plate without a bend gets the same, minus the bend table.
 
 - It works for parts drawn as sheet metal and for ordinary solids. `--k-factor` is for solids; a part drawn as sheet metal sets the K-factor per bend. Without one, vcad takes a value from its own table and says so. Use the shop's value: the flat's length depends on it, and no check of the geometry can find a wrong one.
 - A file with several parts needs `--part`.
+- A bend radius below the usual minimum for the material and temper is a warning (for example 6061-T6 and 7075-T6, which crack at tight radii). The figures are for 90° cold bends and end at 3.2 mm thick; for thicker 6061-T6 and 7075-T6 the warning says to ask the shop.
+- A polygon with 24 or more corners on one circle becomes a true circle in the DXF. For a hole that should stay a polygon, use fewer corners.
+- Only cuts straight through the sheet have a flat pattern. A part with a countersink, chamfer or pocket is refused, not exported without it.
 - A hole too close to a bend is a warning. The limit is measured from the hole's edge to the start of the bend. It is `--hole-to-bend` if given, else the value of the shop the part names, else a rule of thumb: 2.5 × thickness + inside radius. The table says which one was used.
 
 Unfolding also runs in reverse, on geometry the sheet-metal ops did not author. `vcad_kernel_sheet::flatten` takes the **triangle mesh of any solid** — an extruded sketch, a boolean result, an imported STEP — recognises its constant-thickness walls and the cylindrical bends between them, and rebuilds the panel/bend graph, so a part modelled as an ordinary plate still yields a fab-ready DXF and a bend table. It is the mechanical counterpart of `board_from_solid`: solid in, manufacturable 2D out, no second representation to drift.

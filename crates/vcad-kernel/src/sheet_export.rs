@@ -23,6 +23,10 @@ pub struct ExportBend {
     pub angle: f64,
     /// Inside radius (mm).
     pub radius: f64,
+    /// Where the radius comes from.
+    pub radius_source: String,
+    /// Which of the model's bends this is.
+    pub id: usize,
     /// K-factor.
     pub k_factor: f64,
     /// Where the K-factor comes from (`manual`, `builtin:<row>`, …).
@@ -100,6 +104,8 @@ fn finish(
             .map(|c| ExportBend {
                 angle: c.angle,
                 radius: c.radius,
+                radius_source: "measured on the solid".into(),
+                id: c.bend_id,
                 k_factor: c.k_factor,
                 k_factor_source: c.k_factor_source.clone().unwrap_or("unknown".into()),
                 allowance: c.angle * (c.radius + c.k_factor * flat.thickness),
@@ -160,7 +166,7 @@ pub fn export_sheet_solid(
         x: root.x_dir,
         y: root.y_dir,
     };
-    let (dxf, check) = checked_dxf(&flat, pose, &part)?;
+    let (dxf, check) = checked_dxf(&flat, pose, &part, true)?;
     let mut out = finish(dxf, check.max_off_mm, &flat, &sheet.model, &part)?;
     out.warnings = sheet.warnings;
     Ok(out)

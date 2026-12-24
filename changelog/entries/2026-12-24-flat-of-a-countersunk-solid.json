@@ -1,0 +1,16 @@
+{
+  "id": "2026-12-24-flat-of-a-countersunk-solid",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Countersinks left out of flat patterns",
+  "summary": "The flat pattern of a solid with a shallow countersink, chamfer or conical pocket came out without it and without a word. It is now refused. Sloped flanges with holes, refused before, now unfold.",
+  "features": [
+    "sheet-metal",
+    "flat-pattern",
+    "dxf"
+  ],
+  "mcpTools": [
+    "flat_pattern_from_solid"
+  ]
+}

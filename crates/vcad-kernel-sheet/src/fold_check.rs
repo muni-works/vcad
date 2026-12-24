@@ -517,6 +517,23 @@ fn edge_points(triangles: &[[V3; 3]]) -> Vec<V3> {
         .collect()
 }
 
+/// Middle and normal of every facet big enough to matter.
+fn facets(triangles: &[[V3; 3]]) -> Vec<(V3, V3)> {
+    let sized = |t: &[V3; 3]| {
+        let sides = [sub3(t[1], t[0]), sub3(t[2], t[1]), sub3(t[0], t[2])];
+        let normal = cross3(sides[0], sides[1]);
+        let double_area = dot3(normal, normal).sqrt();
+        let longest = sides.map(|s| dot3(s, s)).into_iter().fold(0.0, f64::max);
+        // As narrow as the lip at a bend, or nothing at all.
+        if double_area <= SMALL_STEP * longest.sqrt() {
+            return None;
+        }
+        let middle = [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
+        Some((middle, normal.map(|x| x / double_area)))
+    };
+    triangles.iter().filter_map(sized).collect()
+}
+
 /// The largest turn between neighbouring facets of a curved face (radians):
 /// how coarsely the part's bends are divided.
 fn facet_step(triangles: &[[V3; 3]]) -> f64 {
@@ -556,6 +573,32 @@ pub fn check_dxf_folds_onto_part(
     pose: DrawingPose,
     part: &[[Point3; 3]],
     tolerance: f64,
+) -> Result<f64, String> {
+    check(dxf, bends, thickness, pose, part, tolerance, false)
+}
+
+/// [`check_dxf_folds_onto_part`] for a closed solid that anyone may have cut
+/// into. Every facet must also be a face of the sheet or a cut straight through
+/// it, so a countersink, chamfer or pocket is never left out without a word.
+pub fn check_dxf_folds_onto_solid(
+    dxf: &str,
+    bends: &[BendRow],
+    thickness: f64,
+    pose: DrawingPose,
+    part: &[[Point3; 3]],
+    tolerance: f64,
+) -> Result<f64, String> {
+    check(dxf, bends, thickness, pose, part, tolerance, true)
+}
+
+fn check(
+    dxf: &str,
+    bends: &[BendRow],
+    thickness: f64,
+    pose: DrawingPose,
+    part: &[[Point3; 3]],
+    tolerance: f64,
+    solid: bool,
 ) -> Result<f64, String> {
     let drawing = read_dxf(dxf)?;
     if drawing.bends.len() != bends.len() {
@@ -634,7 +677,25 @@ pub fn check_dxf_folds_onto_part(
         .iter()
         .map(|f| (f.mean_radius + 0.5 * thickness) * (1.0 - (0.5 * step).cos()))
         .collect();
+    let coarsest = allowed.iter().copied().fold(0.0, f64::max);
+    let facets = if solid {
+        facets(&triangles)
+    } else {
+        Vec::new()
+    };
     let surface = Near::new(triangles, triangle_distance);
+
+    // Every facet of a sheet is a face, with the other face one thickness
+    // behind it, or the wall of a cut. These are not faces: middle, and how
+    // far off.
+    let not_faces: Vec<(V3, f64)> = facets
+        .into_iter()
+        .map(|(middle, n)| {
+            let behind = |side: f64| surface.to(along3(middle, n, side * thickness));
+            (middle, behind(-1.0).min(behind(1.0)) - 2.0 * coarsest)
+        })
+        .filter(|&(_, off)| off > tolerance)
+        .collect();
 
     // Any region may be the one that stays put. It is one whose own corners
     // lie on the part without folding anything.
@@ -678,9 +739,12 @@ pub fn check_dxf_folds_onto_part(
             continue;
         }
         let mut edges = Vec::new();
+        let mut walls = Vec::new();
         for ring in &folded {
             for two in ring.windows(2) {
                 let (a, b) = (two[0].1, two[1].1);
+                walls.push([onto(a[0]), onto(b[0]), onto(b[1])]);
+                walls.push([onto(a[0]), onto(b[1]), onto(a[1])]);
                 edges.push([onto(a[0]), onto(b[0])]);
                 edges.push([onto(a[1]), onto(b[1])]);
                 edges.push([onto(a[0]), onto(a[1])]);
@@ -694,6 +758,21 @@ pub fn check_dxf_folds_onto_part(
                     d,
                     format!(
                         "the part's edge at ({:.2}, {:.2}, {:.2}) is {d:.2} mm from the folded flat",
+                        c[0], c[1], c[2]
+                    ),
+                );
+            }
+        }
+        let walls = Near::new(walls, triangle_distance);
+        for (c, off) in &not_faces {
+            let d = off.min(walls.to(*c) - coarsest);
+            if d > worst.0 {
+                worst = (
+                    d,
+                    format!(
+                        "the part at ({:.2}, {:.2}, {:.2}) is {d:.2} mm from being a face of the \
+                         sheet or a straight cut: a countersink, chamfer or pocket is not in a \
+                         flat pattern",
                         c[0], c[1], c[2]
                     ),
                 );

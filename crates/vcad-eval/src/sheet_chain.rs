@@ -256,7 +256,21 @@ pub fn flat_pattern(
         let model = sheet_model(&node.op, &doc.nodes).map_err(|e| e.to_string())?;
         let mut out = export_sheet_model(model)?;
         let chain = sheet_chain(&node.op, &doc.nodes).map_err(|e| e.to_string())?;
-        if let Some(id) = chain[0]["shopProfile"].as_str() {
+        // The model's bends are in the order of the flanges that make them.
+        let flanges: Vec<&Value> = chain
+            .iter()
+            .filter(|op| op["type"] == "EdgeFlange")
+            .collect();
+        let shop = chain[0]["shopProfile"].as_str();
+        for bend in &mut out.bends {
+            let given = flanges.get(bend.id).is_some_and(|f| !f["radius"].is_null());
+            bend.radius_source = match (shop, given) {
+                (Some(id), _) => format!("shop:{id}"),
+                (None, true) => "given in the part".into(),
+                (None, false) => "not given, so the sheet's thickness".into(),
+            };
+        }
+        if let Some(id) = shop {
             let shop = shop_catalog(id).map_err(|e| e.to_string())?;
             let shop = shop.shop_profile_for(&out.material, out.thickness);
             out.shop_hole_limit = Some((shop.name, shop.min_hole_to_bend_mm));

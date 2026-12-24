@@ -32,7 +32,8 @@ use vcad_kernel_sheet::{
     add_edge_flange, add_hem, add_jog, apply_bend_relief, base_flange_polygon_with_holes,
     base_flange_rect, bend_sequence,
     bend_table::{self, BendTable},
-    check_dxf_folds_onto_part, check_manufacturability, check_nested_dxf,
+    check_dxf_folds_onto_part, check_dxf_folds_onto_solid, check_manufacturability,
+    check_nested_dxf,
     cost::{estimate_cost, CostBreakdown, CostRates},
     cut_panel,
     edge_flange::EdgeFlangeParams,
@@ -461,11 +462,13 @@ const HEM_REFUSED: &str = "hems can't be checked yet, so there is no flat patter
     every flat is folded back up and compared, and vcad can't build a 180° fold";
 
 /// Write the DXF and fold it back up from its text; no DXF when it doesn't
-/// give `part`. See [`vcad_kernel_sheet::fold_check`].
+/// give `part`, a closed `solid` or the pieces of a part drawn as sheet metal.
+/// See [`vcad_kernel_sheet::fold_check`].
 pub(crate) fn checked_dxf(
     flat: &FlatPattern,
     pose: DrawingPose,
     part: &[[Point3; 3]],
+    solid: bool,
 ) -> Result<(String, FoldCheckDto), String> {
     let dxf = flat_pattern_to_dxf(flat).map_err(|e| format!("dxf: {e}"))?;
     let rows: Vec<BendRow> = flat
@@ -477,7 +480,12 @@ pub(crate) fn checked_dxf(
             k_factor: c.k_factor,
         })
         .collect();
-    let off = check_dxf_folds_onto_part(&dxf, &rows, flat.thickness, pose, part, FOLD_CHECK_TOL_MM)
+    let check = if solid {
+        check_dxf_folds_onto_solid
+    } else {
+        check_dxf_folds_onto_part
+    };
+    let off = check(&dxf, &rows, flat.thickness, pose, part, FOLD_CHECK_TOL_MM)
         .map_err(|why| format!("the flat pattern folded back up is not the part: {why}"))?;
     let check = FoldCheckDto {
         max_off_mm: off,
@@ -521,7 +529,7 @@ pub(crate) fn checked_dxf_of_model(
         x: root.x_dir,
         y: root.y_dir,
     };
-    checked_dxf(flat, pose, &part)
+    checked_dxf(flat, pose, &part, false)
 }
 
 /// Result of [`check_sheet_metal`].
@@ -1840,7 +1848,7 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
         x: root.x_dir,
         y: root.y_dir,
     };
-    let (dxf, fold_check) = checked_dxf(&flat, pose, &part)?;
+    let (dxf, fold_check) = checked_dxf(&flat, pose, &part, true)?;
     let shop = match req.shop_profile.as_deref() {
         Some(id) if !id.is_empty() => shop_catalog(id)
             .map_err(|e| e.to_string())?

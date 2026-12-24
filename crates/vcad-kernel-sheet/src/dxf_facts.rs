@@ -5,16 +5,19 @@ use crate::fold_check::{read_dxf, BendRow, Drawing, V2};
 use crate::manufacturability::dist_segment_segment;
 use vcad_kernel_math::Point2;
 
-/// A hole and the bend nearest to it.
+/// A hole as drawn.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HoleAtBend {
+pub struct DrawnHole {
     /// Middle of the hole in the drawing (mm).
     pub at: [f64; 2],
-    /// Row of the bend table, from 0.
-    pub bend: usize,
-    /// From the hole's edge to where the sheet starts to bend (mm). Negative
-    /// if the hole reaches into the bend.
-    pub distance: f64,
+    /// Size along the drawing's X and Y (mm).
+    pub size: [f64; 2],
+    /// Whether it is a true circle in the DXF.
+    pub round: bool,
+    /// The nearest bend's row in the bend table, from 0, and how far the
+    /// hole's edge is from where the sheet starts to bend (mm). Negative if
+    /// the hole reaches into the bend. `None` without bends.
+    pub bend: Option<(usize, f64)>,
 }
 
 /// A bend line as drawn.
@@ -33,8 +36,8 @@ pub struct DxfFacts {
     pub size: [f64; 2],
     /// The bend lines, in the order of the bend table.
     pub bends: Vec<DrawnBend>,
-    /// Every hole with the bend nearest to it. Empty without bends.
-    pub holes: Vec<HoleAtBend>,
+    /// Every hole, round ones first.
+    pub holes: Vec<DrawnHole>,
 }
 
 fn edges(ring: &[V2]) -> impl Iterator<Item = (Point2, Point2)> + '_ {
@@ -81,31 +84,37 @@ pub fn dxf_facts(dxf: &str, rows: &[BendRow], thickness: f64) -> Result<DxfFacts
         bends,
         ..
     } = &drawing;
-    let nearest = |at: V2, to_line: &dyn Fn(Point2, Point2) -> f64| {
+    let nearest = |to_line: &dyn Fn(Point2, Point2) -> f64| {
         (0..bends.len())
-            .map(|bend| {
-                let ([ax, ay], [bx, by], _) = bends[bend];
+            .map(|i| {
+                let ([ax, ay], [bx, by], _) = bends[i];
                 let line = to_line(Point2::new(ax, ay), Point2::new(bx, by));
-                HoleAtBend {
-                    at,
-                    bend,
-                    distance: line - half(&rows[bend]),
-                }
+                (i, line - half(&rows[i]))
             })
-            .min_by(|a, b| a.distance.total_cmp(&b.distance))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
     };
     let shaped = cuts.iter().enumerate().filter(|&(i, _)| i != outer);
-    let shaped = shaped.filter_map(|(_, ring)| {
+    let shaped = shaped.map(|(_, ring)| {
         let (lo, hi) = bounds(ring);
-        nearest([0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])], &|a, b| {
-            edges(ring)
-                .map(|(p, q)| dist_segment_segment(p, q, a, b))
-                .fold(f64::INFINITY, f64::min)
-        })
+        DrawnHole {
+            at: [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])],
+            size: [hi[0] - lo[0], hi[1] - lo[1]],
+            round: false,
+            bend: nearest(&|a, b| {
+                edges(ring)
+                    .map(|(p, q)| dist_segment_segment(p, q, a, b))
+                    .fold(f64::INFINITY, f64::min)
+            }),
+        }
     });
-    let round = circles.iter().filter_map(|&(c, r)| {
+    let round = circles.iter().map(|&(c, r)| {
         let p = Point2::new(c[0], c[1]);
-        nearest(c, &|a, b| dist_segment_segment(p, p, a, b) - r)
+        DrawnHole {
+            at: c,
+            size: [2.0 * r; 2],
+            round: true,
+            bend: nearest(&|a, b| dist_segment_segment(p, p, a, b) - r),
+        }
     });
     Ok(DxfFacts {
         size: [hi[0] - lo[0], hi[1] - lo[1]],

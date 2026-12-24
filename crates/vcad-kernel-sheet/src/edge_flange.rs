@@ -92,7 +92,8 @@ impl std::fmt::Display for EdgeFlangeError {
                 radius,
             } => write!(
                 f,
-                "no K-factor found for material={material:?} t={thickness} R={radius}"
+                "no K-factor found for material={material:?} t={thickness} R={radius}: give the \
+                 shop's own value with the flange"
             ),
         }
     }

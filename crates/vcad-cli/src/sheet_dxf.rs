@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use vcad_eval::sheet_chain::{flat_parts, flat_pattern, FlatPart};
-use vcad_kernel::sheet_export::SheetExport;
+use vcad_kernel::sheet_export::{ExportBend, SheetExport};
+use vcad_kernel::vcad_kernel_sheet::{bend_limit, BendLimit};
 
 /// What `vcad export` was asked for beside the two files.
 #[derive(Debug, Clone, Default)]
@@ -70,56 +71,159 @@ fn hole_limit(out: &SheetExport, i: usize, given: Option<f64>) -> (f64, String) 
     )
 }
 
-/// The holes that are too close to a bend, one line each.
-fn hole_warnings(out: &SheetExport, given: Option<f64>) -> Vec<String> {
-    out.facts
-        .holes
-        .iter()
-        .filter_map(|h| {
-            let (limit, source) = hole_limit(out, h.bend, given);
-            (h.distance + 1e-6 < limit).then(|| {
-                format!(
-                    "the hole at ({:.2}, {:.2}) is {:.2} mm from bend {}, less than {limit:.2} mm \
-                     ({source}); bending can pull it out of shape",
-                    h.at[0],
-                    h.at[1],
-                    h.distance,
-                    h.bend + 1
-                )
-            })
-        })
-        .collect()
+/// Everything the shop or the author should look at, one line each.
+fn warnings(out: &SheetExport, given: Option<f64>) -> Vec<String> {
+    let mut all = out.warnings.clone();
+    let limit = bend_limit(&out.material, out.thickness);
+    for (i, b) in out.bends.iter().enumerate() {
+        let Some(limit) = &limit else {
+            break;
+        };
+        let (n, r, t) = (i + 1, b.radius, out.thickness);
+        // Radii measured on a solid are up to 0.02 mm off.
+        if r < limit.radius - 0.03 {
+            all.push(format!(
+                "bend {n}: the inside radius of {r:.2} is below the usual minimum of {:.2} for {} \
+                 at {t:.2} thick ({}{}); it can crack",
+                limit.radius,
+                limit.material,
+                limit.source,
+                if limit.beyond_table {
+                    ", which ends at 3.2 thick: this sheet needs more"
+                } else {
+                    ""
+                },
+            ));
+        } else if limit.beyond_table && limit.material.ends_with("-T6") {
+            all.push(format!(
+                "bend {n}: no minimum radius is known for {} at {t:.2} thick; {} ends at 3.2. It \
+                 cracks easily when bent: ask the shop",
+                limit.material, limit.source
+            ));
+        }
+    }
+    for h in &out.facts.holes {
+        let Some((bend, distance)) = h.bend else {
+            continue;
+        };
+        let (limit, source) = hole_limit(out, bend, given);
+        if distance + 1e-6 < limit {
+            all.push(format!(
+                "the hole at ({:.2}, {:.2}) is {distance:.2} from bend {}, less than {limit:.2} \
+                 ({source}); bending can pull it out of shape",
+                h.at[0],
+                h.at[1],
+                bend + 1
+            ));
+        }
+    }
+    all
+}
+
+/// Different texts, in the order they first come.
+fn distinct(texts: impl Iterator<Item = String>) -> Vec<String> {
+    let mut all = Vec::new();
+    for t in texts {
+        if !all.contains(&t) {
+            all.push(t);
+        }
+    }
+    all
 }
 
 /// Everything there is to say about a flat pattern, for the terminal and for
 /// the file beside the DXF.
 fn report(name: &str, dxf: &str, out: &SheetExport, given: Option<f64>) -> String {
     let mut s = String::new();
-    let [fx, fy, fz] = out.folded_size;
+    let limit = bend_limit(&out.material, out.thickness);
     let _ = writeln!(s, "flat pattern of '{name}', {dxf}, all sizes in mm");
-    let _ = writeln!(
-        s,
-        "sheet        {:.3} thick, {}",
-        out.thickness, out.material
-    );
+    let _ = writeln!(s, "thickness    {:.3}", out.thickness);
+    let material = match (out.material.as_str(), &limit) {
+        ("", _) => "not named in the part".into(),
+        (m, Some(l)) if l.assumed => format!(
+            "{m} (no alloy with its temper: name it in the order; treated as {} here)",
+            l.material
+        ),
+        (m, _) => m.to_string(),
+    };
+    let _ = writeln!(s, "material     {material}");
     let _ = writeln!(
         s,
         "flat size    {:.2} x {:.2}, measured in the DXF",
         out.facts.size[0], out.facts.size[1]
     );
+    let [x, y, z] = out.folded_size;
+    let what = if out.bends.is_empty() {
+        "part size"
+    } else {
+        "bent size"
+    };
     let _ = writeln!(
         s,
-        "bent size    {fx:.2} x {fy:.2} x {fz:.2}, outside, along the part's X, Y and Z"
+        "{what}    {x:.2} x {y:.2} x {z:.2}, outside, along the part's X, Y and Z"
     );
     let _ = writeln!(
         s,
-        "fold check   passed: the DXF folded back up is at most {:.3} off the part (limit {})",
-        out.fold_off, out.fold_limit
+        "fold check   passed: the DXF{} is at most {:.3} off the part (limit {})",
+        if out.bends.is_empty() {
+            ""
+        } else {
+            " folded back up"
+        },
+        out.fold_off,
+        out.fold_limit
     );
     if out.bends.is_empty() {
         s.push_str("bends        none\n");
+    } else {
+        bend_table(&mut s, out, limit.as_ref());
+    }
+    if out.facts.holes.is_empty() {
+        s.push_str("\nholes        none\n");
         return s;
     }
+    let bent = !out.bends.is_empty();
+    let _ = writeln!(
+        s,
+        "\nhole  size             middle in the DXF{}",
+        if bent {
+            "     edge to the nearest bend"
+        } else {
+            ""
+        }
+    );
+    for (i, h) in out.facts.holes.iter().enumerate() {
+        let size = if h.round {
+            format!("diameter {:.2}", h.size[0])
+        } else {
+            format!("{:.2} x {:.2}", h.size[0], h.size[1])
+        };
+        let at = format!("({:.2}, {:.2})", h.at[0], h.at[1]);
+        let line = match h.bend {
+            Some((bend, d)) => format!(
+                "{:<4}  {size:<15}  {at:<20}  {d:.2} to bend {}",
+                i + 1,
+                bend + 1
+            ),
+            None => format!("{:<4}  {size:<15}  {at}", i + 1),
+        };
+        let _ = writeln!(s, "{line}");
+    }
+    let limits = distinct(out.facts.holes.iter().filter_map(|h| {
+        let (mm, source) = hole_limit(out, h.bend?.0, given);
+        Some(format!("{mm:.2} ({source})"))
+    }));
+    if !limits.is_empty() {
+        let _ = writeln!(
+            s,
+            "smallest distance from a hole's edge to the start of a bend: {}",
+            limits.join(" or ")
+        );
+    }
+    s
+}
+
+fn bend_table(s: &mut String, out: &SheetExport, limit: Option<&BendLimit>) {
     let [nx, ny, nz] = out.seen_from;
     let _ = writeln!(
         s,
@@ -143,43 +247,38 @@ fn report(name: &str, dxf: &str, out: &SheetExport, given: Option<f64>) -> Strin
         );
     }
     s.push_str("angle: how far the sheet is bent from flat, in degrees\n");
-    let mut sources: Vec<&str> = out
-        .bends
-        .iter()
-        .map(|b| b.k_factor_source.trim_start_matches("measured:"))
-        .collect();
-    sources.sort_unstable();
-    sources.dedup();
+    let radii = distinct(out.bends.iter().map(|b| b.radius_source.clone()));
+    let _ = writeln!(s, "radius from: {}", radii.join(", "));
+    let _ = match limit {
+        Some(l) => writeln!(
+            s,
+            "  usual minimum: {}{:.2} for {} ({})",
+            if l.beyond_table { "more than " } else { "" },
+            l.radius,
+            l.material,
+            l.source
+        ),
+        None => writeln!(
+            s,
+            "  no usual minimum is known for this material: ask the shop"
+        ),
+    };
+    let sources = distinct(out.bends.iter().map(|b| match b.k_factor_source.as_str() {
+        "manual" => "given by hand".into(),
+        k => match k.strip_prefix("builtin:") {
+            Some(row) => format!("vcad's built-in table, row {row}"),
+            None => k.trim_start_matches("measured:").into(),
+        },
+    }));
     let _ = writeln!(s, "K-factor from: {}", sources.join(", "));
-    if sources
-        .iter()
-        .any(|&k| k != "manual" && !k.starts_with("shop:"))
-    {
+    let own =
+        |b: &ExportBend| b.k_factor_source == "manual" || b.k_factor_source.starts_with("shop:");
+    if !out.bends.iter().all(own) {
         s.push_str(
-            "  It was not given. The flat's length depends on it, and the fold check can't tell: \
-             use the shop's own value.\n",
+            "  Replace it with the shop's own value: the flat's length depends on it, and the fold \
+             check can't find a wrong one.\n",
         );
     }
-    let warnings = hole_warnings(out, given);
-    if out.facts.holes.is_empty() {
-        return s;
-    }
-    let mut limits: Vec<String> = Vec::new();
-    for h in &out.facts.holes {
-        let (mm, source) = hole_limit(out, h.bend, given);
-        let line = format!("{mm:.2} ({source})");
-        if !limits.contains(&line) {
-            limits.push(line);
-        }
-    }
-    let _ = writeln!(
-        s,
-        "holes: {} of {} too close to a bend. Limit from the hole's edge to the start of the bend: {}",
-        warnings.len(),
-        out.facts.holes.len(),
-        limits.join(" or ")
-    );
-    s
 }
 
 /// Write the DXF of one part and its bend table beside it.
@@ -197,21 +296,15 @@ pub fn export_dxf(doc: &vcad_ir::Document, output: &Path, options: &FlatOptions)
     let file = output.file_name().unwrap_or_default().to_string_lossy();
     let mut text = report(&part.name, &file, &out, options.hole_to_bend);
     let table: PathBuf = output.with_extension("bends.txt");
-    let warnings: Vec<String> = out
-        .warnings
-        .iter()
-        .cloned()
-        .chain(hole_warnings(&out, options.hole_to_bend))
-        .collect();
     print!("{text}");
-    for w in &warnings {
+    for w in &warnings(&out, options.hole_to_bend) {
         eprintln!("warning: {w}");
         let _ = writeln!(text, "warning: {w}");
     }
     std::fs::write(output, &out.dxf)?;
     std::fs::write(&table, text)?;
     println!(
-        "Exported flat pattern to {}, bend table to {}",
+        "Exported flat pattern to {}, its sizes to {}",
         output.display(),
         table.display()
     );
@@ -311,10 +404,9 @@ mod tests {
                     assert_eq!((b.k_factor, b.k_factor_source.as_str()), (k, "manual"));
                 }
                 // 50 mm out, less the hole's radius.
-                let near = |h: &&vcad_kernel::vcad_kernel_sheet::HoleAtBend| {
-                    (h.distance - 45.5).abs() < 0.05
-                };
-                assert_eq!(out.facts.holes.iter().filter(near).count(), 2, "{what}");
+                let holes = out.facts.holes.iter().filter_map(|h| h.bend);
+                let near = holes.filter(|b| (b.1 - 45.5).abs() < 0.05);
+                assert_eq!(near.count(), 2, "{what}");
 
                 let (size, is) = step(&source);
                 let extra = if given.is_some() {
@@ -336,23 +428,26 @@ mod tests {
         let (dxf, table) = export(&source, &FlatOptions::default()).unwrap();
         assert!(dxf.contains("BEND_DOWN") && dxf.ends_with("EOF\n"));
         for part in [
-            "4.000 thick, steel-mild",
+            "thickness    4.000",
+            "material     steel-mild",
+            "radius from: given in the part",
+            "usual minimum: 2.00",
+            "diameter 9.00",
+            "45.50 to bend 1",
             "down       90.00",
             "0.435",
-            "K-factor from: manual",
+            "K-factor from: given by hand",
             "facing (0.00, 0.00, 1.00)",
             "bent size    136.00 x 60.00 x 78.00",
             "fold check   passed",
         ] {
             assert!(table.contains(part), "{part} is not in\n{table}");
         }
-        assert!(!table.contains("was not given"));
+        assert!(!table.contains("Replace it"));
         // Without one the table says where it was taken from.
         let guess = source.replace("0.435", "0.0");
         let (_, table) = export(&guess, &FlatOptions::default()).unwrap();
-        assert!(
-            table.contains("K-factor from: builtin:steel-mild/") && table.contains("not given")
-        );
+        assert!(table.contains("built-in table, row steel-mild/") && table.contains("Replace it"));
     }
 
     #[test]
@@ -362,14 +457,14 @@ mod tests {
               [sheet-edge-flange-at 0 1 40.0 90.0 2.0 "up" 0.44]
               [sheet-hole 1 30.0 20.0 10.0] [sheet-hole 0 110.0 30.0 8.0]]]
             [root part "steel-mild"]"#;
-        let warnings = |given| hole_warnings(&only(source, None), given);
-        let by_rule = warnings(None);
+        let ask = |given| warnings(&only(source, None), given);
+        let by_rule = ask(None);
         assert_eq!(by_rule.len(), 1, "{by_rule:?}");
-        assert!(by_rule[0].contains("6.00 mm from bend 1, less than 7.00 mm (rule of thumb"));
-        assert_eq!(warnings(Some(5.9)).len(), 0);
-        let both = warnings(Some(15.1));
+        assert!(by_rule[0].contains("6.00 from bend 1, less than 7.00 (rule of thumb"));
+        assert_eq!(ask(Some(5.9)).len(), 0);
+        let both = ask(Some(15.1));
         assert_eq!(both.len(), 2);
-        assert!(both.iter().all(|w| w.contains("15.10 mm (--hole-to-bend)")));
+        assert!(both.iter().all(|w| w.contains("15.10 (--hole-to-bend)")));
         let given = FlatOptions {
             hole_to_bend: Some(15.1),
             ..Default::default()
@@ -391,8 +486,10 @@ mod tests {
         for i in 0..3 {
             close("size", size[i], out.folded_size[i], 0.05);
         }
-        let warning = hole_warnings(&out, None).remove(0);
-        assert!(warning.contains("built-in shop data"), "{warning}");
+        // The shop's radius is below the usual minimum: both are said.
+        let all = warnings(&out, None);
+        assert!(all[0].contains("0.89 is below the usual minimum of 1.60"));
+        assert!(all[1].contains("built-in shop data"), "{all:?}");
     }
 
     #[test]
@@ -441,5 +538,63 @@ mod tests {
         );
         assert!(k(0.4).refuse_for("stl").is_err());
         assert!(none.refuse_for("stl").is_ok());
+    }
+
+    #[test]
+    fn a_flat_plate_has_its_sizes_and_holes_and_the_same_check() {
+        // 7075 as an ordinary solid: round holes, a window, far from the origin.
+        let source = r#"[let plate [cube 160.0 90.0 6.35]]
+            [let hole [translate 20.0 30.0 -5.0 [cylinder 3.3 20.0]]]
+            [let window [translate 60.0 40.0 -5.0 [cube 40.0 12.0 20.0]]]
+            [root-named [translate 500.0 200.0 80.0 [difference window [difference hole plate]]]
+              "7075-T6" "plate"]"#;
+        let (dxf, text) = export(source, &FlatOptions::default()).unwrap();
+        assert_eq!(dxf.matches("0\nCIRCLE").count(), 1);
+        for part in [
+            "thickness    6.350",
+            "material     7075-T6\n",
+            "part size    160.00 x 90.00 x 6.35",
+            "fold check   passed",
+            "bends        none",
+            "diameter 6.60",
+        ] {
+            assert!(text.contains(part), "{part} is not in\n{text}");
+        }
+        assert!(text.contains("40.00 x 12.00") || text.contains("12.00 x 40.00"));
+        assert!(!text.contains("warning") && !text.contains("K-factor"));
+        // Not cut right through, so no laser can make it.
+        for cut in [
+            "[translate 20.0 30.0 5.0 [cylinder 3.3 20.0]]",
+            "[translate 20.0 30.0 4.0 [cone 3.0 6.0 3.0]]",
+            "[translate 20.0 30.0 5.0 [cone 3.0 23.0 2.0]]",
+            "[union [translate 20.0 30.0 4.0 [cone 2.0 5.0 3.0]] \
+              [translate 20.0 30.0 -1.0 [cylinder 2.0 20.0]]]",
+            "[union [translate 20.0 30.0 -0.65 [cone 5.0 2.0 3.0]] \
+              [translate 20.0 30.0 -1.0 [cylinder 2.0 20.0]]]",
+        ] {
+            let source = format!("[root [difference {cut} [cube 160.0 90.0 6.35]] \"7075-T6\"]");
+            let why = export(&source, &FlatOptions::default()).unwrap_err();
+            assert!(why.to_string().contains("no flat pattern"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_radius_too_small_for_the_temper_is_a_warning() {
+        let ask = |material: &str, t: f64, r: f64| {
+            let source = format!(
+                r#"[let part [pipe [sheet-base-flange-rect 120.0 60.0 {t:?} "{material}"]
+                     [sheet-edge-flange-at 0 1 40.0 90.0 {r:?} "up" 0.42]]] [root part "{material}"]"#
+            );
+            warnings(&only(&source, None), None)
+        };
+        let tight = ask("6061-T6", 3.0, 3.0);
+        assert!(tight.len() == 1 && tight[0].contains("usual minimum of 7.50 for 6061-T6"));
+        assert!(ask("7075-T6", 2.0, 8.0)[0].contains("usual minimum of 12.00 for 7075-T6"));
+        // Thicker than the table: never without a word for T6.
+        assert!(ask("7075-T6", 6.0, 30.0)[0].contains("needs more"));
+        assert!(ask("6061-T6", 6.0, 30.0)[0].contains("ask the shop"));
+        assert_eq!(ask("6061-T6", 3.0, 7.5), [""; 0]);
+        assert_eq!(ask("5052-H32", 4.0, 6.0), [""; 0]);
+        assert_eq!(ask("steel-mild", 2.0, 2.0), [""; 0]);
     }
 }

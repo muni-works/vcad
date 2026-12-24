@@ -387,12 +387,20 @@ fn build_tris(verts: &[Point3], tris: &[[usize; 3]]) -> Vec<Tri> {
         .collect()
 }
 
+/// Cosine of 0.05 degrees: closer than any facet of a bend to its flat.
+const SAME_DIRECTION: f64 = 0.999_999_62;
+
 /// Edge-connected planar clusters. Two triangles join only if they share an
 /// edge *and* agree on the plane, so coplanar-but-disjoint faces stay apart.
 ///
 /// A triangle thinner than the plane tolerance has no direction of its own,
 /// only rounding noise. It belongs to the face its corners lie on; left out, a
 /// row of them would cut that face in two.
+///
+/// A bend starts along the face, so its first facets are off the plane by very
+/// little. What joins therefore either has the face's direction almost exactly
+/// or has its corners on the plane to within rounding. The plane is the average
+/// over all triangles so far: one narrow triangle's own is too inexact far away.
 fn cluster_planes(
     tri: &[Tri],
     verts: &[Point3],
@@ -408,10 +416,16 @@ fn cluster_planes(
             2.0 * t.area < opts.plane_offset_tol * longest
         })
         .collect();
-    let lies_on = |t: usize, cl: &Cluster| {
-        tri[t].v.iter().all(|&v| {
-            ((verts[v] - Point3::origin()).dot(cl.n) - cl.d).abs() <= opts.plane_offset_tol
-        })
+    // Mesh corners are single precision.
+    let farthest = verts.iter().map(|v| (v - Point3::origin()).norm());
+    let rounding = 1e-5 + 4.0 * f64::from(f32::EPSILON) * farthest.fold(0.0, f64::max);
+    let lies_on = |t: usize, cl: &Cluster, tol: f64| {
+        let off = |v: usize| (verts[v] - Point3::origin()).dot(cl.n) - cl.d;
+        tri[t].v.iter().all(|&v| off(v).abs() <= tol)
+    };
+    let middle = |t: usize| {
+        let at = |k: usize| verts[tri[t].v[k]] - Point3::origin();
+        (at(0) + at(1) + at(2)) * (1.0 / 3.0)
     };
     let mut owner = vec![usize::MAX; tri.len()];
     let mut clusters: Vec<Cluster> = Vec::new();
@@ -430,10 +444,20 @@ fn cluster_planes(
             tris: Vec::new(),
         };
         let mut stack = vec![seed];
+        let mut later = Vec::new();
         owner[seed] = cid;
-        while let Some(t) = stack.pop() {
+        let (mut normals, mut middles, mut weight) = (tri[seed].n * 0.0, tri[seed].n * 0.0, 0.0);
+        // Slivers last, when the plane is known best.
+        while let Some(t) = stack.pop().or_else(|| later.pop()) {
             cl.area += tri[t].area;
             cl.tris.push(t);
+            if !sliver[t] {
+                normals += tri[t].n * tri[t].area;
+                middles += middle(t) * tri[t].area;
+                weight += tri[t].area;
+                cl.n = normals * (1.0 / normals.norm());
+                cl.d = middles.dot(cl.n) / weight;
+            }
             for k in 0..3 {
                 let (a, b) = (tri[t].v[k], tri[t].v[(k + 1) % 3]);
                 let key = if a < b { (a, b) } else { (b, a) };
@@ -441,14 +465,20 @@ fn cluster_planes(
                     if owner[nb] != usize::MAX {
                         continue;
                     }
-                    // Measured at the corners. The two planes' distances from
-                    // the origin differ by the noise in their directions times
-                    // how far away the part is.
-                    if !(sliver[nb] || tri[nb].n.dot(cl.n) >= cos_tol) || !lies_on(nb, &cl) {
+                    let cos = tri[nb].n.dot(cl.n);
+                    let joins = lies_on(nb, &cl, rounding) && (sliver[nb] || cos >= cos_tol)
+                        || !sliver[nb]
+                            && cos >= SAME_DIRECTION
+                            && lies_on(nb, &cl, opts.plane_offset_tol);
+                    if !joins {
                         continue;
                     }
                     owner[nb] = cid;
-                    stack.push(nb);
+                    if sliver[nb] {
+                        later.push(nb);
+                    } else {
+                        stack.push(nb);
+                    }
                 }
             }
         }
