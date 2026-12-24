@@ -59,18 +59,18 @@ const CIRCLE_CORNERS: usize = 180;
 const CLOSE_ENOUGH: f64 = 1e-3;
 
 /// A gap or web in the outline narrower than this is a fault (mm).
-const NARROW: f64 = 0.1;
+pub(crate) const NARROW: f64 = 0.1;
 
 /// A sharper turn between two facets is an edge, not a curved face (radians).
 const FACET_LIMIT: f64 = 0.8;
 
-type V2 = [f64; 2];
+pub(crate) type V2 = [f64; 2];
 type V3 = [f64; 3];
 
-fn sub2(a: V2, b: V2) -> V2 {
+pub(crate) fn sub2(a: V2, b: V2) -> V2 {
     [a[0] - b[0], a[1] - b[1]]
 }
-fn dot2(a: V2, b: V2) -> f64 {
+pub(crate) fn dot2(a: V2, b: V2) -> f64 {
     a[0] * b[0] + a[1] * b[1]
 }
 fn lerp2(a: V2, b: V2, t: f64) -> V2 {
@@ -93,23 +93,41 @@ fn cross3(a: V3, b: V3) -> V3 {
     ]
 }
 
-/// What the DXF says: closed cut outlines and bend lines, both as drawn.
-struct Drawing {
-    cuts: Vec<Vec<V2>>,
-    bends: Vec<(V2, V2, bool)>,
+/// What the DXF says, as drawn.
+#[derive(Default)]
+pub(crate) struct Drawing {
+    /// Closed cut outlines.
+    pub cuts: Vec<Vec<V2>>,
+    /// Round holes: centre and radius.
+    pub circles: Vec<(V2, f64)>,
+    /// Bend lines, and whether they fold up.
+    pub bends: Vec<(V2, V2, bool)>,
+    /// Engraved lines.
+    pub marks: Vec<Vec<V2>>,
 }
 
-fn read_dxf(text: &str) -> Result<Drawing, String> {
+impl Drawing {
+    /// Every cut, circles divided into corners.
+    pub(crate) fn all_cuts(&self) -> Vec<Vec<V2>> {
+        let circle = |&([x, y], r): &(V2, f64)| {
+            (0..CIRCLE_CORNERS)
+                .map(|i| TAU * i as f64 / CIRCLE_CORNERS as f64)
+                .map(|a| [x + r * a.cos(), y + r * a.sin()])
+                .collect()
+        };
+        let circles = self.circles.iter().map(circle);
+        self.cuts.iter().cloned().chain(circles).collect()
+    }
+}
+
+pub(crate) fn read_dxf(text: &str) -> Result<Drawing, String> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let pairs: Vec<(&str, &str)> = lines
         .chunks(2)
         .filter(|c| c.len() == 2)
         .map(|c| (c[0], c[1]))
         .collect();
-    let mut drawing = Drawing {
-        cuts: Vec::new(),
-        bends: Vec::new(),
-    };
+    let mut drawing = Drawing::default();
     let start = pairs
         .iter()
         .position(|p| *p == ("2", "ENTITIES"))
@@ -149,11 +167,13 @@ fn read_dxf(text: &str) -> Result<Drawing, String> {
                 if r.is_nan() || r <= 0.0 {
                     return Err(format!("a circle has the radius {r}"));
                 }
-                let corner = |i: usize| {
-                    let a = TAU * i as f64 / CIRCLE_CORNERS as f64;
-                    [x + r * a.cos(), y + r * a.sin()]
-                };
-                drawing.cuts.push((0..CIRCLE_CORNERS).map(corner).collect());
+                drawing.circles.push(([x, y], r));
+            }
+            ("LWPOLYLINE", "ENGRAVE") => {
+                let (x, y) = (numbers("10")?, numbers("20")?);
+                drawing
+                    .marks
+                    .push(x.into_iter().zip(y).map(|(x, y)| [x, y]).collect());
             }
             ("LINE", "BEND_UP" | "BEND_DOWN") => {
                 let one = |code| {
@@ -264,7 +284,7 @@ fn narrow_place(outline: &[V2]) -> Option<V2> {
 /// around it, in order. Each ends at a bend line, where the next one goes on.
 type Pieces = Vec<Vec<V2>>;
 
-fn contains(poly: &[V2], p: V2) -> bool {
+pub(crate) fn contains(poly: &[V2], p: V2) -> bool {
     let mut inside = false;
     for i in 0..poly.len() {
         let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
@@ -545,6 +565,7 @@ pub fn check_dxf_folds_onto_part(
             bends.len()
         ));
     }
+    let cuts = drawing.all_cuts();
     let area = |p: &[V2]| {
         (0..p.len())
             .map(|i| {
@@ -554,10 +575,10 @@ pub fn check_dxf_folds_onto_part(
             .sum::<f64>()
             .abs()
     };
-    let outer = (0..drawing.cuts.len())
-        .max_by(|&a, &b| area(&drawing.cuts[a]).total_cmp(&area(&drawing.cuts[b])))
+    let outer = (0..cuts.len())
+        .max_by(|&a, &b| area(&cuts[a]).total_cmp(&area(&cuts[b])))
         .ok_or("the DXF has no cut outline")?;
-    if let Some(p) = drawing.cuts.iter().find_map(|c| narrow_place(c)) {
+    if let Some(p) = cuts.iter().find_map(|c| narrow_place(c)) {
         return Err(format!(
             "the outline has a gap narrower than {NARROW} mm at ({:.2}, {:.2})",
             p[0], p[1]
@@ -588,10 +609,10 @@ pub fn check_dxf_folds_onto_part(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let (flats, sides) = regions(&drawing.cuts[outer], &folds)?;
-    let holes: Vec<&Vec<V2>> = (0..drawing.cuts.len())
+    let (flats, sides) = regions(&cuts[outer], &folds)?;
+    let holes: Vec<&Vec<V2>> = (0..cuts.len())
         .filter(|&i| i != outer)
-        .map(|i| &drawing.cuts[i])
+        .map(|i| &cuts[i])
         .collect();
 
     let v3 = |v: Vec3| [v.x, v.y, v.z];

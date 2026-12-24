@@ -4,7 +4,8 @@
 use serde_json::{json, Value};
 use std::f64::consts::{FRAC_PI_2, PI};
 use vcad_kernel::sheet_json::{
-    evaluate_sheet_metal_chain, flatten_solid_to_sheet_metal, sheet_metal_folded_step,
+    evaluate_sheet_metal_chain, flatten_solid_to_sheet_metal, nested_sheet_metal_dxf,
+    sheet_metal_folded_step,
 };
 use vcad_kernel::Solid;
 
@@ -362,5 +363,217 @@ fn a_cut_that_reaches_a_bend_names_it() {
         let bend = format!("panel {panel} reaches into bend {}", panel - 1);
         assert!(why.contains(&bend), "{why}");
         assert_eq!(out["dxf"], "");
+    }
+}
+
+/// Smallest and largest corner, volume, and the edges not shared by two
+/// triangles that run opposite ways.
+fn measure(positions: &[f64], indices: &[usize]) -> ([f64; 3], [f64; 3], f64, usize) {
+    let p = |i: usize| [0, 1, 2].map(|k| positions[3 * i + k]);
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    let mut volume = 0.0;
+    let mut edges = std::collections::BTreeMap::<_, i32>::new();
+    for t in indices.as_chunks::<3>().0 {
+        let [a, b, c] = t.map(p);
+        for q in [a, b, c] {
+            for k in 0..3 {
+                lo[k] = lo[k].min(q[k]);
+                hi[k] = hi[k].max(q[k]);
+            }
+        }
+        volume += (a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]))
+            / 6.0;
+        let key = |q: [f64; 3]| q.map(|x| (x * 1e3).round() as i64);
+        for (q, r) in [(a, b), (b, c), (c, a)] {
+            *edges.entry((key(q), key(r))).or_default() += 1;
+            *edges.entry((key(r), key(q))).or_default() -= 1;
+        }
+    }
+    let open = edges.values().filter(|&&n| n != 0).count();
+    (lo, hi, volume, open)
+}
+
+/// The mesh in the result is the folded part with its bend radii, so measuring
+/// it gives what the solid gives.
+#[test]
+fn the_mesh_in_the_result_has_the_size_of_the_folded_part() {
+    for (t, r, k, folds) in PLATES {
+        for angle in [0.5, FRAC_PI_2, 2.2] {
+            let what = format!("t {t}, angle {angle}");
+            let mut ops = chain(t, r, k, folds);
+            for op in &mut ops {
+                if op["type"] == "EdgeFlange" {
+                    op["angle"] = json!(angle);
+                }
+            }
+            let out = run(&ops);
+            assert!(out["error"].is_null(), "{what}: {}", out["error"]);
+            let positions: Vec<f64> =
+                serde_json::from_value(out["mesh"]["positions"].clone()).unwrap();
+            let indices: Vec<usize> =
+                serde_json::from_value(out["mesh"]["indices"].clone()).unwrap();
+            let (lo, hi, volume, open) = measure(&positions, &indices);
+            assert_eq!(open, 0, "{what}");
+            // Every normal points out of its triangle.
+            let normals: Vec<f64> = serde_json::from_value(out["mesh"]["normals"].clone()).unwrap();
+            for t in indices.as_chunks::<3>().0 {
+                let p = t.map(|i| [0, 1, 2].map(|k| positions[3 * i + k]));
+                let (u, v) = (
+                    [0, 1, 2].map(|k| p[1][k] - p[0][k]),
+                    [0, 1, 2].map(|k| p[2][k] - p[0][k]),
+                );
+                let n = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                let size = n.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if size > 1e-3 {
+                    for i in t {
+                        let dot: f64 = (0..3).map(|k| n[k] * normals[3 * i + k]).sum();
+                        assert!(dot > 0.9 * size, "{what}: {dot} {size}");
+                    }
+                }
+            }
+            if angle == FRAC_PI_2 {
+                // By hand: a flange reaches half the sheet, the radius and its
+                // own length past the base's middle.
+                let high = (hi[2] - lo[2]) - (t + r + FLANGE);
+                assert!(high.abs() < 0.01, "{what}: {high}");
+            }
+            let step: Value =
+                serde_json::from_str(&sheet_metal_folded_step(&json!(ops).to_string())).unwrap();
+            let solid = Solid::from_step_buffer(step["step"].as_str().unwrap().as_bytes())
+                .unwrap()
+                .to_mesh(96);
+            let positions: Vec<f64> = solid.vertices.iter().map(|&x| f64::from(x)).collect();
+            let indices: Vec<usize> = solid.indices.iter().map(|&i| i as usize).collect();
+            let (solid_lo, solid_hi, solid_volume, _) = measure(&positions, &indices);
+            for axis in 0..3 {
+                assert!(
+                    (lo[axis] - solid_lo[axis]).abs() < 0.05,
+                    "{what}: {lo:?} {solid_lo:?}"
+                );
+                assert!(
+                    (hi[axis] - solid_hi[axis]).abs() < 0.05,
+                    "{what}: {hi:?} {solid_hi:?}"
+                );
+            }
+            assert!(
+                (volume / solid_volume - 1.0).abs() < 0.003,
+                "{what}: {volume} {solid_volume}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_nested_sheet_is_read_back_and_compared() {
+    use vcad_kernel::vcad_kernel_sheet::{check_nested_dxf, PlacedPart};
+    let (t, r, k, folds) = PLATES[2];
+    let mut ops = chain(t, r, k, folds);
+    ops[0]["engravings"] = json!([{"type": "Text", "text": "A4", "x": 60, "y": 20, "height": 6}]);
+    let own = run(&ops)["dxf"].as_str().unwrap().to_string();
+    let small = [
+        json!({"type": "BaseFlangeRect", "width": 30, "depth": 20, "thickness": t,
+        "material": "al-soft"}),
+    ];
+    let small_dxf = run(&small)["dxf"].as_str().unwrap().to_string();
+    let nest = |at: &[(usize, f64, f64, bool)]| -> Value {
+        let list: Vec<Value> = at
+            .iter()
+            .map(|&(sheet, x, y, rotated)| {
+                json!({"chain": ops, "sheet": sheet, "dxMm": x, "dyMm": y, "rotated": rotated})
+            })
+            .chain([json!({"chain": small, "sheet": 0, "dxMm": 400, "dyMm": 5})])
+            .collect();
+        serde_json::from_str(&nested_sheet_metal_dxf(&json!(list).to_string())).unwrap()
+    };
+    let good = nest(&[
+        (0, 5.0, 5.0, false),
+        (0, 5.0, 70.0, true),
+        (1, 0.0, 0.0, true),
+    ]);
+    assert!(good["error"].is_null(), "{}", good["error"]);
+    assert_eq!(good["sheets"].as_array().unwrap().len(), 2);
+    for overlapping in [
+        [(0, 5.0, 5.0, false), (0, 100.0, 30.0, true)],
+        [(0, 5.0, 5.0, false), (0, 5.0, 5.0, false)],
+        // Side by side with nothing between them: one is 60 deep.
+        [(0, 5.0, 5.0, false), (0, 5.0, 65.0, false)],
+    ] {
+        let out = nest(&overlapping);
+        let why = out["error"].as_str().unwrap();
+        assert!(why.contains("overlap"), "{why}");
+        assert_eq!(out["sheets"], json!([]));
+    }
+
+    // Sheets changed on purpose.
+    let sheet = good["sheets"][0].as_str().unwrap().to_string();
+    let parts = [
+        PlacedPart {
+            dxf: &own,
+            corner: [5.0, 5.0],
+        },
+        PlacedPart {
+            dxf: &own,
+            corner: [5.0, 70.0],
+        },
+        PlacedPart {
+            dxf: &small_dxf,
+            corner: [400.0, 5.0],
+        },
+    ];
+    check_nested_dxf(&sheet, &parts).unwrap();
+    // Every number of a group code changed, from the entities on.
+    let change = |codes: &[&str], f: &dyn Fn(f64) -> f64| -> String {
+        let (head, body) = sheet.split_at(sheet.find("ENTITIES").unwrap());
+        let lines: Vec<&str> = body.lines().collect();
+        let mut out = vec![lines[0].to_string()];
+        for pair in lines[1..].as_chunks::<2>().0 {
+            out.push(pair[0].into());
+            out.push(match pair[1].parse::<f64>() {
+                Ok(x) if codes.contains(&pair[0]) => format!("{:.6}", f(x)),
+                _ => pair[1].into(),
+            });
+        }
+        head.to_string() + &out.join("\n") + "\n"
+    };
+    assert!(check_nested_dxf(&change(&["10"], &|x| x), &parts).is_ok());
+    let circle = sheet.find("0\nCIRCLE").unwrap();
+    let after = circle + 2 + sheet[circle + 2..].find("\n0\n").unwrap() + 1;
+    for (what, bad) in [
+        ("mirrored", change(&["10", "11"], &|x| 500.0 - x)),
+        ("moved", change(&["10", "11"], &|x| x + 1.0)),
+        (
+            "larger",
+            change(&["10", "11", "20", "21", "40"], &|x| x * 1.001),
+        ),
+        ("larger holes", change(&["40"], &|x| x + 0.1)),
+        (
+            "labels swapped",
+            sheet
+                .replace("8\nBEND_DOWN", "8\nBEND_X")
+                .replace("8\nBEND_UP", "8\nBEND_DOWN")
+                .replace("8\nBEND_X", "8\nBEND_UP"),
+        ),
+        (
+            "a hole missing",
+            format!("{}{}", &sheet[..circle], &sheet[after..]),
+        ),
+        (
+            "a hole too many",
+            format!(
+                "{}{}{}",
+                &sheet[..after],
+                &sheet[circle..after],
+                &sheet[after..]
+            ),
+        ),
+    ] {
+        assert_ne!(bad, sheet, "{what}");
+        assert!(check_nested_dxf(&bad, &parts).is_err(), "{what}");
     }
 }

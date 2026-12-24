@@ -326,6 +326,7 @@ export interface SheetMetalRendered {
 }
 
 interface RawResult {
+  /** The folded part, bends at their real radii: safe to measure. */
   mesh: { positions: number[]; indices: number[]; normals: number[] };
   flat_pattern: SheetMetalFlatPattern;
   model: SheetMetalModelSummary;

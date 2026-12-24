@@ -1,0 +1,13 @@
+{
+  "id": "2026-12-24-nested-sheet-check",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Nested sheets are read back before they are written",
+  "summary": "Each part on a nested DXF is compared with its own flat pattern. A mirrored, moved or changed part, or two parts closer than 0.1 mm, is an error and there is no file.",
+  "features": [
+    "sheet-metal",
+    "flat-pattern",
+    "dxf"
+  ]
+}

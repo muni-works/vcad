@@ -1,0 +1,16 @@
+{
+  "id": "2026-12-24-sheet-mesh-bends",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Sheet metal: the 3D view has real bend radii",
+  "summary": "Parts drawn as sheet metal were shown with sharp corners, so their measured size was too small: 46 mm high instead of 49 for one 2 mm bracket. The mesh now has the bends at their real radii.",
+  "features": [
+    "sheet-metal",
+    "viewport"
+  ],
+  "mcpTools": [
+    "sheet_metal_create",
+    "inspect_cad"
+  ]
+}

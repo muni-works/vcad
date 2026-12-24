@@ -39,6 +39,7 @@ pub mod jog;
 pub mod manufacturability;
 pub mod materials;
 pub mod model;
+pub mod nested_check;
 pub mod nesting;
 pub mod poly2d;
 pub mod receipt;
@@ -71,6 +72,7 @@ pub use materials::{
     MaterialProperties,
 };
 pub use model::{Bend, BendDirection, BendId, Frame, Panel, PanelId, SheetMetalModel};
+pub use nested_check::{check_nested_dxf, PlacedPart};
 pub use nesting::{nest_rectangles, NestingParams, NestingResult, PartFootprint, Placement};
 pub use poly2d::Poly;
 pub use receipt::{cost_claims, manufacturability_claims, sheet_metal_receipt};
