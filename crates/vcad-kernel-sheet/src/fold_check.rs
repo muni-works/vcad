@@ -534,31 +534,71 @@ fn facets(triangles: &[[V3; 3]]) -> Vec<(V3, V3)> {
     triangles.iter().filter_map(sized).collect()
 }
 
-/// The largest turn between neighbouring facets of a curved face (radians):
-/// how coarsely the part's bends are divided.
-fn facet_step(triangles: &[[V3; 3]]) -> f64 {
-    let key = |p: V3| p.map(|x| (x * 1e3).round() as i64);
-    let mut at: std::collections::BTreeMap<[[i64; 3]; 2], V3> = Default::default();
-    let mut step = 0.0f64;
-    for t in triangles {
-        let normal = cross3(sub3(t[1], t[0]), sub3(t[2], t[0]));
-        let l = dot3(normal, normal).sqrt();
-        if l < 1e-9 {
-            continue;
+/// How far the part's own facets cut the corner in each bend (mm), measured on
+/// the facets that lie on the folded bend and on nothing else: a hole's or a
+/// countersink's coarse facets say nothing about the bends.
+fn facet_depths(
+    folded: &[Vec<Folded>],
+    folds: &[Fold],
+    thickness: f64,
+    onto: &dyn Fn(V3) -> V3,
+    triangles: &[[V3; 3]],
+) -> Vec<f64> {
+    let depth = |(b, fold): (usize, &Fold)| {
+        // Points on the bend's axis: from the sheet toward the side it turns to.
+        let toward = if fold.up { 1.0 } else { -1.0 } * fold.mean_radius / thickness;
+        let places = folded.iter().flatten().filter(|p| p.2 == Some(b));
+        let mut centres = places.map(|(_, [top, bottom], _)| {
+            let (top, bottom) = (onto(*top), onto(*bottom));
+            let middle = along3(bottom, sub3(top, bottom), 0.5);
+            along3(middle, sub3(top, bottom), toward)
+        });
+        let Some(from) = centres.next() else {
+            return 0.0;
+        };
+        let along = centres
+            .map(|c| sub3(c, from))
+            .max_by(|p, q| dot3(*p, *p).total_cmp(&dot3(*q, *q)))
+            .unwrap_or([0.0; 3]);
+        let length = dot3(along, along).sqrt();
+        if length < 1e-6 {
+            return 0.0;
         }
-        let normal = normal.map(|x| x / l);
-        for i in 0..3 {
-            let mut edge = [key(t[i]), key(t[(i + 1) % 3])];
-            edge.sort();
-            if let Some(other) = at.insert(edge, normal) {
-                let turn = dot3(normal, other).clamp(-1.0, 1.0).acos();
-                if turn < FACET_LIMIT {
-                    step = step.max(turn);
+        let along = along.map(|x| x / length);
+        let to_axis = |p: V3| {
+            let d = sub3(p, from);
+            let d = along3(d, along, -dot3(d, along));
+            dot3(d, d).sqrt()
+        };
+        let mut deepest = 0.0f64;
+        for t in triangles {
+            let normal = cross3(sub3(t[1], t[0]), sub3(t[2], t[0]));
+            if dot3(normal, along).abs() > 0.1 * dot3(normal, normal).sqrt() {
+                // The end of the bend, where the sheet's edge shows.
+                continue;
+            }
+            let corners = t.map(to_axis);
+            for r in [-0.5, 0.5].map(|h| fold.mean_radius + h * thickness) {
+                if corners.iter().any(|c| (c - r).abs() > SMALL_STEP) {
+                    continue;
+                }
+                let sides = [0, 1, 2].map(|k| lerp3(t[k], t[(k + 1) % 3], 0.5));
+                let depth = sides
+                    .map(|m| r - to_axis(m))
+                    .into_iter()
+                    .fold(0.0, f64::max);
+                if depth < r * (1.0 - (0.5 * FACET_LIMIT).cos()) {
+                    deepest = deepest.max(depth);
                 }
             }
         }
-    }
-    step
+        deepest
+    };
+    folds.iter().enumerate().map(depth).collect()
+}
+
+fn lerp3(a: V3, b: V3, t: f64) -> V3 {
+    along3(a, sub3(b, a), t)
 }
 
 /// Fold the DXF up and compare it with the part, given as triangles.
@@ -671,19 +711,12 @@ fn check(
     let triangles: Vec<[V3; 3]> = part.iter().map(|t| t.map(|p| [p.x, p.y, p.z])).collect();
     let corners = edge_points(&triangles);
 
-    // Inside a bend the part's own facets cut the corner by this much.
-    let step = facet_step(&triangles);
-    let allowed: Vec<f64> = folds
-        .iter()
-        .map(|f| (f.mean_radius + 0.5 * thickness) * (1.0 - (0.5 * step).cos()))
-        .collect();
-    let coarsest = allowed.iter().copied().fold(0.0, f64::max);
     let facets = if solid {
         facets(&triangles)
     } else {
         Vec::new()
     };
-    let surface = Near::new(triangles, triangle_distance);
+    let surface = Near::new(triangles.clone(), triangle_distance);
 
     // Every facet of a sheet is a face, with the other face one thickness
     // behind it, or the wall of a cut. These are not faces: middle, and how
@@ -692,7 +725,7 @@ fn check(
         .into_iter()
         .map(|(middle, n)| {
             let behind = |side: f64| surface.to(along3(middle, n, side * thickness));
-            (middle, behind(-1.0).min(behind(1.0)) - 2.0 * coarsest)
+            (middle, behind(-1.0).min(behind(1.0)))
         })
         .filter(|&(_, off)| off > tolerance)
         .collect();
@@ -714,6 +747,8 @@ fn check(
     let mut best: Option<(f64, String)> = None;
     for base in (0..flats.len()).filter(|&b| lying[b] <= nearest + tolerance) {
         let folded = fold_up(&flats, &holes, &sides, &folds, base, thickness)?;
+        let allowed = facet_depths(&folded, &folds, thickness, &onto, &triangles);
+        let coarsest = allowed.iter().copied().fold(0.0, f64::max);
         let mut worst = (0.0, String::new());
         for ring in &folded {
             for (flat, faces, strip) in ring {
@@ -765,7 +800,7 @@ fn check(
         }
         let walls = Near::new(walls, triangle_distance);
         for (c, off) in &not_faces {
-            let d = off.min(walls.to(*c) - coarsest);
+            let d = (off - 2.0 * coarsest).min(walls.to(*c) - coarsest);
             if d > worst.0 {
                 worst = (
                     d,

@@ -576,6 +576,22 @@ mod tests {
             let why = export(&source, &FlatOptions::default()).unwrap_err();
             assert!(why.to_string().contains("no flat pattern"), "{why}");
         }
+        // The same in a bent part, from both sides and in the flange.
+        for cut in [
+            "[translate 40.0 -0.5 25.0 [rotate -90.0 0.0 0.0 [cone 6.0 3.0 3.0]]]",
+            "[translate 40.0 8.5 25.0 [rotate 90.0 0.0 0.0 [cone 6.0 3.0 3.0]]]",
+            "[translate 120.5 60.0 25.0 [rotate 0.0 -90.0 0.0 [cone 6.0 3.0 3.0]]]",
+            "[translate 40.0 -0.5 25.0 [rotate -90.0 0.0 0.0 [cone 9.0 1.0 2.0]]]",
+        ] {
+            let source = format!(
+                "[let l [extrude 0 0 50 [sketch 0 0 0 1 0 0 0 1 0
+                  #[[line 0 0 100 0] [arc 100 0 120 20 100 20 true] [line 120 20 120 100]
+                    [line 120 100 112 100] [line 112 100 112 20] [arc 112 20 100 8 100 20 false]
+                    [line 100 8 0 8] [line 0 8 0 0]]]]] [root [difference {cut} l] \"steel\"]"
+            );
+            let why = export(&source, &FlatOptions::default()).unwrap_err();
+            assert!(why.to_string().contains("no flat pattern"), "{why}");
+        }
     }
 
     #[test]
