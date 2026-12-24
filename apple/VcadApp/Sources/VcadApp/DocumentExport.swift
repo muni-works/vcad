@@ -159,12 +159,19 @@ extension EditorModel {
         let base = exportBaseDir
         Task.detached(priority: .userInitiated) {
             let result = KernelExport.export(json: json, baseDir: base, to: url, format: format, allowOpen: allowOpen)
-            await MainActor.run {
-                guard case let .failure(error) = result else { return }
-                presentExportError(error.message, anyway: error.isOpen ? {
-                    self.exportDocument(as: format, to: url, allowOpen: true)
-                } : nil)
-            }
+            await self.exportFinished(result, as: format, to: url)
+        }
+    }
+
+    /// Say why an export failed. An open part can be exported anyway.
+    private func exportFinished(_ result: Result<Int, KernelError>, as format: DocumentExportFormat, to url: URL) {
+        guard case let .failure(error) = result else { return }
+        guard error.isOpen else {
+            presentExportError(error.message)
+            return
+        }
+        presentExportError(error.message) {
+            self.exportDocument(as: format, to: url, allowOpen: true)
         }
     }
 }
