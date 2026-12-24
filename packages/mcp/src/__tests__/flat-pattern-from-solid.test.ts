@@ -255,18 +255,23 @@ describe("flat_pattern_from_solid", () => {
   });
 
   describe("counts parts as one pattern only if they are the same part", () => {
-    const hole = (x: number, y: number) => `[translate ${x} ${y} -1.0 [cylinder 4.0 8.0]]`;
+    const hole = (x: number, y: number, r = "4.0") => `[translate ${x} ${y} -1.0 [cylinder ${r} 8.0]]`;
     const plate = (...cuts: string[]) =>
       cuts.reduce((part, cut) => `[difference ${cut} ${part}]`, "[cube 100.0 60.0 5.0]");
     /** An angle with outside legs `a` and `b`: the same flat length for the same sum. */
     const lBracket = (a: number, b: number) =>
       `[extrude 48.0 0.0 0.0 [sketch 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 #[[line ${a}.0 0.0 ${a}.0 3.0] [line ${a}.0 3.0 6.0 3.0] [arc 6.0 3.0 3.0 6.0 6.0 6.0 false] [line 3.0 6.0 3.0 ${b}.0] [line 3.0 ${b}.0 0.0 ${b}.0] [line 0.0 ${b}.0 0.0 6.0] [arc 0.0 6.0 6.0 0.0 6.0 6.0 true] [line 6.0 0.0 ${a}.0 0.0]]]]`;
-    const slot = (w: number, h: number) => `[translate ${50 - w / 2} ${30 - h / 2} -1.0 [cube ${w}.0 ${h}.0 8.0]]`;
+    const slot = (w: number, h: number) => `[translate ${50 - w / 2} ${30 - h / 2} -1.0 [cube ${w.toFixed(3)} ${h.toFixed(3)} 8.0]]`;
+    const sink = (z: string) => `[translate 20 20 ${z} [cone 2.0 5.0 3.0]]`;
     const cases: Array<[string, string, string, number[]]> = [
       ["the hole in another place", plate(hole(20, 20)), plate(hole(35, 25)), [1, 1]],
       ["one of two holes in another place", plate(hole(20, 20), hole(70, 40)), plate(hole(20, 20), hole(70, 30)), [1, 1]],
       ["the mirrored plate", plate(hole(20, 20)), plate(hole(80, 20)), [1, 1]],
       ["a slot turned on the spot", plate(slot(30, 10)), plate(slot(10, 30)), [1, 1]],
+      ["a hole 0.03 mm wider", plate(hole(20, 20)), plate(hole(20, 20, "4.015")), [1, 1]],
+      ["a slot 0.03 mm wider", plate(slot(30, 10)), plate(slot(30, 10.03)), [1, 1]],
+      ["a countersink 0.015 mm wider", plate(hole(20, 20, "2.0"), sink("3.0")), plate(hole(20, 20, "2.0"), sink("2.9925")), [1, 1]],
+      ["a hole 0.01 mm to the side", plate(hole(20, 20)), plate(hole(20.01, 20)), [2]],
       ["the bend in another place", lBracket(70, 30), lBracket(60, 40), [1, 1]],
       ["the same plate", plate(hole(20, 20)), plate(hole(20, 20)), [2]],
       ["the same plate drawn half a turn round", plate(hole(20, 20)), plate(hole(80, 40)), [2]],
@@ -286,6 +291,24 @@ describe("flat_pattern_from_solid", () => {
       expect(r.isError).toBeFalsy();
       const patterns = bodyOf(r).patterns as Array<Record<string, unknown>>;
       expect(patterns.map((p) => p.quantity)).toEqual(want);
+      await client.close();
+      await server.close();
+    });
+
+    it("the same plate in another material", async () => {
+      const { client, server } = await connect(engine);
+      const id = await loonSession(
+        client,
+        ["al5052", "steel", "al5052"]
+          .map((m, i) => `[root-named [translate 0.0 ${i * 300}.0 0.0 ${plate(hole(20, 20))}] "${m}" "p${i}"]`)
+          .join("\n"),
+      );
+      const r = (await client.callTool({
+        name: "flat_pattern_from_solid",
+        arguments: { document_id: id },
+      })) as ToolCallResult;
+      const patterns = bodyOf(r).patterns as Array<Record<string, unknown>>;
+      expect(patterns.map((p) => [p.material, p.quantity])).toEqual([["al5052", 2], ["steel", 1]]);
       await client.close();
       await server.close();
     });

@@ -46,6 +46,8 @@ interface FlatPatternGroup {
   pattern_id: string;
   quantity: number;
   parts: Array<{ part_id: string; root_id: number; name?: string }>;
+  /** The parts' material in the document. The K-factor comes from the `material` argument. */
+  material: string;
   thickness_mm: number;
   flat: { bbox: number[]; area_mm2: number; width_mm: number; height_mm: number };
   panels: SheetMetalFromSolid["panels"];
@@ -99,8 +101,10 @@ function isFoldBackRefusal(reason: string): boolean {
 
 type P2 = [number, number];
 
-/** How far two parts of one pattern may differ anywhere (mm). */
+/** How far apart anything may lie in two parts of one pattern (mm). */
 const SAME_MM = 0.02;
+/** How far the size of a hole or countersink may differ (mm): 8.00 is a press fit, 8.03 a slip fit. */
+const SAME_SIZE_MM = 0.005;
 
 const near = (a: number, b: number, tol = SAME_MM) => Math.abs(a - b) <= tol;
 const apart = (a: P2, b: P2) => Math.hypot(a[0] - b[0], a[1] - b[1]);
@@ -117,25 +121,28 @@ function paired<T>(a: T[], b: T[], same: (x: T, y: T) => boolean): boolean {
   });
 }
 
-/** Is `b` the closed ring `a`, whichever corner it starts at? */
-function sameRing(a: P2[], b: P2[]): boolean {
-  if (a.length !== b.length) return false;
-  return b.some((_, k) => a.every((p, i) => apart(p, b[(i + k) % b.length]!) <= SAME_MM));
-}
+const middle = (ring: P2[]) =>
+  [0, 1].map((k) => ring.reduce((sum, p) => sum + p[k]!, 0) / ring.length) as P2;
 
 /** Middle and radius of a round hole. Where its corners sit says nothing. */
 function round(ring: P2[]): { mid: P2; radius: number } | undefined {
-  const n = ring.length;
-  if (n < 12) return undefined;
-  const mid: P2 = [0, 1].map((k) => ring.reduce((sum, p) => sum + p[k]!, 0) / n) as P2;
+  if (ring.length < 12) return undefined;
+  const mid = middle(ring);
   const radius = apart(ring[0]!, mid);
   return ring.every((p) => near(apart(p, mid), radius)) ? { mid, radius } : undefined;
 }
 
 function sameHole(a: P2[], b: P2[]): boolean {
   const [ra, rb] = [round(a), round(b)];
-  if (ra && rb) return apart(ra.mid, rb.mid) <= SAME_MM && near(ra.radius, rb.radius);
-  return sameRing(a, b);
+  if (ra && rb) {
+    return apart(ra.mid, rb.mid) <= SAME_MM && near(2 * ra.radius, 2 * rb.radius, SAME_SIZE_MM);
+  }
+  // The same ring around its middle, whichever corner it starts at.
+  const [ma, mb] = [middle(a), middle(b)];
+  if (a.length !== b.length || apart(ma, mb) > SAME_MM) return false;
+  const shift: P2 = [mb[0] - ma[0], mb[1] - ma[1]];
+  const onto = a.map(([x, y]): P2 => [x + shift[0], y + shift[1]]);
+  return b.some((_, k) => onto.every((p, i) => apart(p, b[(i + k) % b.length]!) <= SAME_SIZE_MM / 2));
 }
 
 /**
@@ -146,7 +153,6 @@ function sameHole(a: P2[], b: P2[]): boolean {
 function* placings(a: P2[], b: P2[]): Generator<{ turned: boolean; move: (p: P2) => P2 }> {
   const n = a.length;
   if (n < 3 || b.length !== n) return;
-  const middle = (ring: P2[]) => [0, 1].map((k) => ring.reduce((sum, p) => sum + p[k]!, 0) / n) as P2;
   const [ma, mb] = [middle(a), middle(b)];
   const length = (ring: P2[], i: number) => apart(ring[i % n]!, ring[(i + 1) % n]!);
   for (let k = 0; k < n; k++) {
@@ -207,9 +213,9 @@ function samePattern(a: SheetMetalFromSolid, b: SheetMetalFromSolid): boolean {
         (x, y) =>
           apart(move(x.at), y.at) <= SAME_MM &&
           x.side === y.side &&
-          near(x.large_diameter_mm, y.large_diameter_mm) &&
+          near(x.large_diameter_mm, y.large_diameter_mm, SAME_SIZE_MM) &&
           near(x.angle_deg, y.angle_deg, 0.2) &&
-          near(x.sunk_mm, y.sunk_mm),
+          near(x.sunk_mm, y.sunk_mm, SAME_SIZE_MM),
       );
     if (!sinks) continue;
     if (edgeA.length === 0 && edgeB.length === 0) return true;
@@ -223,7 +229,7 @@ function samePattern(a: SheetMetalFromSolid, b: SheetMetalFromSolid): boolean {
       edgeB,
       (x, y) =>
         paired(x.openings, y.openings, at) &&
-        near(x.diameter_mm ?? 0, y.diameter_mm ?? 0) &&
+        near(x.diameter_mm ?? 0, y.diameter_mm ?? 0, SAME_SIZE_MM) &&
         near(x.depth_mm ?? 0, y.depth_mm ?? 0),
     );
     if (still && drawn && edges) return true;
@@ -246,6 +252,8 @@ interface SolidPart {
   id: string;
   rootId: number;
   name?: string;
+  /** Its material in the document. */
+  material: string;
   mesh: TriangleMesh;
   /** The same for pieces with the same mesh, so each shape is flattened once. */
   shape: string;
@@ -267,7 +275,7 @@ function solidParts(full: Document, engine: Engine, wholeDocument: boolean): Sol
     const node = doc.nodes[String(rootId)];
     const mesh = scene.parts[i].mesh;
     if (!mesh || mesh.positions.length === 0) continue;
-    out.push({ rootId, id: partIdForNode(doc, rootId), name: node?.name ?? undefined, mesh, shape: String(rootId) });
+    out.push({ rootId, id: partIdForNode(doc, rootId), name: node?.name ?? undefined, material: scene.parts[i].material, mesh, shape: String(rootId) });
   }
   for (const inst of scene.instances ?? []) {
     const def = doc.partDefs?.[inst.partDefId];
@@ -277,6 +285,7 @@ function solidParts(full: Document, engine: Engine, wholeDocument: boolean): Sol
       rootId: def.root,
       id: inst.instanceId,
       name: inst.name ?? def.name ?? doc.nodes[String(def.root)]?.name ?? undefined,
+      material: inst.material,
       mesh: scaledMesh(inst.mesh, scale),
       shape: `${def.root}@${scale ? [scale.x, scale.y, scale.z].join() : "1,1,1"}`,
     });
@@ -398,7 +407,9 @@ export function flatPatternFromSolid(
       });
       continue;
     }
-    const existing = groups.find(({ first }) => first === r || samePattern(first, r))?.group;
+    const existing = groups.find(
+      ({ first, group }) => group.material === part.material && (first === r || samePattern(first, r)),
+    )?.group;
     if (existing) {
       existing.quantity += 1;
       existing.parts.push({
@@ -414,6 +425,7 @@ export function flatPatternFromSolid(
       pattern_id: `pattern-${groups.length + 1}`,
       quantity: 1,
       parts: [{ part_id: part.id, root_id: part.rootId, ...(part.name ? { name: part.name } : {}) }],
+      material: part.material,
       thickness_mm: r.thickness,
       flat: {
         bbox: r.flatPattern.bbox,
