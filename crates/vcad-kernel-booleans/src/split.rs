@@ -158,6 +158,9 @@ thread_local! {
     /// a face of the other operand (see `split_face_by_curve`).
     static HOLE_CHORD_COPLANAR: std::cell::RefCell<vcad_kernel_math::hash::HashSet<usize>> =
         std::cell::RefCell::new(vcad_kernel_math::hash::HashSet::default());
+    /// The cylinder walls of the other operand (see `crossing_on_rim_circle`).
+    static CUTTER_WALLS: std::cell::RefCell<Vec<CylinderWall>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// Which operand's faces are being split: indexes `HOLE_CHORDS`.
     static HOLE_CHORD_OPERAND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -181,6 +184,38 @@ pub(crate) fn hole_chords_cutting_a(
 ) {
     HOLE_CHORD_OPERAND.with(|o| o.set(usize::from(!a)));
     HOLE_CHORD_COPLANAR.with(|c| *c.borrow_mut() = coplanar_surfaces);
+}
+
+/// A cylinder and the stretch of its axis, from the center, that its faces
+/// cover.
+struct CylinderWall {
+    cylinder: vcad_kernel_geom::CylinderSurface,
+    along: (f64, f64),
+}
+
+/// Install the cylinder walls of the operand that cuts, for the splits that
+/// follow. `None` clears them.
+pub(crate) fn set_cutter_walls(cutter: Option<&BRepSolid>) {
+    let walls = cutter.map_or_else(Vec::new, |brep| {
+        let faces = brep.topology.faces.values();
+        faces
+            .filter_map(|face| {
+                let cylinder = brep.geometry.surfaces[face.surface_index]
+                    .as_any()
+                    .downcast_ref::<vcad_kernel_geom::CylinderSurface>()?
+                    .clone();
+                let axis = *cylinder.axis.as_ref();
+                let along = loop_points(brep, face.outer_loop)
+                    .iter()
+                    .map(|p| (*p - cylinder.center).dot(axis))
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| {
+                        (lo.min(t), hi.max(t))
+                    });
+                Some(CylinderWall { cylinder, along })
+            })
+            .collect()
+    });
+    CUTTER_WALLS.with(|w| *w.borrow_mut() = walls);
 }
 
 /// Do the cutter's own spans along `l` cover the stretch `from → to`?
@@ -231,6 +266,26 @@ fn hole_chord_covered(l: &vcad_kernel_geom::Line3d, from: &Point3, to: &Point3) 
             reach = reach.max(hi);
         }
         reach >= len - tol
+    })
+}
+
+/// Does a face of the cutter lie on any stretch of `from → to` along `l`?
+fn cutter_reaches(l: &vcad_kernel_geom::Line3d, from: &Point3, to: &Point3) -> bool {
+    const TOL: f64 = 1e-4;
+    let dir = *to - *from;
+    let len = dir.norm();
+    if len < TOL {
+        return false;
+    }
+    let dir = dir / len;
+    let operand = HOLE_CHORD_OPERAND.with(|o| o.get());
+    HOLE_CHORDS.with(|h| {
+        h.borrow()[operand].get(&line_key(l)).is_some_and(|spans| {
+            spans.iter().any(|(a, b)| {
+                let (ta, tb) = ((*a - *from).dot(dir), (*b - *from).dot(dir));
+                ta.max(tb).min(len) - ta.min(tb).max(0.0) > TOL
+            })
+        })
     })
 }
 
@@ -1201,19 +1256,28 @@ fn point_to_segment_dist(p: &Point3, a: &Point3, b: &Point3) -> f64 {
 /// two faces back to back, a film that no volume or open-edge check can see.
 ///
 /// Falls back to the first inside span when the hint overlaps none (a sub-face
-/// that no longer contains the recorded segment). `None` when no span lies
+/// that no longer contains the recorded segment). Empty when no span lies
 /// inside: the line only touches the face.
-fn select_crossing_span(
+///
+/// One recorded segment can lie on several spans. It was taken from the whole
+/// face, and an earlier cut may have opened a hole under it: a ring slotted
+/// along one side of the slot is a C, and the other side crosses both of its
+/// arms. The spans after the first are those further ones `reached` by the
+/// cutter. Leaving them out kept the slot's floor and top on the ring.
+fn select_crossing_spans(
     polygon: &[Point3],
     crossings: &[Point3],
     hint_a: &Point3,
     hint_b: &Point3,
-) -> Option<(Point3, Point3)> {
-    let (first, last) = (*crossings.first()?, *crossings.last()?);
+    reached: impl Fn(&Point3, &Point3) -> bool,
+) -> Vec<(Point3, Point3)> {
+    let (Some(&first), Some(&last)) = (crossings.first(), crossings.last()) else {
+        return Vec::new();
+    };
     let axis = last - first;
     let len = axis.norm();
     if len < 1e-12 {
-        return None;
+        return Vec::new();
     }
     let axis = axis / len;
     let t = |p: &Point3| (*p - first).dot(axis);
@@ -1224,15 +1288,25 @@ fn select_crossing_span(
     let inside = |a: &Point3, b: &Point3| coplanar_point_inside(polygon, &(*a + 0.5 * (*b - *a)));
     let mut fallback = None;
     let mut best: Option<(f64, (Point3, Point3))> = None;
+    let mut hinted = Vec::new();
     for w in crossings.windows(2).filter(|w| inside(&w[0], &w[1])) {
         let span = (w[0], w[1]);
         fallback = fallback.or(Some(span));
         let overlap = h_hi.min(t(&w[1])) - h_lo.max(t(&w[0]));
+        if overlap > 1e-6 {
+            hinted.push(span);
+        }
         if overlap > 0.0 && best.is_none_or(|(b, _)| overlap > b) {
             best = Some((overlap, span));
         }
     }
-    best.map(|(_, span)| span).or(fallback)
+    let Some(chosen) = best.map(|(_, span)| span).or(fallback) else {
+        return Vec::new();
+    };
+    let further = hinted
+        .into_iter()
+        .filter(|s| *s != chosen && reached(&s.0, &s.1));
+    std::iter::once(chosen).chain(further).collect()
 }
 
 /// Whether `p`, in the plane of `polygon`, lies inside it and off its edges.
@@ -1409,6 +1483,10 @@ fn find_line_polygon_crossings(polygon: &[Point3], line: &vcad_kernel_geom::Line
 /// a crossing read off the polygon lies on the chord, up to the rim's sag
 /// inside it. The two faces then carry different vertices for one corner, and
 /// whether they meet comes down to how the mesh welder rounds them.
+///
+/// The wall is one of the solid's own or one of the cutter's: a bore and a slot
+/// taken out by one tool leave the bore's rim in the face before its wall
+/// exists in the solid.
 fn crossing_on_rim_circle(
     brep: &BRepSolid,
     polygon: &[Point3],
@@ -1425,30 +1503,49 @@ fn crossing_on_rim_circle(
     }
     let (a, b) = (polygon[edge], polygon[(edge + 1) % polygon.len()]);
     let half = (b - a).norm() / 2.0;
-    let mut owners: vcad_kernel_math::hash::HashMap<usize, (bool, bool)> = Default::default();
-    for (_, face) in &brep.topology.faces {
-        let surface = &brep.geometry.surfaces[face.surface_index];
-        let Some(cyl) = surface
-            .as_any()
-            .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
-        else {
-            continue;
-        };
+    let dir = line.direction.normalize();
+    let is_rim_chord = |cyl: &vcad_kernel_geom::CylinderSurface| {
         let axis = *cyl.axis.as_ref();
         let radius = cyl.radius.abs();
         let radial = |p: &Point3| {
             let d = *p - cyl.center;
             (d - axis * d.dot(axis)).norm()
         };
-        if radius <= half
-            || (b - a).dot(axis).abs() > ON_SURFACE
-            || line.direction.normalize().dot(axis).abs() > 1e-9
-            || radius - (radius * radius - half * half).sqrt() > MAX_RIM_SAG
-            || (radial(&a) - radius).abs() > ON_SURFACE
-            || (radial(&b) - radius).abs() > ON_SURFACE
-        {
-            continue;
+        radius > half
+            && (b - a).dot(axis).abs() <= ON_SURFACE
+            && dir.dot(axis).abs() <= 1e-9
+            && radius - (radius * radius - half * half).sqrt() <= MAX_RIM_SAG
+            && (radial(&a) - radius).abs() <= ON_SURFACE
+            && (radial(&b) - radius).abs() <= ON_SURFACE
+    };
+    // Line against circle, measured from the crossing.
+    let on_circle = |cyl: &vcad_kernel_geom::CylinderSurface| {
+        let axis = *cyl.axis.as_ref();
+        let d = crossing - cyl.center;
+        let flat = d - axis * d.dot(axis);
+        let along = flat.dot(dir);
+        let disc = along * along - (flat.norm_squared() - cyl.radius * cyl.radius);
+        if disc < 0.0 {
+            return None;
         }
+        let root = disc.sqrt();
+        let t = if (-along + root).abs() < (-along - root).abs() {
+            -along + root
+        } else {
+            -along - root
+        };
+        Some(snap_point(crossing + dir * t))
+    };
+    let mut owners: vcad_kernel_math::hash::HashMap<usize, (bool, bool)> = Default::default();
+    for (_, face) in &brep.topology.faces {
+        let surface = &brep.geometry.surfaces[face.surface_index];
+        let Some(cyl) = surface
+            .as_any()
+            .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
+            .filter(|cyl| is_rim_chord(cyl))
+        else {
+            continue;
+        };
         let owner = owners.entry(face.surface_index).or_default();
         for lp in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
             for he in brep.topology.loop_half_edges(lp) {
@@ -1460,24 +1557,22 @@ fn crossing_on_rim_circle(
         if *owner != (true, true) {
             continue;
         }
-        // Line against circle, measured from the crossing.
-        let dir = line.direction.normalize();
-        let d = crossing - cyl.center;
-        let flat = d - axis * d.dot(axis);
-        let along = flat.dot(dir);
-        let disc = along * along - (flat.norm_squared() - radius * radius);
-        if disc < 0.0 {
-            continue;
+        if let Some(p) = on_circle(cyl) {
+            return p;
         }
-        let root = disc.sqrt();
-        let t = if (-along + root).abs() < (-along - root).abs() {
-            -along + root
-        } else {
-            -along - root
-        };
-        return snap_point(crossing + dir * t);
     }
-    crossing
+    CUTTER_WALLS.with(|walls| {
+        walls
+            .borrow()
+            .iter()
+            .filter(|w| {
+                let t = (crossing - w.cylinder.center).dot(*w.cylinder.axis.as_ref());
+                (w.along.0 - ON_SURFACE..=w.along.1 + ON_SURFACE).contains(&t)
+                    && is_rim_chord(&w.cylinder)
+            })
+            .find_map(|w| on_circle(&w.cylinder))
+            .unwrap_or(crossing)
+    })
 }
 
 /// Split a planar face along a polyline that starts and ends on `rim`, its
@@ -4252,24 +4347,31 @@ pub fn split_planar_face(
                 .collect();
 
             if crossings.len() >= 2 {
-                // Cut the span the recorded trimmed segment sits on (see the
+                // Cut the spans the recorded trimmed segment sits on (see the
                 // helper: a notched face has several, with gaps between).
-                let Some((actual_entry, actual_exit)) =
-                    select_crossing_span(&loop_verts, &crossings, entry, exit)
-                else {
-                    return SplitResult {
-                        sub_faces: vec![face_id],
+                let spans = select_crossing_spans(&loop_verts, &crossings, entry, exit, |a, b| {
+                    cutter_reaches(line, a, b)
+                });
+                let mut sub_faces = vec![face_id];
+                for (from, to) in spans {
+                    // A grazing line (both crossings at one vertex) is a
+                    // zero-length cut: "splitting" would emit a copy of the
+                    // face plus a degenerate sliver.
+                    if (to - from).norm() < 1e-6 {
+                        continue;
+                    }
+                    let mid = from + 0.5 * (to - from);
+                    let holds = |f: &FaceId| {
+                        let outline = loop_points(brep, brep.topology.faces[*f].outer_loop);
+                        coplanar_point_inside(&outline, &mid)
                     };
-                };
-                // A grazing line (both crossings at one vertex) is a
-                // zero-length cut: "splitting" would emit a copy of the
-                // face plus a degenerate sliver.
-                if (actual_exit - actual_entry).norm() < 1e-6 {
-                    return SplitResult {
-                        sub_faces: vec![face_id],
+                    let Some(at) = sub_faces.iter().position(holds) else {
+                        continue;
                     };
+                    let face = sub_faces.swap_remove(at);
+                    sub_faces.extend(split_face_by_curve(brep, face, curve, &from, &to).sub_faces);
                 }
-                split_face_by_curve(brep, face_id, curve, &actual_entry, &actual_exit)
+                SplitResult { sub_faces }
             } else {
                 // Line doesn't cross the polygon boundary at two points
                 SplitResult {

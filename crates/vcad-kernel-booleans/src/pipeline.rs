@@ -1384,6 +1384,7 @@ fn apply_splits_to_solid(
     let mut ordered: Vec<(FaceId, FaceSplits)> = splits.into_iter().collect();
     ordered.sort_by_key(|(fid, _)| *fid);
     split::hole_chords_cutting_a(solid_name == "A", coplanar_surfaces(solid, other));
+    split::set_cutter_walls(Some(other));
     for (face_id, split_list) in ordered {
         let mut current_faces = vec![face_id];
         let split_list = if solid.topology.faces.contains_key(face_id)
@@ -1839,6 +1840,7 @@ fn apply_splits_to_solid(
             }
         }
     }
+    split::set_cutter_walls(None);
 }
 
 /// Union collinear generator cuts recorded on one cylindrical face.

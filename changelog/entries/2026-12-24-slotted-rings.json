@@ -1,0 +1,13 @@
+{
+  "id": "2026-12-24-slotted-rings",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Slots cut into a ring's bore",
+  "summary": "A slot from the outside into the bore of a ring could give a wrong volume, a surface across the opening, or a refused STL or STEP. Both sides of the slot are now cut exactly.",
+  "features": [
+    "booleans",
+    "stl",
+    "step"
+  ]
+}
