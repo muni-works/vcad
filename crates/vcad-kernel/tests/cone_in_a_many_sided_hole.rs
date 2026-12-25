@@ -142,3 +142,40 @@ fn a_countersink_that_leans() {
     }
     assert!(start.elapsed() < LIMIT, "took {:?}", start.elapsed());
 }
+
+/// A countersink sunk below the top starts on the hole's own circle: each side
+/// of the hole leaves a flat sliver under it, and some of the slivers' corners
+/// fall together. The edge between two of those must not come out as a whole
+/// circle: its file has every edge twice and still can't be read.
+#[test]
+fn a_sunk_countersink_writes_a_readable_file() {
+    use vcad_kernel::vcad_kernel_step::closed_shell_edge_use;
+    /// How far a drawing with five decimals has the cone beside the hole.
+    const OFF: f64 = 3e-6;
+    let round = |v: f64| (v * 1e5).round() / 1e5;
+    for sides in [24, 32, 48, 64] {
+        for (x, y) in [(0.0, 0.0), (12.37366, 14.74636)] {
+            let corners: Vec<[f64; 2]> = (0..sides)
+                .map(|i| TAU * (f64::from(i) + 0.5) / f64::from(sides))
+                .map(|a| {
+                    [
+                        round(x + OFF + SMALL * a.cos()),
+                        round(y - OFF + SMALL * a.sin()),
+                    ]
+                })
+                .collect();
+            let cone = Solid::cone(SMALL, WIDE, TALL, 0).translate(x, y, 4.05);
+            let part = Solid::cube(10.0, 10.0, T)
+                .translate(x - 5.0, y - 5.0, 0.0)
+                .difference(&prism(&corners, -1.0, T + 2.0).union(&cone));
+            let what = format!("{sides} sides at {x}");
+            let file = part.to_step_buffer().unwrap();
+            let report = closed_shell_edge_use(&file).unwrap();
+            assert!(report.is_watertight(), "{what}: {:?}", report.histogram());
+            let crossed = report.crossed_shells().next();
+            assert_eq!(crossed.map(|s| s.crossed_corners.len()), None, "{what}");
+            let back = Solid::from_step_buffer(&file).unwrap();
+            right(&what, &back, part.volume(), 0.1);
+        }
+    }
+}

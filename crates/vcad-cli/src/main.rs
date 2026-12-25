@@ -3628,6 +3628,23 @@ fn write_step_checked(
             &vcad_eval::closed::open_step_parts(&buffer).map_err(anyhow::Error::msg)?,
         )?;
     }
+    // An outline that runs into itself can have all its edges used twice and
+    // still leave a face no reader can fill.
+    let crossed: Vec<String> = edge_use
+        .crossed_shells()
+        .map(|s| {
+            let name = s.solid_name.as_deref().unwrap_or("<unnamed>");
+            let [x, y, z] = s.crossed_corners[0];
+            let n = s.crossed_corners.len();
+            format!("'{name}': {n} time(s), first at ({x:.3}, {y:.3}, {z:.3})")
+        })
+        .collect();
+    if rules.strict_brep && !crossed.is_empty() {
+        anyhow::bail!(
+            "--strict-brep: the outline of a face runs into itself: {}",
+            crossed.join("; ")
+        );
+    }
 
     std::fs::write(output, buffer)?;
     // Count what was actually serialized rather than what was evaluated, so

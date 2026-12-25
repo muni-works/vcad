@@ -5284,6 +5284,21 @@ fn tessellate_ruled_two_chain(
     // Exactly one flip → two runs (the loop closure provides the second
     // flip implicitly). Also require the loop to start at a run boundary
     // modulo zero-steps — if not, rotate the loop so it does.
+    // A loop that starts inside a run shows that run at both ends.
+    if let [first, _] = flips[..] {
+        let closing = (uvs[0].0 - uvs[l - 1].0 + PI).rem_euclid(2.0 * PI) - PI;
+        if first > 0 && closing * f64::from(run_dir) >= 0.0 {
+            let mut turned = verts.to_vec();
+            turned.rotate_left(first);
+            return tessellate_ruled_two_chain(
+                cyl,
+                &turned,
+                reversed,
+                target_segments,
+                height_rows,
+            );
+        }
+    }
     if flips.len() != 1 || run_dir == 0 {
         return None;
     }
@@ -5433,7 +5448,13 @@ fn tessellate_ruled_two_chain(
         // blend against its planar neighbors. Unpaired rails must be near
         // render density or verbatim rendering loses real volume (sparse
         // arc-extrusion walls keep the refining grid path).
-        let allowed = if paired {
+        //
+        // Where the grid path would add no columns between the rails' own,
+        // it draws the arcs no finer, and gives each rail the other's
+        // points, which no neighbour has: two rims a hair apart, their
+        // corners a hair out of line, opened that way.
+        let grid_adds_none = span / (grid.len() - 1) as f64 <= 2.0 * target_step && grid.len() > 2;
+        let allowed = if paired || grid_adds_none {
             sag_step.max(target_step) * 3.0
         } else {
             sag_step.max(target_step) * 1.05
@@ -10925,6 +10946,49 @@ mod tests {
 
         let (out, inward) = strip_areas(&strip_mesh(FoldedStrips::Unfold, true));
         assert!(out < 1e-6 && inward > 1.0, "reversed: {out} {inward}");
+    }
+
+    /// A ring 0.1 wide on a round of radius 22, its short sides a little out
+    /// of line with the axis, each rim with its own points. Started at each
+    /// corner, and mirrored.
+    #[test]
+    fn a_narrow_ring_uses_only_its_rims_points() {
+        let cyl = vcad_kernel_geom::CylinderSurface::new(22.0);
+        let at = |deg: f64, z: f64| {
+            let u = deg.to_radians();
+            Point3::new(22.0 * u.cos(), 22.0 * u.sin(), z)
+        };
+        let rim = |from: f64, to: f64, z: f64| {
+            (0..=9).map(move |k| (from + (to - from) * k as f64 / 9.0, z))
+        };
+        let outline: Vec<(f64, f64)> = rim(50.01, 78.65, 0.0)
+            .chain(rim(78.94, 50.04, 0.1))
+            .collect();
+        let params = TessellationParams::default();
+        let segments = params.circle_segments_for_radius(22.0);
+        for mirror in [1.0, -1.0] {
+            for start in 0..outline.len() {
+                let mut verts: Vec<Point3> =
+                    outline.iter().map(|&(u, z)| at(mirror * u, z)).collect();
+                verts.rotate_left(start);
+                let mesh = tessellate_ruled_two_chain(&cyl, &verts, mirror < 0.0, segments, 1)
+                    .unwrap_or_else(|| panic!("start {start}, mirror {mirror}: left to the grid"));
+                assert_eq!(mesh.vertices.len(), verts.len() * 3);
+                assert_eq!(mesh.indices.len() / 3, verts.len() - 2);
+                let (out, inward) = strip_areas(&mesh);
+                let want = 0.1 * 22.0 * 28.77f64.to_radians();
+                let (area, folded) = if mirror > 0.0 {
+                    (out, inward)
+                } else {
+                    (inward, out)
+                };
+                assert!(
+                    (area - want).abs() < 0.01,
+                    "start {start}: {area} mm², not {want}"
+                );
+                assert!(folded < 1e-6, "start {start}: {folded} mm² folded over");
+            }
+        }
     }
 
     /// Both ways of cutting this strip up cover it; one of them bridges the

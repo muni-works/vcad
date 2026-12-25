@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use vcad_kernel_math::hash::HashMap;
+use vcad_kernel_math::{Point3, Vec3};
 
 use stepperoni::{StepFile, StepValue};
 
@@ -25,6 +26,11 @@ pub struct ShellEdgeUse {
     /// Both ends, in file units, of each edge not used exactly twice, in
     /// entity-id order.
     pub open_edges: Vec<([f64; 3], [f64; 3])>,
+    /// Corners, in file units, where a face's outline runs into itself: an
+    /// arc that passes through another corner of its loop, or an edge with no
+    /// length. Every edge may still have its two uses, but no reader can fill
+    /// such a face.
+    pub crossed_corners: Vec<[f64; 3]>,
 }
 
 impl ShellEdgeUse {
@@ -90,6 +96,11 @@ impl EdgeUseReport {
         self.bad_edges() == 0
     }
 
+    /// The shells with a face whose outline runs into itself.
+    pub fn crossed_shells(&self) -> impl Iterator<Item = &ShellEdgeUse> {
+        self.shells.iter().filter(|s| !s.crossed_corners.is_empty())
+    }
+
     /// The shells that are not watertight.
     pub fn open_shells(&self) -> impl Iterator<Item = &ShellEdgeUse> {
         self.shells.iter().filter(|s| s.bad_edges() > 0)
@@ -140,6 +151,7 @@ fn edge_use_of(file: &StepFile) -> EdgeUseReport {
     for shell_id in shell_ids {
         let shell = &file.entities[&shell_id];
         let mut uses: HashMap<u64, usize> = HashMap::default();
+        let mut crossed_corners = Vec::new();
         for face_id in refs(shell.args.get(1)) {
             let Some(face) = file.get(face_id) else {
                 continue;
@@ -152,14 +164,17 @@ fn edge_use_of(file: &StepFile) -> EdgeUseReport {
                     let Some(edge_loop) = typed(loop_id, "EDGE_LOOP") else {
                         continue; // VERTEX_LOOP / POLY_LOOP carry no edges
                     };
+                    let mut edges = Vec::new();
                     for oe_id in refs(edge_loop.args.get(1)) {
                         let Some(oe) = typed(oe_id, "ORIENTED_EDGE") else {
                             continue;
                         };
                         for edge_id in refs(oe.args.get(3)) {
                             *uses.entry(edge_id).or_default() += 1;
+                            edges.push(edge_id);
                         }
                     }
+                    crossed_corners.extend(crossed_in_loop(file, &edges));
                 }
             }
         }
@@ -180,9 +195,117 @@ fn edge_use_of(file: &StepFile) -> EdgeUseReport {
                 .into_iter()
                 .map(|id| (edge_end(file, id, 1), edge_end(file, id, 2)))
                 .collect(),
+            crossed_corners,
         });
     }
     report
+}
+
+/// The corners of one loop that an arc of it passes through, and those an edge
+/// without length sits on.
+fn crossed_in_loop(file: &StepFile, edges: &[u64]) -> Vec<[f64; 3]> {
+    let ends: Vec<[Point3; 2]> = edges
+        .iter()
+        .map(|&id| [1, 2].map(|end| Point3::from(Vec3::from(edge_end(file, id, end)))))
+        .collect();
+    let mut crossed = Vec::new();
+    for (&id, [from, to]) in edges.iter().zip(&ends) {
+        let kind = refs(file.get(id).and_then(|e| e.args.get(3)))
+            .first()
+            .and_then(|&curve| file.get(curve))
+            .map(|curve| curve.type_name.as_str());
+        let near = |a: &Point3, b: &Point3| (*a - *b).norm() < SAME_CORNER;
+        match kind {
+            Some("LINE") if near(from, to) => crossed.push([from.x, from.y, from.z]),
+            Some("CIRCLE") => {
+                let Some(arc) = Arc::of(file, id, from, to) else {
+                    continue;
+                };
+                let corners = ends
+                    .iter()
+                    .map(|[a, _]| a)
+                    .chain(ends.iter().map(|[_, b]| b));
+                let hit = corners
+                    .filter(|p| !near(p, from) && !near(p, to))
+                    .find(|p| arc.passes(p));
+                crossed.extend(hit.map(|p| [p.x, p.y, p.z]));
+            }
+            _ => {}
+        }
+    }
+    crossed
+}
+
+/// Two corners this close, in file units, are one.
+const SAME_CORNER: f64 = 1e-6;
+
+/// The part of a circle that an edge runs along, counter-clockwise from its
+/// `start`.
+struct Arc {
+    center: Point3,
+    axis: Vec3,
+    radius: f64,
+    start: Vec3,
+    turn: f64,
+}
+
+impl Arc {
+    fn of(file: &StepFile, edge: u64, from: &Point3, to: &Point3) -> Option<Self> {
+        let edge = file.get(edge)?;
+        let circle = file.get(*refs(edge.args.get(3)).first()?)?;
+        let radius = number(circle.args.get(2)?)?;
+        let placed = file.get(*refs(circle.args.get(1)).first()?)?;
+        let along = |n: usize| triple(file, *refs(placed.args.get(n)).first()?);
+        let center = Point3::from(Vec3::from(along(1)?));
+        let axis = along(2).map_or(Vec3::z(), Vec3::from).normalize();
+        let forward = !matches!(edge.args.get(4), Some(StepValue::Enum(e)) if e == "F");
+        let (first, last) = if forward { (from, to) } else { (to, from) };
+        let mut arc = Self {
+            center,
+            axis,
+            radius,
+            start: *first - center,
+            turn: std::f64::consts::TAU,
+        };
+        if (*first - *last).norm() >= SAME_CORNER {
+            arc.turn = arc.angle(last);
+        }
+        Some(arc)
+    }
+
+    fn angle(&self, p: &Point3) -> f64 {
+        let d = *p - self.center;
+        self.axis
+            .cross(self.start)
+            .dot(d)
+            .atan2(self.start.dot(d))
+            .rem_euclid(std::f64::consts::TAU)
+    }
+
+    fn passes(&self, p: &Point3) -> bool {
+        let d = *p - self.center;
+        let up = d.dot(self.axis);
+        up.abs() < SAME_CORNER
+            && ((d - self.axis * up).norm() - self.radius).abs() < SAME_CORNER
+            && self.angle(p) < self.turn
+    }
+}
+
+fn number(v: &StepValue) -> Option<f64> {
+    match v {
+        StepValue::Real(r) => Some(*r),
+        StepValue::Integer(i) => Some(*i as f64),
+        _ => None,
+    }
+}
+
+/// The three numbers of a `CARTESIAN_POINT` or a `DIRECTION`.
+fn triple(file: &StepFile, id: u64) -> Option<[f64; 3]> {
+    let StepValue::List(xyz) = file.get(id)?.args.get(1)? else {
+        return None;
+    };
+    let v: Vec<f64> = xyz.iter().filter_map(number).collect();
+    v.try_into().ok()
 }
 
 /// The point at one end (argument 1 or 2) of an `EDGE_CURVE`; the origin if
@@ -191,16 +314,7 @@ fn edge_end(file: &StepFile, edge: u64, end: usize) -> [f64; 3] {
     let arg = |id: u64, n: usize| file.get(id).and_then(|e| e.args.get(n));
     let point = || {
         let vertex = *refs(arg(edge, end)).first()?;
-        let StepValue::List(xyz) = arg(*refs(arg(vertex, 1)).first()?, 1)? else {
-            return None;
-        };
-        let number = |v: &StepValue| match v {
-            StepValue::Real(r) => Some(*r),
-            StepValue::Integer(i) => Some(*i as f64),
-            _ => None,
-        };
-        let v: Vec<f64> = xyz.iter().filter_map(number).collect();
-        <[f64; 3]>::try_from(v).ok()
+        triple(file, *refs(arg(vertex, 1)).first()?)
     };
     point().unwrap_or_default()
 }
@@ -246,5 +360,74 @@ mod tests {
             let len: f64 = (0..3).map(|k| (a[k] - b[k]).abs()).sum();
             assert!((len - 10.0).abs() < 1e-9, "{a:?} {b:?}");
         }
+    }
+
+    #[test]
+    fn whole_circles_in_halves_run_into_nothing() {
+        let disc = vcad_kernel_primitives::make_cylinder(5.0, 2.0, 32);
+        let buf = crate::write_step_to_buffer(&disc).unwrap();
+        let report = closed_shell_edge_use(&buf).unwrap();
+        assert!(report.is_watertight());
+        assert_eq!(report.crossed_shells().count(), 0);
+    }
+
+    /// The corners run into in a flat face with these edges: both ends, and
+    /// for an arc of the circle of radius 5 its sense.
+    fn crossed(edges: &[([f64; 2], [f64; 2], Option<bool>)]) -> Vec<[f64; 3]> {
+        let mut text = String::from(
+            "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+             #1 = CARTESIAN_POINT('', (0., 0., 0.));\n\
+             #2 = DIRECTION('', (0., 0., 1.));\n\
+             #3 = DIRECTION('', (1., 0., 0.));\n\
+             #4 = AXIS2_PLACEMENT_3D('', #1, #2, #3);\n\
+             #5 = CIRCLE('', #4, 5.);\n\
+             #6 = LINE('', #1, #3);\n",
+        );
+        let mut uses = Vec::new();
+        for (i, (from, to, arc)) in edges.iter().enumerate() {
+            let id = 10 * (i + 1);
+            for (k, [x, y]) in [(0, from), (2, to)] {
+                text += &format!("#{} = CARTESIAN_POINT('', ({x:?}, {y:?}, 0.));\n", id + k);
+                text += &format!("#{} = VERTEX_POINT('', #{});\n", id + k + 1, id + k);
+            }
+            let curve = if arc.is_some() { 5 } else { 6 };
+            let sense = if *arc == Some(false) { "F" } else { "T" };
+            let (a, b, edge) = (id + 1, id + 3, id + 4);
+            text += &format!("#{edge} = EDGE_CURVE('', #{a}, #{b}, #{curve}, .{sense}.);\n");
+            text += &format!("#{} = ORIENTED_EDGE('', *, *, #{edge}, .T.);\n", id + 5);
+            uses.push(format!("#{}", id + 5));
+        }
+        text += &format!("#900 = EDGE_LOOP('', ({}));\n", uses.join(", "));
+        text += "#901 = FACE_OUTER_BOUND('', #900, .T.);\n\
+                 #902 = PLANE('', #4);\n\
+                 #903 = ADVANCED_FACE('', (#901), #902, .T.);\n\
+                 #904 = CLOSED_SHELL('', (#903));\nENDSEC;\nEND-ISO-10303-21;\n";
+        let report = closed_shell_edge_use(text.as_bytes()).unwrap();
+        report.shells[0].crossed_corners.clone()
+    }
+
+    #[test]
+    fn an_outline_that_runs_into_itself_is_reported() {
+        let (right, top, left, low) = ([5.0, 0.0], [0.0, 5.0], [-5.0, 0.0], [0.0, -5.0]);
+        let (line, ccw, cw) = (None, Some(true), Some(false));
+        // A half disc over the top, and one whose third corner is the point
+        // the arc doesn't reach.
+        assert!(crossed(&[(right, left, ccw), (left, right, line)]).is_empty());
+        let clear = [(right, left, ccw), (left, low, line), (low, right, line)];
+        assert!(crossed(&clear).is_empty());
+        // The same corners with the arc the other way round, and the third
+        // one moved onto the arc.
+        let under = [(right, left, cw), (left, low, line), (low, right, line)];
+        assert_eq!(crossed(&under), [[0.0, -5.0, 0.0]]);
+        let over = [(right, left, ccw), (left, top, line), (top, right, line)];
+        assert_eq!(crossed(&over), [[0.0, 5.0, 0.0]]);
+        // Two arcs end to end meet only at their ends.
+        let halves = [(right, left, ccw), (left, right, ccw)];
+        assert!(crossed(&halves).is_empty());
+        // A whole circle that starts at a corner of the outline.
+        let whole = [(right, right, ccw), (right, top, line), (top, right, line)];
+        assert_eq!(crossed(&whole), [[0.0, 5.0, 0.0]]);
+        let still = [(right, right, line), (right, top, line), (top, right, line)];
+        assert_eq!(crossed(&still), [[5.0, 0.0, 0.0]]);
     }
 }

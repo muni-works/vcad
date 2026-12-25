@@ -42,8 +42,8 @@
 //! orientation = !orientation    // flips once → correct direction
 //! ```
 
-use vcad_kernel_geom::GeometryStore;
-use vcad_kernel_math::Point3;
+use vcad_kernel_geom::{ConeSurface, CylinderSurface, GeometryStore};
+use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_topo::{FaceId, LoopId, Orientation, ShellType, Topology};
 
@@ -118,7 +118,26 @@ pub fn sew_faces(
         .filter(|(_, face)| is_flat(face))
         .map(|(id, _)| id)
         .collect();
-    repair::drop_shrunk_edges(&mut topo, |face| flat.binary_search(&face).is_ok());
+    let round: Vec<(FaceId, Point3, Vec3)> = topo
+        .faces
+        .iter()
+        .filter_map(|(id, face)| {
+            let surface = geom.surfaces[face.surface_index].as_any();
+            if let Some(c) = surface.downcast_ref::<CylinderSurface>() {
+                return Some((id, c.center, *c.axis.as_ref()));
+            }
+            let c = surface.downcast_ref::<ConeSurface>()?;
+            Some((id, c.apex, *c.axis.as_ref()))
+        })
+        .collect();
+    repair::drop_shrunk_edges(
+        &mut topo,
+        |face| flat.binary_search(&face).is_ok(),
+        |face| {
+            let at = round.binary_search_by_key(&face, |r| r.0).ok()?;
+            Some((round[at].1, round[at].2))
+        },
+    );
 
     settle_corners(&mut topo, &geom);
 
@@ -151,8 +170,7 @@ pub fn sew_faces(
 /// chord. Left there, the wall's edge leans, and the next cut across it finds
 /// two corners where there is one.
 fn settle_corners(topo: &mut Topology, geom: &GeometryStore) {
-    use vcad_kernel_geom::{CylinderSurface, Plane};
-    use vcad_kernel_math::Vec3;
+    use vcad_kernel_geom::Plane;
     use vcad_kernel_topo::VertexId;
     /// Farther off than rounding, no farther than the rise of a chord.
     const OFF: std::ops::Range<f64> = 1e-5..2e-3;

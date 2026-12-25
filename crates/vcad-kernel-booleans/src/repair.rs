@@ -8,7 +8,7 @@
 
 use vcad_kernel_math::hash::HashMap;
 
-use vcad_kernel_math::Point3;
+use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_topo::{FaceId, HalfEdgeId, LoopId, Topology};
 
 /// Repair common topology issues in-place.
@@ -517,20 +517,48 @@ pub(crate) fn drop_vanished_holes(topo: &mut Topology, polygons: &[(FaceId, Loop
     }
 }
 
-/// Take edges from a corner to itself out of the outlines of `flat` faces.
+/// Take edges from a corner to itself out of the outlines of faces.
 ///
 /// Corners that become one leave them behind, and two such edges at one corner
-/// even pair up. A round wall's full circles look the same and stay.
-pub(crate) fn drop_shrunk_edges(topo: &mut Topology, flat: impl Fn(FaceId) -> bool) {
+/// even pair up. A round wall's full circles look the same and stay: there the
+/// outline comes along the wall's seam and leaves along it. `flat` says which
+/// faces have no full circles, `axis` gives a point on a round face's axis and
+/// its direction.
+pub(crate) fn drop_shrunk_edges(
+    topo: &mut Topology,
+    flat: impl Fn(FaceId) -> bool,
+    axis: impl Fn(FaceId) -> Option<(Point3, Vec3)>,
+) {
+    /// Corners this near to the seam's line are on it.
+    const ON: f64 = 1e-5;
+    let off_seam = |topo: &Topology, he: HalfEdgeId, face: FaceId| {
+        let Some((from, along)) = axis(face) else {
+            return false;
+        };
+        let out = |he: HalfEdgeId| {
+            let d = topo.vertices[topo.half_edges[he].origin].point - from;
+            d - along * d.dot(along)
+        };
+        let own = out(he);
+        let radius = own.norm();
+        let beside = |other: HalfEdgeId| {
+            let o = out(other);
+            radius > ON && o.norm() > ON && (o * (radius / o.norm()) - own).norm() > ON
+        };
+        let before = topo.half_edges[he].prev;
+        let after = topo.half_edges[he]
+            .next
+            .and_then(|next| topo.half_edges[next].next);
+        before.is_some_and(beside) || after.is_some_and(beside)
+    };
     let shrunk = |topo: &Topology, he: HalfEdgeId| {
         let edge = &topo.half_edges[he];
         edge.next
             .is_some_and(|next| next != he && topo.half_edges[next].origin == edge.origin)
-            && edge
-                .loop_id
-                .and_then(|lp| topo.loops.get(lp))
-                .and_then(|lp| lp.face)
-                .is_some_and(&flat)
+            && edge.loop_id.is_some_and(|lp| {
+                let face = topo.loops.get(lp).and_then(|lp| lp.face);
+                face.is_some_and(|face| flat(face) || off_seam(topo, he, face))
+            })
     };
     let edges: Vec<HalfEdgeId> = topo.half_edges.keys().collect();
     for he in edges {

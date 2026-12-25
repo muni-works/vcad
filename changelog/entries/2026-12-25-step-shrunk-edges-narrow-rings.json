@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-25-step-shrunk-edges-narrow-rings",
+  "version": "0.11.0",
+  "date": "2026-12-25",
+  "category": "fix",
+  "title": "Exact STEP: shrunk edges and narrow round rings",
+  "summary": "An edge shrunk to a point no longer becomes a full circle in STEP, --strict-brep refuses outlines that run into themselves, and narrow round rings import closed.",
+  "features": ["step", "export", "import", "booleans", "tessellation"]
+}
