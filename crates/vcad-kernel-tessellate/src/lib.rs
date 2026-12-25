@@ -1279,7 +1279,7 @@ const SLIT_MAX_VERTS: usize = 96;
 /// [`heal_t_junctions`] pairs the survivors — both exact operations. Like
 /// the other repair passes, the whole thing is reverted unless the
 /// defective-edge count strictly drops.
-fn snap_boundary_rails(mesh: &mut TriangleMesh) {
+fn snap_boundary_rails(mesh: &mut TriangleMesh, most_shift: f64) {
     let before = defective_edge_count(mesh);
     if before == 0 {
         return;
@@ -1325,6 +1325,7 @@ fn snap_boundary_rails(mesh: &mut TriangleMesh) {
         }
     }
 
+    let surface = SoundSurface::around(mesh, &boundary_verts.iter().copied().collect());
     let mut moves: Vec<(u32, [f64; 3])> = Vec::new();
     for &v in &boundary_verts {
         let p = pos(v);
@@ -1352,7 +1353,10 @@ fn snap_boundary_rails(mesh: &mut TriangleMesh) {
             let d = d2.sqrt();
             // Only genuinely displaced vertices move — coincident ones are
             // the weld's job, and moving them here would churn.
-            if d > 1e-6 && d <= SLIT_MAX_WIDTH {
+            // A corner is never pulled out of the surface it belongs to: the
+            // far rail of a thin wall is within reach too.
+            let shift = surface.shift(v, [q[0] - p[0], q[1] - p[1], q[2] - p[2]]);
+            if d > 1e-6 && d <= SLIT_MAX_WIDTH && shift <= most_shift {
                 moves.push((v, q));
             }
         }
@@ -2032,7 +2036,7 @@ pub fn prune_redundant_patches(mesh: &mut TriangleMesh) {
 /// patch is local — triangles away from defects are untouched — and the
 /// result is kept only when the defective-edge count strictly drops (kept
 /// outright when it reaches zero).
-fn refill_defective_neighborhoods(mesh: &mut TriangleMesh) {
+fn refill_defective_neighborhoods(mesh: &mut TriangleMesh, most_shift: f64) {
     let before = defective_edge_count(mesh);
     if before == 0 {
         return;
@@ -2107,6 +2111,9 @@ fn refill_defective_neighborhoods(mesh: &mut TriangleMesh) {
         }
         m.face_kinds = kinds;
         fill_closed_boundary_loops(&mut m, 256, Some(2.0), true);
+        if most_shift.is_finite() && !still_covered(&snapshot, &del, &m) {
+            continue;
+        }
         let after = defective_edge_count(&m);
         if after == 0 {
             *mesh = m;
@@ -2648,6 +2655,52 @@ fn align_winding_to_normals(mesh: &mut TriangleMesh) {
         let normal = n(mesh, a) + n(mesh, b) + n(mesh, c);
         if winding.dot(normal) < 0.0 {
             mesh.indices.swap(3 * t + 1, 3 * t + 2);
+        }
+    }
+}
+
+/// Turn the triangles between three corners of a round wall's rim that run
+/// against the ones beside them.
+///
+/// Unrolled, such a triangle is flat, so which way round it comes out is
+/// rounding. It stands across the wall's normals, which say nothing either.
+fn turn_rim_triangles(mesh: &mut TriangleMesh) {
+    if mesh.normals.len() != mesh.vertices.len() {
+        return;
+    }
+    let read = |from: &[f32], i: u32| {
+        let j = i as usize * 3;
+        Vec3::new(from[j] as f64, from[j + 1] as f64, from[j + 2] as f64)
+    };
+    let mut uses: std::collections::HashMap<(u32, u32), i32> = std::collections::HashMap::new();
+    for &[a, b, c] in mesh.indices.as_chunks::<3>().0 {
+        for edge in [(a, b), (b, c), (c, a)] {
+            *uses.entry(edge).or_default() += 1;
+        }
+    }
+    for tri in mesh.indices.as_chunks_mut::<3>().0 {
+        let [a, b, c] = *tri;
+        let edges = [(a, b), (b, c), (c, a)];
+        if edges.iter().all(|e| uses[e] < 2) {
+            continue;
+        }
+        let [p, q, s] = tri.map(|i| read(&mesh.vertices, i));
+        let normal: Vec3 = tri
+            .iter()
+            .fold(Vec3::zeros(), |n, &i| n + read(&mesh.normals, i));
+        let facing = (q - p).cross(s - p);
+        let against = edges.iter().filter(|e| uses[e] > 1).count();
+        let along = edges
+            .iter()
+            .filter(|(i, j)| uses.get(&(*j, *i)).is_some_and(|n| *n > 0))
+            .count();
+        if facing.dot(normal).abs() > 1e-3 * facing.norm() * normal.norm() || along >= against {
+            continue;
+        }
+        tri.swap(1, 2);
+        for (i, j) in edges {
+            *uses.entry((i, j)).or_default() -= 1;
+            *uses.entry((j, i)).or_default() += 1;
         }
     }
 }
@@ -3419,7 +3472,7 @@ fn merge_overlapping_holes(inner_2d: &mut Vec<Vec<(f64, f64)>>, inner_3d: &mut V
                 let dist = ((ci.0 - cj.0).powi(2) + (ci.1 - cj.1).powi(2)).sqrt();
                 // Only merge loops whose centroids are very close — i.e., they
                 // represent split arcs (semicircles) of the same hole.
-                if dist < ri.min(rj) * 0.5 {
+                if dist < ri.min(rj) * 0.5 && !holes_apart(&inner_2d[i], &inner_2d[j]) {
                     merge_pair = Some((i, j));
                     break 'search;
                 }
@@ -3511,6 +3564,37 @@ fn merge_overlapping_holes(inner_2d: &mut Vec<Vec<(f64, f64)>>, inner_3d: &mut V
         inner_2d.remove(j);
         inner_3d.remove(j);
     }
+}
+
+/// Whether two hole loops share no material: neither has a corner in the
+/// other, and their edges stay clear of each other. A C-shaped hole wrapped
+/// around a second one has nearly the same centroid as it, yet both are holes
+/// of their own.
+fn holes_apart(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
+    let inside =
+        |p: &[(f64, f64)], q: &[(f64, f64)]| p.iter().any(|&(x, y)| point_in_polygon_2d(x, y, q));
+    if inside(a, b) || inside(b, a) {
+        return false;
+    }
+    let gap = |p: (f64, f64), s: (f64, f64), e: (f64, f64)| {
+        let (dx, dy) = (e.0 - s.0, e.1 - s.1);
+        let l2 = dx * dx + dy * dy;
+        let t = if l2 > 0.0 {
+            (((p.0 - s.0) * dx + (p.1 - s.1) * dy) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (p.0 - s.0 - t * dx).hypot(p.1 - s.1 - t * dy)
+    };
+    let edges = |p: &[(f64, f64)]| -> Vec<((f64, f64), (f64, f64))> {
+        (0..p.len()).map(|i| (p[i], p[(i + 1) % p.len()])).collect()
+    };
+    let (ea, eb) = (edges(a), edges(b));
+    ea.iter().all(|&(a0, a1)| {
+        eb.iter().all(|&(b0, b1)| {
+            !segments_intersect(a0, a1, b0, b1) && gap(a0, b0, b1) > 1e-3 && gap(b0, a0, a1) > 1e-3
+        })
+    })
 }
 
 fn centroid_2d(pts: &[(f64, f64)]) -> (f64, f64) {
@@ -4987,32 +5071,9 @@ fn tessellate_small_arc_fan(
         return Some(SmallArc::Flat(mesh));
     }
 
-    // Match triangle winding to the (possibly reversed) outward radial.
-    for t in mesh.indices.clone().chunks(3) {
-        let p = |i: u32| {
-            let b = i as usize * 3;
-            Point3::new(
-                mesh.vertices[b] as f64,
-                mesh.vertices[b + 1] as f64,
-                mesh.vertices[b + 2] as f64,
-            )
-        };
-        let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
-        let nrm = (b - a).cross(c - a);
-        if nrm.norm() < 1e-12 {
-            continue;
-        }
-        let mut outward = radial_normal(&centroid);
-        if reversed {
-            outward = -outward;
-        }
-        if nrm.dot(outward) < 0.0 {
-            for tri in mesh.indices.chunks_mut(3) {
-                tri.swap(1, 2);
-            }
-        }
-        break;
-    }
+    // By the area of the whole fan: where it folds over, its first triangle can
+    // be one of those facing the other way.
+    orient_strip_outward(&mut mesh, &radial_normal, reversed);
     Some(SmallArc::Flat(mesh))
 }
 
@@ -5815,7 +5876,10 @@ fn delaunay_flip_core(
     let mut stack: Vec<(u32, u32)> = edges.keys().copied().collect();
     stack.sort_unstable(); // deterministic result regardless of hash order
                            // Bound the work: a near-degenerate configuration must not spin.
-    let mut budget = 50 * tris.len() + 1000;
+                           // Flips can number the square of the triangles: a long narrow band starts
+                           // as two fans, and every rung has to walk its way round. Cut short, it
+                           // kept triangles reaching across the arc, deep inside the wall.
+    let mut budget = 50 * tris.len() + 1000 + tris.len().pow(2).min(4_000_000);
     while let Some(e) = stack.pop() {
         if budget == 0 {
             break;
@@ -7137,9 +7201,29 @@ fn tessellate_conical_face(
         if let Some(mesh) = tessellate_cone_tip(cone, &verts, reversed) {
             return mesh;
         }
+        // Too low for the grid of the trimmed path, whose points would crowd
+        // closer than the mesh repair can tell apart.
+        let height = |p: &Point3| (*p - cone.apex).dot(cone.axis.as_ref());
+        let (low, high) = verts
+            .iter()
+            .map(height)
+            .fold((f64::MAX, f64::MIN), |(l, h), z| (l.min(z), h.max(z)));
+        if face.inner_loops.is_empty() && high - low < MICRO_DEFECT_EDGE {
+            if let Some(mesh) = tessellate_cone_sliver(cone, &verts, PI / 4.0, reversed) {
+                return mesh;
+            }
+        }
     }
     if let Some(mesh) = tessellate_revolved_trimmed(topo, geom, face_id, params, reversed) {
         return mesh;
+    }
+    if let Some(cone) = surface
+        .as_any()
+        .downcast_ref::<vcad_kernel_geom::ConeSurface>()
+    {
+        if let Some(mesh) = tessellate_cone_sliver(cone, &verts, PI / 32.0, reversed) {
+            return mesh;
+        }
     }
 
     // Project vertices onto axis to get v parameter range (distance from apex).
@@ -7286,6 +7370,74 @@ fn tessellate_conical_face(
 
     align_winding_to_normals(&mut mesh);
     mesh
+}
+
+/// Tessellate what is left of a cone between two cuts that nearly meet.
+///
+/// A sliver a few hundredths wide is too small to be inverted into the cone's
+/// parameters, and the grid path below only knows full turns: it painted a
+/// whole ring in its place. Its outline is filled as it stands, with no points
+/// added: between two corners at about the same angle the cone is straight.
+/// `None` where it reaches further than `reach` around from its first corner.
+fn tessellate_cone_sliver(
+    cone: &vcad_kernel_geom::ConeSurface,
+    verts: &[Point3],
+    reach: f64,
+    reversed: bool,
+) -> Option<TriangleMesh> {
+    let axis = *cone.axis.as_ref();
+    let mut outline = verts.to_vec();
+    outline.dedup_by(|a, b| (*a - *b).norm() <= 1e-12);
+    while outline.len() > 1 && (outline[0] - outline[outline.len() - 1]).norm() <= 1e-12 {
+        outline.pop();
+    }
+    if outline.len() < 3 {
+        return None;
+    }
+    let radial = |p: &Point3| {
+        let d = *p - cone.apex;
+        d - axis * d.dot(axis)
+    };
+    let first = radial(&outline[0]);
+    if outline.iter().any(|p| {
+        let r = radial(p);
+        r.norm() < 1e-9 || r.dot(first) < reach.cos() * r.norm() * first.norm()
+    }) {
+        return None;
+    }
+    let normal = |p: &Point3| {
+        let up = (*p - cone.apex).dot(axis).signum();
+        let n = radial(p).normalize() * cone.half_angle.cos() - axis * (up * cone.half_angle.sin());
+        if reversed {
+            -n
+        } else {
+            n
+        }
+    };
+    // Unrolled around the axis, counter-clockwise seen from outside.
+    let across = axis.cross(first);
+    let size = first.norm();
+    let flat: Vec<(f64, f64)> = outline
+        .iter()
+        .map(|p| {
+            let r = radial(p);
+            let angle = r.dot(across).atan2(r.dot(first) * size);
+            (angle * size, (*p - cone.apex).dot(axis))
+        })
+        .collect();
+    let mut tris = triangulate_polygon_2d(&flat, &[])?;
+    reinsert_dropped_boundary(&mut tris, &flat, &[flat.len()]);
+    let mut mesh = TriangleMesh::new();
+    for p in &outline {
+        let n = normal(p);
+        mesh.vertices.extend([p.x, p.y, p.z].map(|x| x as f32));
+        mesh.normals.extend([n.x, n.y, n.z].map(|x| x as f32));
+    }
+    for [a, b, c] in tris {
+        mesh.indices
+            .extend(if reversed { [a, c, b] } else { [a, b, c] });
+    }
+    Some(mesh)
 }
 
 /// Tessellate a conical sector face bounded by two constant-v rim chains
@@ -8465,7 +8617,8 @@ fn tessellate_trimmed_region(
             let along = (v - a).dot(ab) / len;
             along > ON_EDGE
                 && along < len - ON_EDGE
-                && (v - (a + ab * (along / len))).norm() <= ON_EDGE
+                // On a short edge a corner this close still spans a real triangle.
+                && (v - (a + ab * (along / len))).norm() <= ON_EDGE.min(1e-3 * len)
         };
         let mut base = 0u32;
         for l in &final_loops {
@@ -9460,7 +9613,7 @@ fn tessellate_brep_strips(
                 }
             }
             SurfaceKind::Cylinder => {
-                let face_mesh = tessellate_cylindrical_face(
+                let mut face_mesh = tessellate_cylindrical_face(
                     &brep.topology,
                     &brep.geometry,
                     face_id,
@@ -9468,6 +9621,7 @@ fn tessellate_brep_strips(
                     reversed,
                     strips,
                 );
+                turn_rim_triangles(&mut face_mesh);
                 mesh.merge(&face_mesh);
             }
             SurfaceKind::Sphere => {
@@ -9630,15 +9784,375 @@ fn drop_exact_duplicate_triangles(mesh: &mut TriangleMesh) {
     }
 }
 
+/// Remove pairs of triangles that stand on the same three corners and face
+/// opposite ways, where they make an edge overused.
+///
+/// Such a pair encloses nothing, and each of its edges loses one use in each
+/// direction, so nothing opens and no point moves. Left in place, the pair's
+/// rim looks like a flap and [`collapse_short_defective_edges`] would merge
+/// two real corners of the part to get rid of it. Pairs that border on nothing
+/// but each other stay: they are the two sides of a gap or a wall too thin to
+/// tell apart.
+fn drop_back_to_back_triangles(mesh: &mut TriangleMesh) {
+    let mut uses: vcad_kernel_math::hash::HashMap<(u32, u32), u32> =
+        vcad_kernel_math::hash::HashMap::default();
+    let edge = |a: u32, b: u32| (a.min(b), a.max(b));
+    for t in mesh.indices.as_chunks::<3>().0 {
+        for k in 0..3 {
+            *uses.entry(edge(t[k], t[(k + 1) % 3])).or_default() += 1;
+        }
+    }
+    let mut waiting: vcad_kernel_math::hash::HashMap<[u32; 3], Vec<usize>> =
+        vcad_kernel_math::hash::HashMap::default();
+    let ntri = mesh.indices.len() / 3;
+    let mut gone = vec![false; ntri];
+    let mut pairs: Vec<[usize; 2]> = Vec::new();
+    // The uses by triangles without a partner.
+    let mut single = uses.clone();
+    for (i, t) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+        let overused = (0..3).any(|k| uses[&edge(t[k], t[(k + 1) % 3])] > 2);
+        if !overused || t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
+            continue;
+        }
+        let start = (0..3).min_by_key(|&k| t[k]).unwrap_or(0);
+        let (a, b, c) = (t[start], t[(start + 1) % 3], t[(start + 2) % 3]);
+        if let Some(other) = waiting.get_mut(&[a, c, b]).and_then(Vec::pop) {
+            pairs.push([other, i]);
+            for k in 0..3 {
+                *single.entry(edge(t[k], t[(k + 1) % 3])).or_default() -= 2;
+            }
+        } else {
+            waiting.entry([a, b, c]).or_default().push(i);
+        }
+    }
+    for pair in pairs {
+        let t = &mesh.indices.as_chunks::<3>().0[pair[0]];
+        if (0..3).any(|k| single[&edge(t[k], t[(k + 1) % 3])] > 0) {
+            for i in pair {
+                gone[i] = true;
+            }
+        }
+    }
+    if !gone.contains(&true) {
+        return;
+    }
+    let mut at = 0..;
+    let mut keep = |_: &[u32]| at.next().is_some_and(|i: usize| !gone[i]);
+    let indices = mesh
+        .indices
+        .chunks(3)
+        .filter(|t| keep(t))
+        .flatten()
+        .copied();
+    let indices: Vec<u32> = indices.collect();
+    if mesh.face_kinds.len() == ntri {
+        let mut i = 0..;
+        mesh.face_kinds
+            .retain(|_| i.next().is_some_and(|i: usize| !gone[i]));
+    }
+    if mesh.face_ids.len() == ntri {
+        let mut i = 0..;
+        mesh.face_ids
+            .retain(|_| i.next().is_some_and(|i: usize| !gone[i]));
+    }
+    mesh.indices = indices;
+}
+
+/// A mesh with nothing but hairline seams is mended if it has no more torn
+/// edges than this. A result with hundreds of them is stitched that way all
+/// over, and going through it costs more than it closes.
+const MOST_HAIRLINES: usize = 64;
+
+/// Edges shorter than this (mm) are rounding, not shape.
+const HAIR_EDGE: f64 = 2e-3;
+
+/// Put back single missing triangles that have a side shorter than
+/// [`HAIR_EDGE`], or with `narrow` those that are nowhere wider than that.
+///
+/// A face's own triangulation can lose such a triangle, which leaves three open
+/// edges and nothing to see.
+fn fill_hair_triangles(mesh: &mut TriangleMesh, narrow: bool) {
+    use vcad_kernel_math::hash::HashMap;
+    let mut uses: HashMap<(u32, u32), i32> = HashMap::default();
+    for t in mesh.indices.as_chunks::<3>().0 {
+        for k in 0..3 {
+            *uses.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
+        }
+    }
+    let mut open: Vec<(u32, u32, usize)> = Vec::new();
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            if uses[&(a, b)] > uses.get(&(b, a)).copied().unwrap_or(0) {
+                open.push((a, b, t));
+            }
+        }
+    }
+    if open.len() < 3 {
+        return;
+    }
+    let ntri = mesh.indices.len() / 3;
+    let tagged = mesh.face_kinds.len() == ntri;
+    let ids_tagged = mesh.face_ids.len() == ntri;
+    let next: HashMap<u32, (u32, usize)> = open.iter().map(|&(a, b, t)| (a, (b, t))).collect();
+    let at = |i: u32| {
+        let p = &mesh.vertices[i as usize * 3..][..3];
+        Point3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+    };
+    let mut missing: Vec<([u32; 3], usize)> = Vec::new();
+    for &(a, b, _) in &open {
+        let Some(&(c, beside)) = next.get(&b) else {
+            continue;
+        };
+        let (ab, bc, ca) = (at(b) - at(a), at(c) - at(b), at(a) - at(c));
+        let longest = ab.norm().max(bc.norm()).max(ca.norm());
+        let hair = ab.norm() < HAIR_EDGE || (narrow && ab.cross(ca).norm() < HAIR_EDGE * longest);
+        if !hair {
+            continue;
+        }
+        let closes = c != a && next.get(&c).is_some_and(|&(end, _)| end == a);
+        if closes
+            && !missing
+                .iter()
+                .any(|(t, _)| t.contains(&c) && t.contains(&a))
+        {
+            missing.push(([c, b, a], beside));
+        }
+    }
+    for (t, beside) in missing {
+        mesh.indices.extend(t);
+        if tagged {
+            mesh.face_kinds.push(mesh.face_kinds[beside]);
+        }
+        if ids_tagged {
+            mesh.face_ids.push(mesh.face_ids[beside]);
+        }
+    }
+}
+
+/// Merge the ends of every sound edge shorter than [`HAIR_EDGE`].
+///
+/// Two walls that should meet in one corner can end a fraction of a micron
+/// apart, which leaves strips of triangles that narrow. The mesh is closed, but
+/// the passes that pair triangles by rounded position see the two ends of such
+/// a strip as one point and take its long sides for tears. An edge is merged
+/// only where that keeps the surface a surface: its two triangles are the only
+/// thing its ends have in common.
+fn merge_hair_edges(mesh: &mut TriangleMesh) {
+    use vcad_kernel_math::hash::{HashMap, HashSet};
+    for _ in 0..8 {
+        let at = |i: u32| {
+            let p = &mesh.vertices[i as usize * 3..][..3];
+            Point3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+        };
+        let mut short: Vec<(u32, u32)> = Vec::new();
+        for t in mesh.indices.as_chunks::<3>().0 {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                if a < b && (at(a) - at(b)).norm() < HAIR_EDGE {
+                    short.push((a, b));
+                }
+            }
+        }
+        if short.is_empty() {
+            return;
+        }
+        short.sort_unstable();
+        short.dedup();
+        let ends: HashSet<u32> = short.iter().flat_map(|&(a, b)| [a, b]).collect();
+        // The edges leaving and reaching each end, by the corner at the far side.
+        let mut out: HashMap<u32, Vec<u32>> = HashMap::default();
+        let mut into: HashMap<u32, Vec<u32>> = HashMap::default();
+        for t in mesh.indices.as_chunks::<3>().0 {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                if ends.contains(&a) {
+                    out.entry(a).or_default().push(b);
+                }
+                if ends.contains(&b) {
+                    into.entry(b).or_default().push(a);
+                }
+            }
+        }
+        let mut busy: HashSet<u32> = HashSet::default();
+        let mut merged: HashMap<u32, u32> = HashMap::default();
+        for (a, b) in short {
+            let empty = Vec::new();
+            let near = |v: u32| {
+                let (o, i) = (
+                    out.get(&v).unwrap_or(&empty),
+                    into.get(&v).unwrap_or(&empty),
+                );
+                let set: HashSet<u32> = o.iter().chain(i).copied().collect();
+                // Every edge at a sound corner is used once each way.
+                let sound = set.len() == o.len() && set.len() == i.len();
+                sound.then_some(set)
+            };
+            let (Some(at_a), Some(at_b)) = (near(a), near(b)) else {
+                continue;
+            };
+            let common = at_a.intersection(&at_b).count();
+            if common != 2
+                || busy.contains(&a)
+                || busy.contains(&b)
+                || at_a.iter().chain(&at_b).any(|v| busy.contains(v))
+            {
+                continue;
+            }
+            busy.extend(at_a);
+            busy.extend(at_b);
+            merged.insert(b, a);
+        }
+        if merged.is_empty() {
+            return;
+        }
+        let ntri = mesh.indices.len() / 3;
+        let (tagged, ids_tagged) = (mesh.face_kinds.len() == ntri, mesh.face_ids.len() == ntri);
+        let (mut indices, mut kinds, mut ids) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, t) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+            let t = t.map(|v| merged.get(&v).copied().unwrap_or(v));
+            if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
+                continue;
+            }
+            indices.extend(t);
+            if tagged {
+                kinds.push(mesh.face_kinds[i]);
+            }
+            if ids_tagged {
+                ids.push(mesh.face_ids[i]);
+            }
+        }
+        mesh.indices = indices;
+        if tagged {
+            mesh.face_kinds = kinds;
+        }
+        if ids_tagged {
+            mesh.face_ids = ids;
+        }
+    }
+}
+
+/// How far (mm) the clean-up may take a corner out of the plane of a sound
+/// triangle that ends in it. Beyond this it changes the part, not the mesh.
+const MAX_SURFACE_SHIFT: f64 = 0.01;
+
+/// The triangles around each corner that are wide enough to be surface rather
+/// than a leftover, as unit normals.
+struct SoundSurface(vcad_kernel_math::hash::HashMap<u32, Vec<[f64; 3]>>);
+
+impl SoundSurface {
+    /// Narrower than this (mm), a triangle's plane says nothing.
+    const MIN_WIDTH: f64 = 0.02;
+
+    fn around(mesh: &TriangleMesh, corners: &vcad_kernel_math::hash::HashSet<u32>) -> Self {
+        let at = |i: u32| {
+            let p = &mesh.vertices[i as usize * 3..][..3];
+            Point3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+        };
+        let mut planes: vcad_kernel_math::hash::HashMap<u32, Vec<[f64; 3]>> =
+            vcad_kernel_math::hash::HashMap::default();
+        for t in mesh.indices.as_chunks::<3>().0 {
+            if !t.iter().any(|i| corners.contains(i)) {
+                continue;
+            }
+            let (a, b, c) = (at(t[0]), at(t[1]), at(t[2]));
+            let n = (b - a).cross(c - a);
+            let longest = (b - a).norm().max((c - b).norm()).max((a - c).norm());
+            if n.norm() < Self::MIN_WIDTH * longest || longest == 0.0 {
+                continue;
+            }
+            let n = n / n.norm();
+            for i in t.iter().filter(|i| corners.contains(i)) {
+                planes.entry(*i).or_default().push([n.x, n.y, n.z]);
+            }
+        }
+        Self(planes)
+    }
+
+    /// How far moving `corner` by `d` takes it out of the surface around it.
+    fn shift(&self, corner: u32, d: [f64; 3]) -> f64 {
+        let planes = self.0.get(&corner).map_or(&[][..], Vec::as_slice);
+        planes.iter().fold(0.0, |most, n| {
+            most.max((n[0] * d[0] + n[1] * d[1] + n[2] * d[2]).abs())
+        })
+    }
+}
+
+/// Whether `new` still has surface wherever `old` had it: at the middle of
+/// every sound triangle marked in `taken`, within [`MAX_SURFACE_SHIFT`].
+///
+/// A fin, two such triangles back to back with nothing between them, bounds
+/// nothing and may go.
+fn still_covered(old: &TriangleMesh, taken: &[bool], new: &TriangleMesh) -> bool {
+    let mut gone = TriangleMesh::new();
+    gone.vertices.clone_from(&old.vertices);
+    let marked = old.indices.as_chunks::<3>().0.iter().zip(taken);
+    gone.indices = marked.filter(|x| *x.1).flat_map(|x| *x.0).collect();
+    let Some(before) = clearance::TriBvh::build(&gone) else {
+        return true;
+    };
+    let Some(after) = clearance::TriBvh::build(new) else {
+        return false;
+    };
+    // Unit normal, and whether the triangle is wide enough to have one.
+    let normal = |t: &[[f64; 3]; 3]| {
+        let [a, b, c] = t.map(|p| Point3::new(p[0], p[1], p[2]));
+        let n = (b - a).cross(c - a);
+        let longest = (b - a).norm().max((c - b).norm()).max((a - c).norm());
+        (longest > 0.0 && n.norm() >= SoundSurface::MIN_WIDTH * longest).then(|| n / n.norm())
+    };
+    gone.indices.as_chunks::<3>().0.iter().all(|t| {
+        let t = t.map(|i| {
+            let p = &gone.vertices[i as usize * 3..][..3];
+            [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
+        });
+        let Some(own) = normal(&t) else {
+            return true;
+        };
+        let middle = [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
+        after.any_within(middle, MAX_SURFACE_SHIFT, |_| true)
+            || before.any_within(middle, MAX_SURFACE_SHIFT, |back| {
+                normal(back).is_some_and(|n| own.dot(n) < -0.99)
+            })
+    })
+}
+
+/// The triangles of `old` that `new` doesn't have, by where they lie.
+fn missing_from(old: &TriangleMesh, new: &TriangleMesh) -> Vec<bool> {
+    let keys = |m: &TriangleMesh| -> Vec<[[u32; 3]; 3]> {
+        let at = |i: u32| [0, 1, 2].map(|k| (m.vertices[i as usize * 3 + k] + 0.0).to_bits());
+        let key = |t: &[u32; 3]| {
+            let mut p = t.map(at);
+            p.sort_unstable();
+            p
+        };
+        m.indices.as_chunks::<3>().0.iter().map(key).collect()
+    };
+    let kept: vcad_kernel_math::hash::HashSet<_> = keys(new).into_iter().collect();
+    keys(old).iter().map(|t| !kept.contains(t)).collect()
+}
+
+/// Take out loose inner sheets, unless that leaves more torn edges than before:
+/// then what was taken was not a sheet but part of the skin.
+fn strip_loose_sheets(mesh: &mut TriangleMesh) {
+    let mut stripped = mesh.clone();
+    if mesh_ray::strip_membranes_once(&mut stripped)
+        && defective_edge_count(&stripped) <= defective_edge_count(mesh)
+    {
+        *mesh = stripped;
+    }
+}
+
 /// Collapse micro-scale defective edges by merging their endpoints.
 ///
 /// Partial sliver overlaps at rim seams leave clusters of near-degenerate
 /// triangles whose edges are overused or direction-imbalanced; the
 /// cluster is smaller than the weld lattice is allowed to reach, so no
 /// exact pass can repair it. Merging the endpoints of each short
-/// defective edge degenerates the slivers (dropped) while moving real
-/// surface vertices by at most [`MICRO_DEFECT_EDGE`].
-fn collapse_short_defective_edges(mesh: &mut TriangleMesh) {
+/// defective edge degenerates the slivers (dropped). Of the two ends the one
+/// that can leave its place without bending the surface around it is moved
+/// onto the other; where that is more than `most_shift`, the edge stays.
+fn collapse_short_defective_edges(mesh: &mut TriangleMesh, most_shift: f64) {
     let pos = |m: &TriangleMesh, i: u32| -> [f64; 3] {
         let k = i as usize * 3;
         [
@@ -9674,6 +10188,7 @@ fn collapse_short_defective_edges(mesh: &mut TriangleMesh) {
         }
     };
     for _ in 0..4 {
+        drop_back_to_back_triangles(mesh);
         let mut counts: vcad_kernel_math::hash::HashMap<(u32, u32), (u32, i32)> =
             vcad_kernel_math::hash::HashMap::default();
         for t in mesh.indices.chunks(3) {
@@ -9699,8 +10214,7 @@ fn collapse_short_defective_edges(mesh: &mut TriangleMesh) {
                 }
             }
         }
-        let mut remap: vcad_kernel_math::hash::HashMap<u32, u32> =
-            vcad_kernel_math::hash::HashMap::default();
+        let mut short: Vec<(u32, u32)> = Vec::new();
         for (&(a, b), &(n, net)) in &counts {
             if n == 2 && net == 0 {
                 continue;
@@ -9714,25 +10228,52 @@ fn collapse_short_defective_edges(mesh: &mut TriangleMesh) {
             };
             let (pa, pb) = (pos(mesh, a), pos(mesh, b));
             let len2 = (pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2) + (pa[2] - pb[2]).powi(2);
-            if len2 > bound * bound {
+            if len2 <= bound * bound {
+                short.push((a, b));
+            }
+        }
+        let length2 = |&(a, b): &(u32, u32)| -> f64 {
+            let (pa, pb) = (pos(mesh, a), pos(mesh, b));
+            (0..3).map(|k| (pa[k] - pb[k]).powi(2)).sum()
+        };
+        short.sort_unstable_by(|x, y| length2(x).total_cmp(&length2(y)).then(x.cmp(y)));
+        let surface =
+            SoundSurface::around(mesh, &short.iter().flat_map(|&(a, b)| [a, b]).collect());
+        // Which corner each merged one ends up in, and who has been moved there.
+        let mut remap: vcad_kernel_math::hash::HashMap<u32, u32> =
+            vcad_kernel_math::hash::HashMap::default();
+        let mut moved: vcad_kernel_math::hash::HashMap<u32, Vec<u32>> =
+            vcad_kernel_math::hash::HashMap::default();
+        for (a, b) in short {
+            let end = |i: u32| remap.get(&i).copied().unwrap_or(i);
+            let (a, b) = (end(a).min(end(b)), end(a).max(end(b)));
+            if a == b {
                 continue;
             }
-            let (keep, drop) = (a.min(b), a.max(b));
-            let entry = remap.entry(drop).or_insert(keep);
-            *entry = (*entry).min(keep);
+            let cost = |to: u32, from: u32| {
+                let q = pos(mesh, to);
+                let others = moved.get(&from).map_or(&[][..], Vec::as_slice);
+                others.iter().chain([&from]).fold(0.0_f64, |most, &i| {
+                    let p = pos(mesh, i);
+                    most.max(surface.shift(i, [q[0] - p[0], q[1] - p[1], q[2] - p[2]]))
+                })
+            };
+            let (onto_a, onto_b) = (cost(a, b), cost(b, a));
+            if onto_a.min(onto_b) > most_shift {
+                continue;
+            }
+            let (keep, drop) = if onto_b < onto_a { (b, a) } else { (a, b) };
+            let mut taken = moved.remove(&drop).unwrap_or_default();
+            taken.push(drop);
+            for &i in &taken {
+                remap.insert(i, keep);
+            }
+            moved.entry(keep).or_default().extend(taken);
         }
         if remap.is_empty() {
             return;
         }
-        let resolve = |mut i: u32| {
-            while let Some(&j) = remap.get(&i) {
-                if j >= i {
-                    break;
-                }
-                i = j;
-            }
-            i
-        };
+        let resolve = |i: u32| remap.get(&i).copied().unwrap_or(i);
         let ntri = mesh.indices.len() / 3;
         let tagged = mesh.face_kinds.len() == ntri;
         let mut indices = Vec::with_capacity(mesh.indices.len());
@@ -9945,9 +10486,53 @@ fn collapse_zero_area_triangles(mesh: &mut TriangleMesh) {
 /// fails to strictly reduce the defective-edge count, so the result is
 /// never worse than the input.
 pub fn repair_watertightness(mesh: &mut TriangleMesh) {
-    if !worth_repairing(mesh) {
+    fill_hair_triangles(mesh, false);
+    mend(mesh);
+    // What is left may be another such hair. Those with long sides wait until
+    // here: beside other tears they are part of a slit the passes close whole.
+    fill_hair_triangles(mesh, true);
+}
+
+/// [`repair_watertightness`] but for single hairs.
+fn mend(mesh: &mut TriangleMesh) {
+    let structural = worth_repairing(mesh);
+    if !structural && !(1..=MOST_HAIRLINES).contains(&defective_edge_count(mesh)) {
         return;
     }
+    let torn = mesh.clone();
+    repair_defects(mesh, MAX_SURFACE_SHIFT);
+    let left = defective_edge_count(mesh);
+    if left == 0 {
+        return;
+    }
+    // Corners a hair apart are merged only where the passes fail without it:
+    // it moves points, if only by that much.
+    let mut merged = torn.clone();
+    merge_hair_edges(&mut merged);
+    repair_defects(&mut merged, MAX_SURFACE_SHIFT);
+    let merged_left = defective_edge_count(&merged);
+    if merged_left < left {
+        *mesh = merged;
+    }
+    if left.min(merged_left) == 0 || !structural {
+        return;
+    }
+    // Last, the same passes with a free hand, for what they get closed that
+    // way with every face still in its place.
+    for start in [mesh.clone(), torn] {
+        let mut free = start.clone();
+        repair_defects(&mut free, f64::INFINITY);
+        if defective_edge_count(&free) < left.min(merged_left)
+            && still_covered(&start, &missing_from(&start, &free), &free)
+        {
+            *mesh = free;
+            return;
+        }
+    }
+}
+
+/// The passes of [`repair_watertightness`].
+fn repair_defects(mesh: &mut TriangleMesh, most_shift: f64) {
     let original = mesh.clone();
     let original_boundary = mesh.boundary_edges().len();
     // Each pass exposes work for the others — a snap closes a slit whose
@@ -9959,7 +10544,7 @@ pub fn repair_watertightness(mesh: &mut TriangleMesh) {
     // doubled sheet double-counts whatever it encloses — so the volume
     // reference is only meaningful AFTER they have run.
     drop_exact_duplicate_triangles(mesh);
-    mesh_ray::strip_membranes_once(mesh);
+    strip_loose_sheets(mesh);
     let vol0 = mesh_signed_volume_f64(mesh).abs();
     // Every remaining pass is bounded to defect-local surgery, so the
     // enclosed volume must come through (nearly) unchanged. A candidate
@@ -9976,12 +10561,13 @@ pub fn repair_watertightness(mesh: &mut TriangleMesh) {
     }
     for _ in 0..8 {
         let before = defective_edge_count(mesh);
-        collapse_short_defective_edges(mesh);
-        mesh_ray::strip_membranes_once(mesh);
+
+        collapse_short_defective_edges(mesh, most_shift);
+        strip_loose_sheets(mesh);
         prune_redundant_patches(mesh);
-        snap_boundary_rails(mesh);
+        snap_boundary_rails(mesh, most_shift);
         bridge_boundary_slits(mesh);
-        refill_defective_neighborhoods(mesh);
+        refill_defective_neighborhoods(mesh, most_shift);
         let after = defective_edge_count(mesh);
         if vol_ok(mesh) && after < best.0 {
             best = (after, mesh.clone());
@@ -11509,5 +12095,30 @@ mod delaunay_flip_tests {
                 "starting at corner {start}"
             );
         }
+    }
+
+    #[test]
+    fn a_missing_triangle_without_width_is_put_back() {
+        // A box whose front has a corner a tenth of a micron above its lower
+        // edge. The triangle between them has only long sides, and is missing.
+        let mut mesh = TriangleMesh {
+            vertices: vec![
+                0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 9.0, 5.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 4.0, 9.0,
+                0.0, 4.0, 9.0, 5.0, 4.0, 0.0, 5.0, 4.0, 4.0, 0.0, 1e-4,
+            ],
+            indices: vec![
+                0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3,
+                4, 7, 1, 5, 8, 5, 4, 8, 4, 0, 8,
+            ],
+            ..Default::default()
+        };
+        let corners = mesh.vertices.clone();
+        // Not before the clean-up, which may need it as part of a longer slit.
+        fill_hair_triangles(&mut mesh, false);
+        assert_eq!(mesh.boundary_edges().len(), 3);
+        fill_hair_triangles(&mut mesh, true);
+        assert_eq!(mesh.boundary_edges().len(), 0);
+        assert_eq!(mesh.vertices, corners);
+        assert_eq!(mesh.indices.len(), 3 * 14);
     }
 }

@@ -498,11 +498,18 @@ fn rechain_rim(brep: &mut BRepSolid, cyl: &CylinderSurface, run: &[HalfEdgeId], 
         return;
     }
 
-    let topo = &mut brep.topology;
     let old_interior: Vec<_> = run[1..]
         .iter()
         .map(|&h| topo.half_edges[h].origin)
         .collect();
+    // A join that left a gap can hang another face on one of these corners.
+    let others = |h: HalfEdgeId| !run.contains(&h) && !twins.contains(&h);
+    let shared =
+        (topo.half_edges.iter()).any(|(h, half)| old_interior.contains(&half.origin) && others(h));
+    if shared {
+        return;
+    }
+    let topo = &mut brep.topology;
     // Detach the old interior half-edges on both sides.
     let removed: Vec<HalfEdgeId> = run[1..].iter().chain(&twins[1..]).copied().collect();
     let (h0, t0) = (run[0], twins[0]);

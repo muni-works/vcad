@@ -427,6 +427,10 @@ impl AxisView<'_> {
 /// parallel loops.
 const PARALLEL_PROBE_MIN_TRIS: usize = 4096;
 
+/// Triangles narrower than this (mm) have no side a probe could stand on: it is
+/// the rounding of a stored coordinate of a part a few hundred millimetres big.
+const FLAT_TRIANGLE_WIDTH: f64 = 2e-5;
+
 /// One membrane-stripping pass; returns whether anything was removed.
 ///
 /// Unlike [`remove_interior_membranes`] this does not run the
@@ -495,7 +499,12 @@ pub fn strip_membranes_once(mesh: &mut TriangleMesh) -> bool {
             );
             let n = (b - a).cross(c - a);
             let nn = n.norm();
-            if nn < 1e-12 {
+            let longest = (b - a).norm().max((c - b).norm()).max((a - c).norm());
+            // Three corners in one line, as far as the stored coordinates
+            // tell: such a triangle has no sides to probe. It is what holds
+            // the edge of one neighbour to the two shorter edges of the
+            // other, so taking it out would open the mesh.
+            if nn < 1e-12 || nn < FLAT_TRIANGLE_WIDTH * longest {
                 return;
             }
             let n = n / nn;

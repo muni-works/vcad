@@ -125,6 +125,10 @@ pub fn loft(profiles: &[SketchProfile], options: LoftOptions) -> Result<BRepSoli
     }
 }
 
+/// How far (mm) a corner may lie off the plane of a loft wall. The booleans
+/// merge points this close.
+const FLAT_TOL: f64 = 1e-6;
+
 fn loft_ruled(profiles: &[SketchProfile], closed: bool) -> Result<BRepSolid, LoftError> {
     let n_profiles = profiles.len();
     let n_segments = profiles[0].segments.len();
@@ -176,25 +180,34 @@ fn loft_ruled(profiles: &[SketchProfile], closed: bool) -> Result<BRepSolid, Lof
                 .iter()
                 .map(|&v| topo.vertices[v].point)
                 .collect();
-            let surf_idx = geom.add_surface(Box::new(loop_plane(&quad)));
+            let plane = loop_plane(&quad);
+            // Sections that turn or grow unevenly leave four corners that lie
+            // in no plane. Two triangles do: a face stored as flat that isn't
+            // gives every later cut two answers for where it ends.
+            let normal = *plane.normal_dir.as_ref();
+            let flat = quad
+                .iter()
+                .all(|p| (*p - plane.origin).dot(normal).abs() < FLAT_TOL);
+            let walls: &[&[usize]] = if flat {
+                &[&[0, 1, 2, 3]]
+            } else {
+                &[&[0, 1, 2], &[0, 2, 3]]
+            };
+            for wall in walls {
+                let points: Vec<Point3> = wall.iter().map(|&i| quad[i]).collect();
+                let surf_idx = geom.add_surface(Box::new(loop_plane(&points)));
+                let edges: Vec<HalfEdgeId> = wall
+                    .iter()
+                    .map(|&i| topo.add_half_edge([v0, v1, v2, v3][i]))
+                    .collect();
+                let loop_id = topo.add_loop(&edges);
+                all_faces.push(topo.add_face(loop_id, surf_idx, Orientation::Forward));
 
-            // Create half-edges
-            let he0 = topo.add_half_edge(v0);
-            let he1 = topo.add_half_edge(v1);
-            let he2 = topo.add_half_edge(v2);
-            let he3 = topo.add_half_edge(v3);
-
-            let loop_id = topo.add_loop(&[he0, he1, he2, he3]);
-            let face_id = topo.add_face(loop_id, surf_idx, Orientation::Forward);
-            all_faces.push(face_id);
-
-            // Record half-edges for twin pairing
-            for he_id in [he0, he1, he2, he3] {
-                let he = &topo.half_edges[he_id];
-                let origin = topo.vertices[he.origin].point;
-                let next = he.next.unwrap();
-                let dest = topo.vertices[topo.half_edges[next].origin].point;
-                he_map.insert((quantize_pt(origin), quantize_pt(dest)), he_id);
+                // Record half-edges for twin pairing
+                for (i, &he_id) in edges.iter().enumerate() {
+                    let (origin, dest) = (points[i], points[(i + 1) % points.len()]);
+                    he_map.insert((quantize_pt(origin), quantize_pt(dest)), he_id);
+                }
             }
         }
     }

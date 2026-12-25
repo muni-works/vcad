@@ -1,0 +1,12 @@
+{
+  "id": "2026-12-25-mesh-clean-up",
+  "version": "0.11.0",
+  "date": "2026-12-25",
+  "category": "fix",
+  "title": "Closing hairline gaps no longer moves faces",
+  "summary": "Closing a hairline gap in an exported mesh could pull a nearby face up to 0.3 mm out of place on thin parts. A gap is now closed only if the faces around it stay where they are.",
+  "features": [
+    "stl",
+    "booleans"
+  ]
+}

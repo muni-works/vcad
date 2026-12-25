@@ -124,6 +124,7 @@ pub fn mesh_report(mesh: &TriangleMesh) -> MeshReport {
             }
         }
     }
+
     let mut uses: vcad_kernel_math::hash::HashMap<([i64; 3], [i64; 3]), usize> =
         vcad_kernel_math::hash::HashMap::default();
     for t in 0..mesh.indices.len() / 3 {
@@ -246,8 +247,8 @@ const NO_OP_REMOVAL_FRACTION: f64 = 0.25;
 /// clear of that noise. At 2% it sits 3× above the coarse-circle deficit,
 /// while the failures it exists to catch predict removals of 16% (the
 /// boss-and-bore bore) and 8% (the oblique-face bore) of their minuends.
-/// The cost is honest and worth stating: a silently-skipped cut smaller
-/// than 2% of the part is not caught here.
+/// Below 2% of the part the probes decide instead: a cut that left more than
+/// half of the places both operands fill has not happened.
 const MIN_PREDICTED_REMOVAL_FRACTION: f64 = 0.02;
 
 /// Did a Difference leave its minuend essentially untouched while the two
@@ -322,7 +323,7 @@ pub(crate) fn difference_removed_nothing(
     let idx_b = MeshRayIndex::new(mesh_b);
 
     let n = OVERLAP_PROBES;
-    let mut both = 0usize;
+    let mut shared: Vec<Point3> = Vec::new();
     for i in 0..n {
         // Halton, bases 2/3/5 — see `radical_inverse`.
         let p = Point3::new(
@@ -331,9 +332,10 @@ pub(crate) fn difference_removed_nothing(
             min[2] + span[2] * radical_inverse(i + 1, 5),
         );
         if idx_a.contains(&p) && idx_b.contains(&p) {
-            both += 1;
+            shared.push(p);
         }
     }
+    let both = shared.len();
     if both < MIN_OVERLAP_PROBES {
         // Shared region too small to resolve — stay silent rather than guess.
         return false;
@@ -351,9 +353,12 @@ pub(crate) fn difference_removed_nothing(
         );
     }
     if predicted < MIN_PREDICTED_REMOVAL_FRACTION * vol_a {
-        // Below the tessellation noise floor — not judgeable. See
-        // `MIN_PREDICTED_REMOVAL_FRACTION`.
-        return false;
+        // Below the tessellation noise floor the volumes prove nothing. See
+        // `MIN_PREDICTED_REMOVAL_FRACTION`. Whether the places both operands
+        // fill are still filled does.
+        let idx = MeshRayIndex::new(result);
+        let left = shared.iter().filter(|p| idx.contains(p)).count();
+        return 2 * left > both;
     }
     removed < NO_OP_REMOVAL_FRACTION * predicted
 }
@@ -376,8 +381,8 @@ fn mesh_aabb(mesh: &TriangleMesh) -> Option<([f64; 3], [f64; 3])> {
 /// Did a Difference return the minuend untouched, or nothing at all, although
 /// the operands' surfaces prove that both are wrong?
 ///
-/// [`difference_removed_nothing`] cannot judge a cut below 2% of the part,
-/// since two meshes of the same solid differ by about that much. An untouched
+/// [`difference_removed_nothing`] cannot judge a cut that few of its probes
+/// hit. An untouched
 /// minuend is another matter: the same triangles come back, there is no such
 /// noise. One stretch of either surface that runs inside the other solid then
 /// proves that the cut is missing. A drill through a torus fails this way,

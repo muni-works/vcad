@@ -74,21 +74,24 @@ fn two_results_and_no_referee_is_an_error() {
 
     for why in ["mesh", "faces"] {
         std::env::set_var("VCAD_FORCE_UNSETTLED", why);
-        let (geometry, failed) = eval(beside);
+        let (geometry, failed) = eval(same_volume);
         assert_eq!(failed.len(), 1, "{why}");
         assert!(!geometry, "{why}");
         assert!(failed[0].contains("beside a hole"), "{}", failed[0]);
-        // Without a hole there is nothing to settle.
+        // Where both tries agree, or without a hole, there is nothing to settle.
+        assert_eq!(eval(beside), (true, vec![]), "{why}");
         assert_eq!(eval(plain), (true, vec![]), "{why}");
     }
-    // The second result is open, the first one 5 mm³ off: the mesh boolean's.
+    // The second result is open, the first one wrong: the mesh boolean's.
     std::env::set_var("VCAD_FORCE_UNSETTLED", "open");
-    assert_eq!(eval(beside), (true, vec![]));
+    assert_eq!(eval(same_volume), (true, vec![]));
     let volume = volumes.borrow().last().copied().unwrap_or(0.0);
-    assert!((volume - 1270.0).abs() < 1e-3, "{volume}");
+    assert!((volume - 1038.0).abs() < 1e-3, "{volume}");
 
     std::env::remove_var("VCAD_FORCE_UNSETTLED");
     assert_eq!(eval(beside), (true, vec![]));
+    let volume = volumes.borrow().last().copied().unwrap_or(0.0);
+    assert!((volume - 1270.0).abs() < 1e-3, "{volume}");
 
     // Four pockets run into each other. Both results close, and neither has
     // the volume the mesh boolean has.
@@ -103,8 +106,8 @@ fn two_results_and_no_referee_is_an_error() {
     assert!(!geometry && failed.len() == 1, "{failed:?}");
     assert!(failed[0].contains("beside a hole"), "{}", failed[0]);
 
-    // The three pockets and the countersink are closed, but not once they are
-    // joined. Cut with that, the plate closes with 0.2 mm left standing.
+    // Three pockets and a countersink that run into each other: joined into one
+    // tool or cut one by one, the plate comes out the same.
     let joined_open = format!(
         "[pipe [cube 20 20 7] [difference {}] [difference {}] [difference {}] \
          [difference [translate 9.7 6.4 2 [cone 1.7 3.4 1.7]]]]",
@@ -112,7 +115,7 @@ fn two_results_and_no_referee_is_an_error() {
         pocket([11.8, 10.5, 2.5], 3.0, 8, 0.07),
         pocket([9.2, 8.9, 2.0], 2.5, 16, 0.07),
     );
-    let (geometry, failed) = eval(&joined_open);
-    assert!(!geometry && failed.len() == 1, "{failed:?}");
-    assert!(failed[0].contains("two ways"), "{}", failed[0]);
+    assert_eq!(eval(&joined_open), (true, vec![]));
+    let volume = volumes.borrow().last().copied().unwrap_or(0.0);
+    assert!((volume - 2534.92).abs() < 0.05, "{volume}");
 }

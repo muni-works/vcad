@@ -45,7 +45,7 @@
 use vcad_kernel_geom::GeometryStore;
 use vcad_kernel_math::Point3;
 use vcad_kernel_primitives::BRepSolid;
-use vcad_kernel_topo::{FaceId, Orientation, ShellType, Topology};
+use vcad_kernel_topo::{FaceId, LoopId, Orientation, ShellType, Topology};
 
 use vcad_kernel_math::hash::HashMap;
 
@@ -76,11 +76,51 @@ pub fn sew_faces(
     // A's faces too: the ceiling of a blind hole level with a step.
     let _b_face_map = copy_faces(b, faces_b, reverse_b, &mut topo, &mut geom);
 
+    // A whole torus goes round from one corner back to it, and stays. So does
+    // a round hole, which is a single edge.
+    let is_flat = |face: &vcad_kernel_topo::Face| {
+        geom.surfaces[face.surface_index].surface_type() == vcad_kernel_geom::SurfaceKind::Plane
+    };
+    let has_corners = |face: &vcad_kernel_topo::Face, lp| {
+        let mut from = topo
+            .loop_half_edges(lp)
+            .map(|he| topo.half_edges[he].origin);
+        let first = from.next();
+        from.any(|v| is_flat(face) || Some(v) != first)
+    };
+    let polygons: Vec<FaceId> = topo
+        .faces
+        .iter()
+        .filter(|(_, face)| has_corners(face, face.outer_loop))
+        .map(|(id, _)| id)
+        .collect();
+    let holes: Vec<(FaceId, LoopId)> = topo
+        .faces
+        .iter()
+        .flat_map(|(id, face)| face.inner_loops.iter().map(move |&lp| (id, face, lp)))
+        .filter(|&(_, face, lp)| has_corners(face, lp))
+        .map(|(id, _, lp)| (id, lp))
+        .collect();
+
     // Merge vertices within tolerance
     merge_nearby_vertices(&mut topo, tolerance);
 
     // Repair topology issues after merges
     repair::repair_topology(&mut topo, tolerance);
+
+    repair::split_chords_at_arc_corners(&mut topo);
+    repair::weld_open_corners(&mut topo);
+    repair::drop_vanished_faces(&mut topo, &polygons);
+    repair::drop_vanished_holes(&mut topo, &holes);
+    let flat: Vec<FaceId> = topo
+        .faces
+        .iter()
+        .filter(|(_, face)| is_flat(face))
+        .map(|(id, _)| id)
+        .collect();
+    repair::drop_shrunk_edges(&mut topo, |face| flat.binary_search(&face).is_ok());
+
+    settle_corners(&mut topo, &geom);
 
     // Build shell from all faces
     let all_faces: Vec<FaceId> = topo.faces.keys().collect();
@@ -101,6 +141,110 @@ pub fn sew_faces(
         topology: topo,
         geometry: geom,
         solid_id: solid,
+    }
+}
+
+/// Move corners onto the point where their faces really meet.
+///
+/// A cut in a flat face ends where it crosses the short chords its round
+/// outline is stored as, and that is off the round wall by up to the rise of a
+/// chord. Left there, the wall's edge leans, and the next cut across it finds
+/// two corners where there is one.
+fn settle_corners(topo: &mut Topology, geom: &GeometryStore) {
+    use vcad_kernel_geom::{CylinderSurface, Plane};
+    use vcad_kernel_math::Vec3;
+    use vcad_kernel_topo::VertexId;
+    /// Farther off than rounding, no farther than the rise of a chord.
+    const OFF: std::ops::Range<f64> = 1e-5..2e-3;
+
+    enum Side {
+        Flat(Point3, Vec3),
+        Round(Point3, Vec3, f64),
+    }
+    let side = |index: usize| {
+        let surface = geom.surfaces[index].as_any();
+        if let Some(p) = surface.downcast_ref::<Plane>() {
+            return Some(Side::Flat(p.origin, *p.normal_dir.as_ref()));
+        }
+        let c = surface.downcast_ref::<CylinderSurface>()?;
+        Some(Side::Round(c.center, *c.axis.as_ref(), c.radius.abs()))
+    };
+    // How far off the surface, and the way out of it.
+    let miss = |s: &Side, p: &Point3| match s {
+        Side::Flat(origin, normal) => ((*p - *origin).dot(*normal), *normal),
+        Side::Round(center, axis, radius) => {
+            let d = *p - *center;
+            let out = d - *axis * d.dot(*axis);
+            let r = out.norm().max(1e-12);
+            (r - radius, out / r)
+        }
+    };
+
+    let mut around: HashMap<VertexId, (Vec<usize>, Vec<VertexId>)> = HashMap::default();
+    let mut order: Vec<VertexId> = Vec::new();
+    for face in topo.faces.values() {
+        for lp in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+            for he in topo.loop_half_edges(lp) {
+                let (v, next) = (topo.half_edges[he].origin, topo.half_edge_dest(he));
+                for (at, other) in [(v, next), (next, v)] {
+                    let (surfaces, near) = around.entry(at).or_insert_with(|| {
+                        order.push(at);
+                        Default::default()
+                    });
+                    if !surfaces.contains(&face.surface_index) {
+                        surfaces.push(face.surface_index);
+                    }
+                    near.push(other);
+                }
+            }
+        }
+    }
+    for v in order {
+        let (surfaces, near) = &around[&v];
+        if surfaces.len() < 3 {
+            continue;
+        }
+        let Some(sides) = surfaces
+            .iter()
+            .map(|&i| side(i))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let start = topo.vertices[v].point;
+        let worst = |p: &Point3| sides.iter().map(|s| miss(s, p).0.abs()).fold(0.0, f64::max);
+        if !OFF.contains(&worst(&start)) {
+            continue;
+        }
+        let mut p = start;
+        for _ in 0..20 {
+            // Least squares over all the faces: columns of the normal matrix.
+            let mut m = [Vec3::zeros(); 3];
+            let mut rhs = Vec3::zeros();
+            for (off, n) in sides.iter().map(|s| miss(s, &p)) {
+                m[0] += n * n.x;
+                m[1] += n * n.y;
+                m[2] += n * n.z;
+                rhs += n * -off;
+            }
+            let det = m[0].dot(m[1].cross(m[2]));
+            // Faces that run into each other fix no point.
+            if det < 1e-4 {
+                break;
+            }
+            p += Vec3::new(
+                rhs.dot(m[1].cross(m[2])),
+                m[0].dot(rhs.cross(m[2])),
+                m[0].dot(m[1].cross(rhs)),
+            ) / det;
+        }
+        let moved = (p - start).norm();
+        let clear = near
+            .iter()
+            .all(|&o| o == v || (topo.vertices[o].point - start).norm() > 3.0 * moved);
+        if worst(&p) < 1e-9 && moved < 5.0 * OFF.end && clear {
+            topo.vertices[v].point = p;
+        }
     }
 }
 

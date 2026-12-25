@@ -248,6 +248,38 @@ impl TriBvh {
 }
 
 impl TriBvh {
+    /// Whether a triangle that `counts` lies within `reach` of `p`.
+    pub(crate) fn any_within(
+        &self,
+        p: [f64; 3],
+        reach: f64,
+        counts: impl Fn(&[[f64; 3]; 3]) -> bool,
+    ) -> bool {
+        let reach = reach * reach;
+        let mut stack = vec![0u32];
+        while let Some(at) = stack.pop() {
+            let node = &self.nodes[at as usize];
+            if aabb_dist_sq(p, p, node.min, node.max) > reach {
+                continue;
+            }
+            if !node.is_leaf() {
+                stack.extend([node.left, node.right]);
+                continue;
+            }
+            let from = node.start as usize;
+            let near =
+                |t: &&Tri| dist_sq(p, closest_point_on_triangle(p, t[0], t[1], t[2])) <= reach;
+            if self.tris[from..from + node.count as usize]
+                .iter()
+                .filter(near)
+                .any(&counts)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Squared distance from `p` to the nearest triangle. Any value up to
     /// `enough` may come back where the distance is no more than that.
     fn dist_sq_beyond(&self, p: [f64; 3], enough: f64) -> f64 {

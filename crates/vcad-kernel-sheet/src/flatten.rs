@@ -1212,12 +1212,16 @@ fn detect_bend(
                             comp.touch_i = true;
                             if c == i_out {
                                 comp.hinge_i.push((a, b));
+                            } else {
+                                comp.inner_hinge_i.push((a, b));
                             }
                         }
                         if c == j_out || c == j_in {
                             comp.touch_j = true;
                             if c == j_out {
                                 comp.hinge_j.push((a, b));
+                            } else {
+                                comp.inner_hinge_j.push((a, b));
                             }
                         }
                     }
@@ -1261,8 +1265,8 @@ fn detect_bend(
         let r = p - g.origin;
         p - g.normal * r.dot(g.normal)
     };
-    let hinge_parent = (onto(h0, &geo[i]), onto(h1, &geo[i]));
-    let hinge_child = (onto(c0, &geo[j]), onto(c1, &geo[j]));
+    let mut hinge_parent = (onto(h0, &geo[i]), onto(h1, &geo[i]));
+    let mut hinge_child = (onto(c0, &geo[j]), onto(c1, &geo[j]));
 
     // The angle between the way the sheet runs out of one panel and into the
     // other. The two normals alone can't tell it from its supplement: which
@@ -1314,6 +1318,35 @@ fn detect_bend(
         // A single component touching both faces = a sharp (zero-radius) fold.
         0.0
     };
+    // A panel is flat from where both of its faces are. One of them can run on
+    // a little into the arc, where the next piece overlaps the bend. The arc is
+    // that much short.
+    if concentric {
+        let short = (radius + thickness - arcs[0]) * angle;
+        let ways = [-onward(ni), onward(nj)];
+        let inner_chains: [Vec<(usize, usize)>; 2] = [
+            bridging
+                .iter()
+                .flat_map(|c| c.inner_hinge_i.iter().copied())
+                .collect(),
+            bridging
+                .iter()
+                .flat_map(|c| c.inner_hinge_j.iter().copied())
+                .collect(),
+        ];
+        let hinges = [&mut hinge_parent, &mut hinge_child];
+        for ((way, chain), hinge) in ways.into_iter().zip(inner_chains).zip(hinges) {
+            if chain.is_empty() {
+                continue;
+            }
+            let way = way / way.norm();
+            let further = (hinge_span(verts, &chain, axis).0 - hinge.0).dot(way);
+            if further > 1e-6 && further < 0.25 * thickness && further < 2.0 * short {
+                hinge.0 += way * further;
+                hinge.1 += way * further;
+            }
+        }
+    }
     if !radius.is_finite() || radius < 0.0 {
         return Err(FlattenError::BadBend(format!(
             "bend between panels {i} and {j} has a non-physical radius"
@@ -1341,6 +1374,9 @@ struct BandComp {
     outer_touch: bool,
     hinge_i: Vec<(usize, usize)>,
     hinge_j: Vec<(usize, usize)>,
+    /// The same on the panels' other faces.
+    inner_hinge_i: Vec<(usize, usize)>,
+    inner_hinge_j: Vec<(usize, usize)>,
 }
 
 /// The tangent line a chain of hinge edges lies on: parallel to the bend's

@@ -8,7 +8,7 @@
 
 use std::f64::consts::PI;
 
-use vcad_kernel_geom::{ConeSurface, Plane};
+use vcad_kernel_geom::{Circle3d, ConeSurface, CylinderSurface, Plane};
 use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_topo::FaceId;
@@ -53,18 +53,39 @@ fn edges_of(solid: &BRepSolid, face: FaceId) -> Vec<(Point3, Point3)> {
 ///
 /// `None` for every other pair of faces, and for the sections that already
 /// have a closed form the splitters use (rulings through the tip). A circle
-/// the conical face does not reach comes back empty: it belongs to the cone's
+/// the round face does not reach comes back empty: it belongs to the wall's
 /// extension and would only cut the flat face to pieces.
 pub(crate) fn section(
     a: (&BRepSolid, FaceId),
     b: (&BRepSolid, FaceId),
     curve: &IntersectionCurve,
 ) -> Option<IntersectionCurve> {
+    if let (Some(first), Some(second)) = (
+        surface_of::<ConeSurface>(a.0, a.1),
+        surface_of::<ConeSurface>(b.0, b.1),
+    ) {
+        return between_cones((a.0, &first), (b.0, &second));
+    }
+    for (round, wall) in [(a, b), (b, a)] {
+        if let (Some(cone), Some(cylinder)) = (
+            surface_of::<ConeSurface>(round.0, round.1),
+            surface_of::<CylinderSurface>(wall.0, wall.1),
+        ) {
+            return through_round_wall((round.0, &cone), (wall.0, &cylinder));
+        }
+    }
     if !matches!(
         curve,
         IntersectionCurve::Circle(_) | IntersectionCurve::Sampled(_)
     ) {
         return None;
+    }
+    if let IntersectionCurve::Circle(circle) = curve {
+        for (wall, flat) in [(a, b), (b, a)] {
+            if surface_of::<Plane>(flat.0, flat.1).is_some() && ends_short_of(wall, circle) {
+                return Some(IntersectionCurve::Empty);
+            }
+        }
     }
     let ((flat, plane), (round, cone)) = match (
         surface_of::<Plane>(a.0, a.1),
@@ -94,27 +115,8 @@ pub(crate) fn section(
         return missed.then_some(IntersectionCurve::Empty);
     }
 
-    // At angle u the section lies at the height d / (n·axis + tan·n·radial(u)).
     let n = plane.normal_dir.into_inner();
-    let d = (plane.origin - cone.apex).dot(n);
-    let (n, d) = if d < 0.0 { (-n, -d) } else { (n, d) };
-    let (x, y, tan) = (
-        cone.ref_dir.into_inner(),
-        cone.y_dir(),
-        cone.half_angle.tan(),
-    );
-    let (nx, ny, along) = (n.dot(x), n.dot(y), n.dot(axis));
-    let (swing, middle) = (tan * nx.hypot(ny), ny.atan2(nx));
-    if swing < 1e-12 {
-        return None;
-    }
-    let at = |t: f64| -> Point3 {
-        let (s, c) = (middle + t).sin_cos();
-        let h = d / (along + swing * t.cos());
-        cone.apex + h * (axis + tan * (c * x + s * y))
-    };
-    // Half the angle over which the section stays below a height.
-    let reach = |h: f64| (d / h - along) / swing;
+    let tan = cone.half_angle.tan();
     // Every face on this cone and in this plane has to see the same line, so
     // its corners come from all of them and not only from the pair at hand.
     let flat_edges: Vec<(Point3, Point3)> = flat
@@ -130,58 +132,10 @@ pub(crate) fn section(
         })
         .flat_map(|f| edges_of(flat.0, f))
         .collect();
-    let round_faces: Vec<Vec<(Point3, Point3)>> = round
-        .0
-        .topology
-        .faces
-        .keys()
-        .filter(|&f| {
-            surface_of::<ConeSurface>(round.0, f).is_some_and(|c| {
-                (c.apex - cone.apex).norm() < SAME
-                    && (c.axis.into_inner() - axis).norm() < 1e-9
-                    && (c.half_angle - cone.half_angle).abs() < 1e-9
-            })
-        })
-        .map(|f| edges_of(round.0, f))
-        .collect();
     // Past the rim, and past the flat face: a cut has to reach its edge.
     let far = flat_edges.iter().map(|(p, _)| height(p)).fold(hi, f64::max);
-    let top = far + 0.05 * (hi - lo);
-    let k = reach(top);
-    if k >= 1.0 {
-        return Some(IntersectionCurve::Empty);
-    }
-    let closed = k <= -1.0;
-    let end = if closed { PI } else { k.acos() };
-
-    let turn_of = |v: Vec3| {
-        let turn = v.dot(y).atan2(v.dot(x)) - middle;
-        (turn + PI).rem_euclid(2.0 * PI) - PI
-    };
-    let mut stops = Vec::new();
-    for edges in &round_faces {
-        let (lo, hi) = extent(edges);
-        for rim in [lo, hi].into_iter().filter(|h| *h > SAME) {
-            let k = reach(rim);
-            if k.abs() < 1.0 {
-                stops.extend([-k.acos(), k.acos()]);
-            }
-        }
-        // Sides that run straight up the cone, its seam among them.
-        for (p, q) in edges {
-            let (low, high) = if height(p) < height(q) {
-                (p, q)
-            } else {
-                (q, p)
-            };
-            let v = *high - cone.apex;
-            let across = v.cross(*high - *low).norm();
-            if height(high) - height(low) > SAME && across < SAME * v.norm() {
-                stops.push(turn_of(v));
-            }
-        }
-    }
     // Where the flat face's edges run through the cone.
+    let mut hits = Vec::new();
     let k2 = 1.0 + tan * tan;
     for (p, q) in flat_edges {
         let (s, e) = (p - cone.apex, q - p);
@@ -202,10 +156,403 @@ pub(crate) fn section(
         let slack = SAME / e.norm().max(SAME);
         for t in roots.into_iter().flatten() {
             let hit = s + t * e;
-            if t < -slack || t > 1.0 + slack || hit.dot(axis) <= SAME {
+            if (-slack..=1.0 + slack).contains(&t) && hit.dot(axis) > SAME {
+                hits.push(hit);
+            }
+        }
+    }
+    let round_faces = faces_on(round.0, &cone);
+    through(
+        &cone,
+        &round_faces,
+        (plane.origin, n),
+        far + 0.05 * (hi - lo),
+        &[],
+        &hits,
+    )
+}
+
+/// Whether a cylinder wall ends before the plane of a circle around it.
+fn ends_short_of((solid, face): (&BRepSolid, FaceId), circle: &Circle3d) -> bool {
+    let Some(wall) = surface_of::<CylinderSurface>(solid, face) else {
+        return false;
+    };
+    let axis = wall.axis.into_inner();
+    let heights = edges_of(solid, face)
+        .into_iter()
+        .map(|(p, _)| (p - circle.center).dot(axis));
+    let (lo, hi) = heights.fold((f64::MAX, f64::MIN), |(l, h), x| (l.min(x), h.max(x)));
+    lo < hi && (lo > SAME || hi < -SAME)
+}
+
+/// The edges of every face of a solid lying on one cone, face by face.
+fn faces_on(solid: &BRepSolid, cone: &ConeSurface) -> Vec<Vec<(Point3, Point3)>> {
+    let same = |c: ConeSurface| {
+        (c.apex - cone.apex).norm() < SAME
+            && (c.axis.into_inner() - cone.axis.into_inner()).norm() < 1e-9
+            && (c.half_angle - cone.half_angle).abs() < 1e-9
+    };
+    let faces = solid.topology.faces.keys();
+    faces
+        .filter(|&f| surface_of::<ConeSurface>(solid, f).is_some_and(same))
+        .map(|f| edges_of(solid, f))
+        .collect()
+}
+
+/// Where two cones of one angle meet whose axes run side by side: a
+/// countersink through a chamfer, say. The points on both lie in a plane.
+/// `None` for all other cones.
+fn between_cones(
+    (solid, cone): (&BRepSolid, &ConeSurface),
+    (other_solid, other): (&BRepSolid, &ConeSurface),
+) -> Option<IntersectionCurve> {
+    let (axis, other_axis) = (cone.axis.into_inner(), other.axis.into_inner());
+    let apart = other.apex - cone.apex;
+    let sideways = apart - axis * apart.dot(axis);
+    if axis.cross(other_axis).norm() > 1e-9
+        || (cone.half_angle - other.half_angle).abs() > 1e-9
+        || sideways.norm() < SAME
+    {
+        return None;
+    }
+    // Both read |p - apex|² = k (height)², so their difference is flat.
+    let k = 1.0 + cone.half_angle.tan().powi(2);
+    let (up, normal) = (apart.dot(axis), apart - axis * (k * apart.dot(axis)));
+    let distance = 0.5 * (apart.norm_squared() - k * up * up) / normal.norm();
+    let normal = normal.normalize();
+    let origin = cone.apex + normal * distance;
+
+    let height = |p: &Point3| (*p - cone.apex).dot(axis);
+    let (own, others) = (faces_on(solid, cone), faces_on(other_solid, other));
+    let bounds = |faces: &[Vec<(Point3, Point3)>]| {
+        let heights = faces.iter().flatten().map(|(p, _)| height(p));
+        heights.fold((f64::MAX, f64::MIN), |(l, h), x| (l.min(x), h.max(x)))
+    };
+    let (mine, theirs) = (bounds(&own), bounds(&others));
+    let (lo, hi) = (mine.0.min(theirs.0), mine.1.max(theirs.1));
+    // The other cone's rims are level on this one, and its sides are straight.
+    let mut levels = Vec::new();
+    let mut hits = Vec::new();
+    for edges in &others {
+        let (low, high) = bounds(std::slice::from_ref(edges));
+        levels.extend([low, high]);
+        for (p, q) in edges {
+            let side = *q - *p;
+            let out = if (height(p) - height(&other.apex)).abs() > SAME {
+                *p - other.apex
+            } else {
+                *q - other.apex
+            };
+            let fall = side.dot(normal);
+            if side.dot(axis).abs() < SAME
+                || out.cross(side).norm() > SAME * out.norm()
+                || fall.abs() < 1e-12
+            {
                 continue;
             }
-            stops.push(turn_of(hit));
+            let hit = *p + side * ((origin - *p).dot(normal) / fall);
+            hits.push(hit - cone.apex);
+        }
+    }
+    let line = through(
+        cone,
+        &own,
+        (origin, normal),
+        hi + 0.05 * (hi - lo),
+        &levels,
+        &hits,
+    )?;
+
+    let IntersectionCurve::Sampled(mut points) = line else {
+        return Some(IntersectionCurve::Empty);
+    };
+    // On the far side of the other tip runs that cone's mirror image.
+    if points
+        .iter()
+        .any(|p| (*p - other.apex).dot(other_axis) <= SAME)
+    {
+        return Some(IntersectionCurve::Empty);
+    }
+    // A closed line starts as far as can be from where both cones have faces,
+    // so that no stretch there comes in two halves.
+    if points[0] == points[points.len() - 1] {
+        points.pop();
+        let middle = 0.5 * (mine.0.max(theirs.0) + mine.1.min(theirs.1));
+        let away = |p: &Point3| (height(p) - middle).abs();
+        let start =
+            (0..points.len()).max_by(|&i, &j| away(&points[i]).total_cmp(&away(&points[j])));
+        points.rotate_left(start.unwrap_or(0));
+        points.push(points[0]);
+    }
+    Some(IntersectionCurve::Sampled(points))
+}
+
+/// Where a cone runs through a round wall that has its tip inside: a
+/// countersink beside the crown of a shaft, say. Every line down the cone
+/// passes the wall once, so the section is a height for each angle. It leaves
+/// the cone through its wide rim where the wall is further away than that, and
+/// comes in two stretches where it does so on both sides. `None` for all other
+/// pairs.
+fn through_round_wall(
+    (solid, cone): (&BRepSolid, &ConeSurface),
+    (other, wall): (&BRepSolid, &CylinderSurface),
+) -> Option<IntersectionCurve> {
+    /// Steps around the cone in which a stretch has to show.
+    const STEPS: usize = 128;
+    if crate::ssi::cylinder_cone_coaxial(wall, cone) {
+        return None;
+    }
+    let (axis, along) = (cone.axis.into_inner(), wall.axis.into_inner());
+    let (x, y, tan) = (
+        cone.ref_dir.into_inner(),
+        cone.y_dir(),
+        cone.half_angle.tan(),
+    );
+    let off = |v: Vec3| v - along * v.dot(along);
+    let tip = off(cone.apex - wall.center);
+    let inside = wall.radius.powi(2) - tip.norm_squared();
+    if inside < SAME * wall.radius {
+        return None;
+    }
+    let ruling = |t: f64| axis + tan * (t.cos() * x + t.sin() * y);
+    let reach = |t: f64| {
+        let d = off(ruling(t));
+        let (k, half) = (d.norm_squared(), tip.dot(d));
+        let root = (half * half + k * inside).sqrt();
+        // Written so that a line along the wall gives infinity, not 0/0.
+        if half > 0.0 {
+            inside / (root + half)
+        } else {
+            (root - half) / k
+        }
+    };
+    let at = |t: f64| cone.apex + reach(t) * ruling(t);
+    let height = |p: &Point3| (*p - cone.apex).dot(axis);
+    let own = faces_on(solid, cone);
+    let (lo, hi) = own
+        .iter()
+        .flatten()
+        .map(|(p, _)| height(p))
+        .fold((f64::MAX, f64::MIN), |(l, h), z| (l.min(z), h.max(z)));
+    if hi <= lo || lo < -SAME {
+        return None;
+    }
+    let top = hi + 0.05 * (hi - lo);
+
+    // Functions of the angle that are zero where the section has a corner.
+    let mut zeros: Vec<Box<dyn Fn(f64) -> f64 + '_>> = Vec::new();
+    let mut stops: Vec<f64> = Vec::new();
+    let turn_of = |v: Vec3| v.dot(y).atan2(v.dot(x)).rem_euclid(2.0 * PI);
+    let mut levels: Vec<f64> = Vec::new();
+    for edges in &own {
+        for (p, q) in edges {
+            levels.push(height(p));
+            let (v, side) = (*p - cone.apex, *q - *p);
+            if side.dot(axis).abs() > SAME && v.cross(side).norm() < SAME * v.norm() {
+                stops.push(turn_of(v));
+            }
+        }
+    }
+    levels.sort_by(f64::total_cmp);
+    levels.dedup_by(|p, q| (*p - *q).abs() < SAME);
+    // More than a few: a rim that itself is some section.
+    if levels.len() > 8 {
+        levels = vec![lo, hi];
+    }
+    for level in levels.into_iter().filter(|h| *h > SAME) {
+        zeros.push(Box::new(move |t| reach(t).min(4.0 * top) - level));
+    }
+    let beside = |p: &Point3| (*p - wall.center).dot(along);
+    let mut ends: Vec<f64> = Vec::new();
+    let mut sides: Vec<Vec3> = Vec::new();
+    for face in other.topology.faces.keys() {
+        if !surface_of::<CylinderSurface>(other, face).is_some_and(|c| {
+            (c.radius - wall.radius).abs() < SAME
+                && c.axis.as_ref().cross(along).norm() < 1e-9
+                && off(c.center - wall.center).norm() < SAME
+        }) {
+            continue;
+        }
+        for (p, q) in edges_of(other, face) {
+            let (level, side) = (beside(&p), beside(&q) - beside(&p));
+            if side.abs() < SAME {
+                ends.push(level);
+            } else if off(q - p).norm() < SAME {
+                sides.push(off(p - wall.center));
+            }
+        }
+    }
+    ends.sort_by(f64::total_cmp);
+    ends.dedup_by(|p, q| (*p - *q).abs() < SAME);
+    for level in ends {
+        zeros.push(Box::new(move |t| beside(&at(t)) - level));
+    }
+    for side in sides {
+        zeros.push(Box::new(move |t| {
+            off(at(t) - wall.center).cross(side).dot(along)
+        }));
+    }
+    let mut crossings = Vec::new();
+    let find = |zero: &dyn Fn(f64) -> f64, out: &mut Vec<f64>| {
+        for k in 0..STEPS {
+            let step = 2.0 * PI / STEPS as f64;
+            let (mut from, mut to) = (k as f64 * step, (k + 1) as f64 * step);
+            let below = zero(from) <= 0.0;
+            if below == (zero(to) <= 0.0) {
+                continue;
+            }
+            for _ in 0..60 {
+                let mid = 0.5 * (from + to);
+                if (zero(mid) <= 0.0) == below {
+                    from = mid;
+                } else {
+                    to = mid;
+                }
+            }
+            out.push(0.5 * (from + to));
+        }
+    };
+    find(&|t| reach(t).min(4.0 * top) - top, &mut crossings);
+    for zero in &zeros {
+        find(zero.as_ref(), &mut stops);
+    }
+    let valid = |t: f64| reach(t) < top;
+    let mut samples = Vec::new();
+    for k in 0..STEPS {
+        let step = 2.0 * PI / STEPS as f64;
+        let (from, to) = (k as f64 * step, (k + 1) as f64 * step);
+        if valid(from) {
+            samples.push(from);
+        }
+        sample(&at, &valid, from, to, 0, &mut samples);
+    }
+    // One stretch, from one angle up to a larger one.
+    let stretch = |from: f64, to: f64, ends: bool| -> Vec<Point3> {
+        let lift = |t: &f64| {
+            let t = from + (t - from).rem_euclid(2.0 * PI);
+            (t < to).then_some(t)
+        };
+        let mut corners: Vec<f64> = stops.iter().filter_map(lift).collect();
+        if ends {
+            corners.extend([from, to]);
+        }
+        corners.sort_by(f64::total_cmp);
+        let mut points: Vec<(f64, Point3)> = Vec::new();
+        for t in corners {
+            let p = at(t);
+            if points.last().is_none_or(|c| (p - c.1).norm() > SAME) {
+                points.push((t, p));
+            }
+        }
+        let corners = points.clone();
+        for t in samples.iter().filter_map(lift) {
+            let p = at(t);
+            let next = corners.partition_point(|c| c.0 < t);
+            let crowded = corners[next.saturating_sub(1)..(next + 1).min(corners.len())]
+                .iter()
+                .any(|c| (c.1 - p).norm() < CROWDED);
+            if !crowded {
+                points.push((t, p));
+            }
+        }
+        points.sort_by(|p, q| p.0.total_cmp(&q.0));
+        points.into_iter().map(|p| p.1).collect()
+    };
+    crossings.sort_by(f64::total_cmp);
+    if crossings.is_empty() {
+        if !valid(0.0) {
+            return Some(IntersectionCurve::Empty);
+        }
+        let mut line = stretch(0.0, 2.0 * PI, false);
+        line.push(line[0]);
+        return Some(IntersectionCurve::Sampled(line));
+    }
+    let mut stretches = Vec::new();
+    for (i, &from) in crossings.iter().enumerate() {
+        let to = crossings
+            .get(i + 1)
+            .copied()
+            .unwrap_or(crossings[0] + 2.0 * PI);
+        if valid(0.5 * (from + to)) {
+            stretches.push(stretch(from, to, true));
+        }
+    }
+    match (stretches.pop(), stretches.pop(), stretches.pop()) {
+        (None, ..) => Some(IntersectionCurve::Empty),
+        (Some(one), None, _) => Some(IntersectionCurve::Sampled(one)),
+        (Some(one), Some(two), None) => Some(IntersectionCurve::TwoSampled(one, two)),
+        _ => None,
+    }
+}
+
+/// Where a plane runs through a cone, up to the height `top`. The line gets
+/// corners at the rims and straight sides of the cone's `faces`, at the
+/// heights `levels` and beside the points `hits`, given from the tip.
+fn through(
+    cone: &ConeSurface,
+    round_faces: &[Vec<(Point3, Point3)>],
+    (origin, n): (Point3, Vec3),
+    top: f64,
+    levels: &[f64],
+    hits: &[Vec3],
+) -> Option<IntersectionCurve> {
+    let axis = cone.axis.into_inner();
+    let height = |p: &Point3| (*p - cone.apex).dot(axis);
+    // At angle u the section lies at the height d / (n·axis + tan·n·radial(u)).
+    let d = (origin - cone.apex).dot(n);
+    let (n, d) = if d < 0.0 { (-n, -d) } else { (n, d) };
+    let (x, y, tan) = (
+        cone.ref_dir.into_inner(),
+        cone.y_dir(),
+        cone.half_angle.tan(),
+    );
+    let (nx, ny, along) = (n.dot(x), n.dot(y), n.dot(axis));
+    let (swing, middle) = (tan * nx.hypot(ny), ny.atan2(nx));
+    if swing < 1e-12 {
+        return None;
+    }
+    let at = |t: f64| -> Point3 {
+        let (s, c) = (middle + t).sin_cos();
+        let h = d / (along + swing * t.cos());
+        cone.apex + h * (axis + tan * (c * x + s * y))
+    };
+    // Half the angle over which the section stays below a height.
+    let reach = |h: f64| (d / h - along) / swing;
+    let k = reach(top);
+    if k >= 1.0 {
+        return Some(IntersectionCurve::Empty);
+    }
+    let closed = k <= -1.0;
+    let end = if closed { PI } else { k.acos() };
+
+    let turn_of = |v: Vec3| {
+        let turn = v.dot(y).atan2(v.dot(x)) - middle;
+        (turn + PI).rem_euclid(2.0 * PI) - PI
+    };
+    let mut levels = levels.to_vec();
+    let mut stops: Vec<f64> = hits.iter().map(|v| turn_of(*v)).collect();
+    for edges in round_faces {
+        let heights = edges.iter().map(|(p, _)| height(p));
+        let (lo, hi) = heights.fold((f64::MAX, f64::MIN), |(l, h), x| (l.min(x), h.max(x)));
+        levels.extend([lo, hi]);
+        // Sides that run straight up the cone, its seam among them.
+        for (p, q) in edges {
+            let (low, high) = if height(p) < height(q) {
+                (p, q)
+            } else {
+                (q, p)
+            };
+            let v = *high - cone.apex;
+            let across = v.cross(*high - *low).norm();
+            if height(high) - height(low) > SAME && across < SAME * v.norm() {
+                stops.push(turn_of(v));
+            }
+        }
+    }
+    for level in levels.into_iter().filter(|h| *h > SAME) {
+        let k = reach(level);
+        if k.abs() < 1.0 {
+            stops.extend([-k.acos(), k.acos()]);
         }
     }
     stops.retain(|t| t.abs() < end);

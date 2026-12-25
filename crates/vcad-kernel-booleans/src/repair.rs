@@ -9,7 +9,7 @@
 use vcad_kernel_math::hash::HashMap;
 
 use vcad_kernel_math::Point3;
-use vcad_kernel_topo::{HalfEdgeId, Topology};
+use vcad_kernel_topo::{FaceId, HalfEdgeId, LoopId, Topology};
 
 /// Repair common topology issues in-place.
 pub fn repair_topology(topo: &mut Topology, tolerance: f64) {
@@ -285,6 +285,316 @@ fn split_edges_at_interior_vertices_impl(topo: &mut Topology, tolerance: f64, bo
     }
 }
 
+/// Give a chord of an arc the corners the face next to it has on that arc.
+///
+/// A cut that ends on a section plane gives the wall on one side of the plane
+/// a corner between two points of the arc. The wall on the other side keeps
+/// the chord, and the corner lies off it by the arc's rise.
+pub(crate) fn split_chords_at_arc_corners(topo: &mut Topology) {
+    use vcad_kernel_topo::VertexId;
+    // Edges of the faces' loops that only one face uses, whichever way it runs
+    // along them: a face taken over from the tool is turned by its flag.
+    let ends = |topo: &Topology, he| (topo.half_edges[he].origin, topo.half_edge_dest(he));
+    let key = |(p, q): (VertexId, VertexId)| if p < q { (p, q) } else { (q, p) };
+    let mut used: Vec<HalfEdgeId> = topo
+        .faces
+        .values()
+        .flat_map(|f| std::iter::once(f.outer_loop).chain(f.inner_loops.iter().copied()))
+        .flat_map(|lp| topo.loop_half_edges(lp))
+        .collect();
+    used.sort_unstable();
+    let mut uses: HashMap<(VertexId, VertexId), usize> = HashMap::default();
+    for &he in &used {
+        *uses.entry(key(ends(topo, he))).or_default() += 1;
+    }
+    let mut around: HashMap<VertexId, Vec<VertexId>> = HashMap::default();
+    used.retain(|&he| {
+        let (p, q) = ends(topo, he);
+        let open = p != q && uses[&key((p, q))] == 1;
+        if open {
+            around.entry(p).or_default().push(q);
+            around.entry(q).or_default().push(p);
+        }
+        open
+    });
+    let mut rerouted: Vec<LoopId> = Vec::new();
+    for he in used {
+        let (from, to) = ends(topo, he);
+        if uses[&key((from, to))] != 1 {
+            continue;
+        }
+        let start = topo.vertices[from].point;
+        let chord = topo.vertices[to].point - start;
+        let length = chord.norm();
+        if length < 1e-6 {
+            continue;
+        }
+        // Along single edges from the chord's start to its end, close beside
+        // it all the way.
+        let mut path = vec![from];
+        let mut reached = 0.0;
+        while path[path.len() - 1] != to && path.len() < 10 {
+            let at = path[path.len() - 1];
+            let next = around[&at].iter().copied().find_map(|v| {
+                let d = topo.vertices[v].point - start;
+                let t = d.dot(chord) / (length * length);
+                let beside = v == to && at != from
+                    || v != to && t < 1.0 - 1e-6 && (d - chord * t).norm() < 0.02 * length;
+                (uses[&key((at, v))] == 1 && t > reached + 1e-6 && beside).then_some((v, t))
+            });
+            let Some((v, t)) = next else { break };
+            path.push(v);
+            reached = t;
+        }
+        if path[path.len() - 1] != to {
+            continue;
+        }
+        for pair in path.windows(2) {
+            *uses.entry(key((pair[0], pair[1]))).or_default() += 1;
+        }
+        uses.insert(key((from, to)), 0);
+        let (loop_id, next) = (topo.half_edges[he].loop_id, topo.half_edges[he].next);
+        let mut prev = he;
+        for &corner in &path[1..path.len() - 1] {
+            let new = topo.add_half_edge(corner);
+            topo.half_edges[new].loop_id = loop_id;
+            topo.half_edges[new].prev = Some(prev);
+            topo.half_edges[new].next = next;
+            topo.half_edges[prev].next = Some(new);
+            if let Some(next) = next {
+                topo.half_edges[next].prev = Some(new);
+            }
+            prev = new;
+        }
+        topo.half_edges[he].twin = None;
+        rerouted.extend(loop_id);
+    }
+    if rerouted.is_empty() {
+        return;
+    }
+    for loop_id in rerouted {
+        part_at_doubled_edge(topo, loop_id);
+    }
+    pair_half_edges(topo, 1e-6);
+}
+
+/// Make one corner of those closer together than a chord's rise can put them,
+/// where the faces round them do not meet.
+///
+/// Two flat faces and a round wall that leans against them have their corner
+/// where the round edge's chords say, and each face reads it off its own.
+pub(crate) fn weld_open_corners(topo: &mut Topology) {
+    use vcad_kernel_topo::VertexId;
+    const APART: f64 = 4e-3;
+    let ends = |topo: &Topology, he| (topo.half_edges[he].origin, topo.half_edge_dest(he));
+    let key = |(p, q): (VertexId, VertexId)| if p < q { (p, q) } else { (q, p) };
+    let mut used: Vec<HalfEdgeId> = topo
+        .faces
+        .values()
+        .flat_map(|f| std::iter::once(f.outer_loop).chain(f.inner_loops.iter().copied()))
+        .flat_map(|lp| topo.loop_half_edges(lp))
+        .collect();
+    used.sort_unstable();
+    let mut uses: HashMap<(VertexId, VertexId), usize> = HashMap::default();
+    for &he in &used {
+        *uses.entry(key(ends(topo, he))).or_default() += 1;
+    }
+    let mut open: Vec<VertexId> = uses
+        .iter()
+        .filter(|(&(p, q), &n)| n % 2 == 1 && p != q)
+        .flat_map(|(&(p, q), _)| [p, q])
+        .collect();
+    open.sort_unstable();
+    open.dedup();
+    let mut into: HashMap<VertexId, VertexId> = HashMap::default();
+    for (i, &v) in open.iter().enumerate() {
+        if into.contains_key(&v) {
+            continue;
+        }
+        for &w in &open[i + 1..] {
+            let apart = (topo.vertices[v].point - topo.vertices[w].point).norm();
+            if apart < APART && !into.contains_key(&w) {
+                into.insert(w, v);
+            }
+        }
+    }
+    if into.is_empty() {
+        return;
+    }
+    for &he in &used {
+        if let Some(&v) = into.get(&topo.half_edges[he].origin) {
+            topo.half_edges[he].origin = v;
+        }
+    }
+    for he in used {
+        let (from, to) = ends(topo, he);
+        if from == to && topo.half_edges[he].next != Some(he) {
+            unlink_half_edge(topo, he);
+        }
+    }
+    cleanup_loop_spikes(topo, 1e-6);
+    pair_half_edges(topo, 1e-6);
+}
+
+/// Remove those of `polygons` so small that their corners have become one.
+///
+/// What is left of such a face is an edge from a corner to itself, and a
+/// neighbour that shared an edge with it has the same.
+pub(crate) fn drop_vanished_faces(topo: &mut Topology, polygons: &[FaceId]) {
+    let mut gone = false;
+    for &id in polygons {
+        let outline: Vec<HalfEdgeId> = topo.loop_half_edges(topo.faces[id].outer_loop).collect();
+        let first = topo.half_edges[outline[0]].origin;
+        if outline
+            .iter()
+            .any(|&he| topo.half_edges[he].origin != first)
+        {
+            continue;
+        }
+        gone = true;
+        let vanished = topo.faces[id].outer_loop;
+        topo.faces.remove(id);
+        topo.loops.remove(vanished);
+        for he in outline {
+            if let Some(twin) = topo.half_edges[he].twin.take() {
+                topo.half_edges[twin].twin = None;
+                topo.half_edges[twin].edge = None;
+            }
+            if let Some(edge) = topo.half_edges[he].edge.take() {
+                topo.edges.remove(edge);
+            }
+            topo.half_edges.remove(he);
+        }
+        topo.vertices[first].half_edge = None;
+    }
+    if gone {
+        collapse_degenerate_half_edges(topo, 1e-9);
+        let starts: Vec<_> = topo
+            .half_edges
+            .iter()
+            .map(|(he, h)| (h.origin, he))
+            .collect();
+        for (v, he) in starts {
+            topo.vertices[v].half_edge.get_or_insert(he);
+        }
+    }
+}
+
+/// Remove those of the holes `polygons` so small that their corners have become
+/// one.
+pub(crate) fn drop_vanished_holes(topo: &mut Topology, polygons: &[(FaceId, LoopId)]) {
+    for &(face, hole) in polygons {
+        if !topo.faces.contains_key(face) || !topo.loops.contains_key(hole) {
+            continue;
+        }
+        let outline: Vec<HalfEdgeId> = topo.loop_half_edges(hole).collect();
+        let first = topo.half_edges[outline[0]].origin;
+        if outline
+            .iter()
+            .any(|&he| topo.half_edges[he].origin != first)
+        {
+            continue;
+        }
+        topo.faces[face].inner_loops.retain(|&lp| lp != hole);
+        topo.loops.remove(hole);
+        for he in outline {
+            if let Some(twin) = topo.half_edges[he].twin.take() {
+                topo.half_edges[twin].twin = None;
+                topo.half_edges[twin].edge = None;
+            }
+            if let Some(edge) = topo.half_edges[he].edge.take() {
+                topo.edges.remove(edge);
+            }
+            topo.half_edges.remove(he);
+            if topo.vertices[first].half_edge == Some(he) {
+                topo.vertices[first].half_edge = None;
+            }
+        }
+        if topo.vertices[first].half_edge.is_none() {
+            let start = topo.half_edges.iter().find(|(_, h)| h.origin == first);
+            topo.vertices[first].half_edge = start.map(|(he, _)| he);
+        }
+    }
+}
+
+/// Take edges from a corner to itself out of the outlines of `flat` faces.
+///
+/// Corners that become one leave them behind, and two such edges at one corner
+/// even pair up. A round wall's full circles look the same and stay.
+pub(crate) fn drop_shrunk_edges(topo: &mut Topology, flat: impl Fn(FaceId) -> bool) {
+    let shrunk = |topo: &Topology, he: HalfEdgeId| {
+        let edge = &topo.half_edges[he];
+        edge.next
+            .is_some_and(|next| next != he && topo.half_edges[next].origin == edge.origin)
+            && edge
+                .loop_id
+                .and_then(|lp| topo.loops.get(lp))
+                .and_then(|lp| lp.face)
+                .is_some_and(&flat)
+    };
+    let edges: Vec<HalfEdgeId> = topo.half_edges.keys().collect();
+    for he in edges {
+        let twin = topo.half_edges[he].twin;
+        if shrunk(topo, he) && twin.is_none_or(|twin| shrunk(topo, twin)) {
+            unlink_half_edge(topo, he);
+        }
+    }
+}
+
+/// Part a flat face whose outline runs along an edge and later back along it.
+///
+/// A cut right across a narrow strip, taken over corner by corner from its
+/// neighbours, leaves the strip's two ends in one outline, joined by nothing
+/// but that edge. They are two faces.
+fn part_at_doubled_edge(topo: &mut Topology, loop_id: LoopId) {
+    let Some(face) = topo.loops.get(loop_id).and_then(|lp| lp.face) else {
+        return;
+    };
+    if topo.faces[face].outer_loop != loop_id || !topo.faces[face].inner_loops.is_empty() {
+        return;
+    }
+    let edges: Vec<HalfEdgeId> = topo.loop_half_edges(loop_id).collect();
+    let from: Vec<_> = edges.iter().map(|&he| topo.half_edges[he].origin).collect();
+    let n = edges.len();
+    let doubled = (0..n)
+        .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
+        .find(|&(i, j)| from[i] == from[(j + 1) % n] && from[j] == from[i + 1]);
+    let Some((i, j)) = doubled else { return };
+    let between = edges[i + 1..j].to_vec();
+    let rest = [&edges[j + 1..], &edges[..i]].concat();
+    if between.len() < 3 || rest.len() < 3 {
+        return;
+    }
+    // Twice the area each end goes round, as a vector.
+    let area = |part: &[HalfEdgeId]| {
+        let at = |he: HalfEdgeId| topo.vertices[topo.half_edges[he].origin].point;
+        let o = at(part[0]);
+        part.windows(2)
+            .map(|w| (at(w[0]) - o).cross(at(w[1]) - o))
+            .fold(vcad_kernel_math::Vec3::zeros(), |sum, a| sum + a)
+    };
+    let (one, other) = (area(&between), area(&rest));
+    // Both the same way round: neither is a hole in the other, and it is not
+    // the seam of a round wall.
+    if one.dot(other) < 0.9 * one.norm() * other.norm() || one.norm() < 1e-12 {
+        return;
+    }
+    let (surface, orientation) = (topo.faces[face].surface_index, topo.faces[face].orientation);
+    let shell = topo.faces[face].shell;
+    for he in [edges[i], edges[j]] {
+        unlink_half_edge(topo, he);
+    }
+    let first = topo.add_loop(&rest);
+    topo.loops[first].face = Some(face);
+    topo.faces[face].outer_loop = first;
+    topo.loops.remove(loop_id);
+    let second = topo.add_loop(&between);
+    let new = topo.add_face(second, surface, orientation);
+    topo.faces[new].shell = shell;
+    part_at_doubled_edge(topo, first);
+    part_at_doubled_edge(topo, second);
+}
+
 fn collapse_degenerate_half_edges(topo: &mut Topology, tolerance: f64) {
     let he_ids: Vec<_> = topo.half_edges.keys().collect();
     for he_id in he_ids {
@@ -353,7 +663,7 @@ fn cleanup_loop_spikes(topo: &mut Topology, tolerance: f64) {
     }
 }
 
-fn pair_half_edges(topo: &mut Topology, tolerance: f64) {
+pub(crate) fn pair_half_edges(topo: &mut Topology, tolerance: f64) {
     // Use vertex IDs directly for matching (after vertex merging, IDs are canonical)
     // Also use position-based fallback with coarser tolerance for robustness
     use vcad_kernel_topo::VertexId;

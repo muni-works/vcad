@@ -4,6 +4,7 @@
 //! ON_SAME, or ON_OPPOSITE relative to the other solid. The boolean
 //! operation then selects which sub-faces to keep.
 
+use crate::flush::Flats;
 use vcad_kernel_geom::SurfaceKind;
 use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_primitives::BRepSolid;
@@ -178,13 +179,19 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
     let face = &topo.faces[face_id];
 
     // Collect outer loop vertices
-    let vertices: Vec<Point3> = topo
+    let mut vertices: Vec<Point3> = topo
         .loop_half_edges(face.outer_loop)
         .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
         .collect();
 
     if vertices.is_empty() {
         return Point3::origin();
+    }
+    // Two corners settled in one place leave an edge without a direction.
+    let mut distinct = vertices.clone();
+    distinct.dedup_by(|p, q| (*p - *q).norm() < 1e-9);
+    if distinct.len() > 3 {
+        vertices = distinct;
     }
 
     // Special case: circular disk face with a single seam vertex
@@ -1134,6 +1141,7 @@ fn find_coincident_classification(
     face_id: FaceId,
     probes: &[Point3],
     other: &BRepSolid,
+    flats: &(Flats, Flats),
 ) -> Option<FaceClassification> {
     if probes.is_empty() {
         return None;
@@ -1288,6 +1296,7 @@ fn find_coincident_classification(
             if self_area > 0.0
                 && other_area > self_area * 1.001
                 && reaches_outside(other, other_fid, brep, face_id)
+                && !crate::flush::covered_from(&flats.1, other_fid, &flats.0)
             {
                 one_sided = Some(FaceClassification::OnSameInner);
                 continue;
@@ -1298,7 +1307,15 @@ fn find_coincident_classification(
         }
     }
     // Only reached when no mutual coincidence was found anywhere.
-    one_sided
+    one_sided.or_else(|| {
+        // Several faces may cover together what none of them covers alone.
+        let cover = crate::flush::covered(&flats.0, face_id, &flats.1)?;
+        Some(match (cover.same, cover.reaches_past) {
+            (true, false) => FaceClassification::OnSame,
+            (true, true) => FaceClassification::OnSameInner,
+            (false, _) => FaceClassification::OnOpposite,
+        })
+    })
 }
 
 /// Does `outer`'s face keep boundary outside `inner`'s face once pulled 5%
@@ -1532,15 +1549,18 @@ pub fn classify_face(
     other: &BRepSolid,
     other_mesh: &TriangleMesh,
 ) -> FaceClassification {
-    classify_face_indexed(brep, face_id, other, &MeshRayIndex::new(other_mesh))
+    let flats = (Flats::of(brep), Flats::of(other));
+    classify_face_indexed(brep, face_id, other, &MeshRayIndex::new(other_mesh), &flats)
 }
 
-/// [`classify_face`] against a prebuilt ray index over the other solid's mesh.
-pub fn classify_face_indexed(
+/// [`classify_face`] against a prebuilt ray index over the other solid's mesh,
+/// and the flat faces of both.
+fn classify_face_indexed(
     brep: &BRepSolid,
     face_id: FaceId,
     other: &BRepSolid,
     index: &MeshRayIndex<'_>,
+    flats: &(Flats, Flats),
 ) -> FaceClassification {
     let other_mesh = index.mesh();
     let sample = face_sample_point(brep, face_id);
@@ -1565,7 +1585,7 @@ pub fn classify_face_indexed(
         );
     }
 
-    if let Some(c) = find_coincident_classification(brep, face_id, &probes, other) {
+    if let Some(c) = find_coincident_classification(brep, face_id, &probes, other, flats) {
         return c;
     }
 
@@ -1875,6 +1895,7 @@ pub fn classify_all_faces_with_mesh(
     };
 
     let index = MeshRayIndex::new(other_mesh);
+    let flats = (Flats::of(brep), Flats::of(other));
     brep.topology
         .faces
         .iter()
@@ -1884,7 +1905,7 @@ pub fn classify_all_faces_with_mesh(
             {
                 return (face_id, FaceClassification::Outside);
             }
-            let class = classify_face_indexed(brep, face_id, other, &index);
+            let class = classify_face_indexed(brep, face_id, other, &index, &flats);
             (face_id, class)
         })
         .collect()

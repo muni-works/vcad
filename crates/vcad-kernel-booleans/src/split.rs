@@ -31,6 +31,7 @@ fn cut_polyline_between(
     curve: &IntersectionCurve,
     entry_point: &Point3,
     exit_point: &Point3,
+    outline: Option<&[Point3]>,
 ) -> Vec<Point3> {
     let IntersectionCurve::Sampled(points) = curve else {
         return Vec::new();
@@ -108,6 +109,21 @@ fn cut_polyline_between(
         wrap.rotate_left(pivot);
         if rev {
             wrap.reverse();
+        }
+        // Where the curve bulges a little way out of a flat face, the longer
+        // way is the one on it, or on its edge if it has been cut already.
+        let on_face = |way: &[Point3]| {
+            outline.is_some_and(|o| {
+                !way.is_empty()
+                    && way.iter().all(|p| {
+                        coplanar_point_inside(o, p) || find_closest_edge_with_dist(o, p).1 < 1e-6
+                    })
+            })
+        };
+        match (on_face(&via), on_face(&wrap)) {
+            (true, false) => return via,
+            (false, true) => return wrap,
+            _ => {}
         }
         let wrapped = path_len(&wrap, entry_point, exit_point);
         if wrapped + 1e-9 < direct {
@@ -623,7 +639,20 @@ pub fn split_face_by_curve(
 
     // The cut edge between exit and entry follows the true intersection
     // curve when it is sampled (via points), not a single chord.
-    let via = cut_polyline_between(curve, entry_point, exit_point);
+    let outline = is_planar_face(brep, face_id).then_some(loop_verts.as_slice());
+    let via = cut_polyline_between(curve, entry_point, exit_point, outline);
+    let along_edge = |p: &Point3| find_closest_edge_with_dist(&loop_verts, p).1 < 1e-6;
+    let way = || std::iter::once(entry_point).chain(&via).chain([exit_point]);
+    let middles = way().zip(way().skip(1)).map(|(p, q)| *p + (*q - *p) * 0.5);
+    if outline.is_some()
+        && !via.is_empty()
+        && way().all(along_edge)
+        && middles.clone().all(|m| along_edge(&m))
+    {
+        return SplitResult {
+            sub_faces: vec![face_id],
+        };
+    }
 
     // How far the cut path departs from the straight entry→exit chord. A
     // curved cut (an ellipse where a bore meets an oblique face) bulges;
@@ -708,8 +737,12 @@ pub fn split_face_by_curve(
     // Everywhere else the chord stays the right proxy. Widening the probe to
     // all cuts admits genuine along-the-edge duplicates (it reopened the
     // rotated-blade union's unpaired half-edges, `zz_blade_union`).
+    //
+    // A side of the face can have corners on it, and a notch in it then ends on
+    // two edges in one line: nothing but its depth tells it from a duplicate.
     {
-        let mid_dist = if via.is_empty() || !same_edge_bite {
+        let notch = same_edge_bite || chord_bulge > 1e-3;
+        let mid_dist = if via.is_empty() || !notch {
             let mid = Point3::new(
                 0.5 * (entry_point.x + exit_point.x),
                 0.5 * (entry_point.y + exit_point.y),
@@ -1419,6 +1452,9 @@ fn coplanar_point_inside(polygon: &[Point3], p: &Point3) -> bool {
 /// Uses exact orient2d predicates for robust line-segment intersection detection.
 fn find_line_polygon_crossings(polygon: &[Point3], line: &vcad_kernel_geom::Line3d) -> Vec<Point3> {
     use vcad_kernel_math::predicates::{orient2d, Sign};
+    /// Two edges meeting on the line give their corner twice. No farther apart
+    /// than that: a face a few microns wide has to be cut as well.
+    const SAME: f64 = 1e-6;
 
     let n = polygon.len();
     if n < 3 {
@@ -1539,9 +1575,25 @@ fn find_line_polygon_crossings(polygon: &[Point3], line: &vcad_kernel_geom::Line
         // Avoid duplicate crossings at vertices
         let is_duplicate = crossings
             .iter()
-            .any(|c: &Point3| (*c - intersection).norm() < 0.01);
+            .any(|c: &Point3| (*c - intersection).norm() < SAME);
         if !is_duplicate {
             crossings.push(intersection);
+        }
+    }
+
+    // Where an edge runs along the line, the line leaves the inside at one of
+    // its ends and may enter again at the other.
+    let direction = line.direction.normalize();
+    let on_line = |p: &Point3| (*p - line.origin).cross(direction).norm() < 1e-7;
+    for i in 0..n {
+        let (a, b) = (polygon[i], polygon[(i + 1) % n]);
+        if (b - a).norm() < SAME || !on_line(&a) || !on_line(&b) {
+            continue;
+        }
+        for end in [a, b] {
+            if crossings.iter().all(|c| (*c - end).norm() >= SAME) {
+                crossings.push(end);
+            }
         }
     }
 
@@ -1691,6 +1743,117 @@ fn loop_points(brep: &BRepSolid, lp: LoopId) -> Vec<Point3> {
         .loop_half_edges(lp)
         .map(|he| brep.topology.vertices[brep.topology.half_edges[he].origin].point)
         .collect()
+}
+
+/// The points of a loop with those of `corners` lying on its edges among them.
+fn with_corners(brep: &BRepSolid, lp: LoopId, corners: [Point3; 2]) -> (Vec<Point3>, [usize; 2]) {
+    let mut points = loop_points(brep, lp);
+    let place = |points: &[Point3], p: &Point3| points.iter().position(|q| (*q - *p).norm() < 1e-6);
+    for p in corners {
+        if place(&points, &p).is_none() {
+            let (edge, _) = find_closest_edge_with_dist(&points, &p);
+            points.insert(edge + 1, p);
+        }
+    }
+    let at = corners.map(|p| place(&points, &p).unwrap_or(0));
+    (points, at)
+}
+
+/// Split a planar face along two polylines that each run from its outer
+/// boundary to the same hole. The hole ends up between the two pieces.
+pub(crate) fn split_planar_face_through_hole(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    hole: LoopId,
+    ways: [&[Point3]; 2],
+) -> SplitResult {
+    let whole = SplitResult {
+        sub_faces: vec![face_id],
+    };
+    let face = &brep.topology.faces[face_id];
+    let (surface_index, orientation, shell) = (face.surface_index, face.orientation, face.shell);
+    let others: Vec<LoopId> = face
+        .inner_loops
+        .iter()
+        .copied()
+        .filter(|&lp| lp != hole)
+        .collect();
+    let (outer, [a0, a1]) = with_corners(brep, face.outer_loop, ways.map(|w| w[0]));
+    let (mut rim, [mut b0, mut b1]) = with_corners(brep, hole, ways.map(|w| w[w.len() - 1]));
+    if a0 == a1 || b0 == b1 {
+        return whole;
+    }
+    let winding = |pts: &[Point3]| {
+        (1..pts.len() - 1)
+            .map(|i| (pts[i] - pts[0]).cross(pts[i + 1] - pts[0]))
+            .fold(Vec3::zeros(), |sum, n| sum + n)
+    };
+    let normal = winding(&outer);
+    if normal.norm() < 1e-12 {
+        return whole;
+    }
+    // A hole winds against its face.
+    if winding(&rim).dot(normal) > 0.0 {
+        rim.reverse();
+        (b0, b1) = (rim.len() - 1 - b0, rim.len() - 1 - b1);
+    }
+    let walk = |points: &[Point3], start: usize, end: usize| {
+        let steps = (end + points.len() - start) % points.len();
+        (0..=steps)
+            .map(|k| points[(start + k) % points.len()])
+            .collect::<Vec<_>>()
+    };
+    let between = |way: &[Point3]| way[1..way.len() - 1].to_vec();
+    let back = |way: &[Point3]| between(way).into_iter().rev().collect::<Vec<_>>();
+    let pieces = [
+        [
+            walk(&outer, a0, a1),
+            between(ways[1]),
+            walk(&rim, b1, b0),
+            back(ways[0]),
+        ]
+        .concat(),
+        [
+            walk(&outer, a1, a0),
+            between(ways[0]),
+            walk(&rim, b0, b1),
+            back(ways[1]),
+        ]
+        .concat(),
+    ];
+    if pieces
+        .iter()
+        .any(|p| is_sliver(p) || winding(p).dot(normal) <= 0.0)
+    {
+        return whole;
+    }
+    let u = (outer[1] - outer[0]).normalize();
+    let v = normal.normalize().cross(u);
+    let flat = |p: &Point3| ((*p - outer[0]).dot(u), (*p - outer[0]).dot(v));
+    let first: Vec<(f64, f64)> = pieces[0].iter().map(flat).collect();
+    let faces = pieces.map(|p| create_face_from_points(brep, &p, surface_index, orientation));
+    for lp in others {
+        let points = loop_points(brep, lp);
+        let inside = points.first().is_some_and(|p| {
+            let (x, y) = flat(p);
+            point_in_polygon_2d(x, y, &first)
+        });
+        let home = faces[usize::from(!inside)];
+        brep.topology.loops[lp].face = Some(home);
+        brep.topology.faces[home].inner_loops.push(lp);
+    }
+    if let Some(shell) = shell {
+        let list = &mut brep.topology.shells[shell].faces;
+        list.retain(|&f| f != face_id);
+        list.extend(faces);
+        for f in faces {
+            brep.topology.faces[f].shell = Some(shell);
+        }
+    }
+    brep.topology.faces.remove(face_id);
+    SplitResult {
+        sub_faces: faces.to_vec(),
+    }
 }
 
 /// Cut the piece between a hole and a polyline from one point of its rim to
@@ -2165,14 +2328,12 @@ pub fn split_planar_face_by_circle(
 
                     // Add twin edges between inner disk and hole (a merged
                     // lune/union pair shares only its arc; sewing pairs it).
-                    for i in 0..if merged.is_some() {
-                        0
-                    } else {
-                        segments as usize
-                    } {
-                        let inner_he = inner_hes[i];
-                        let outer_he = hole_hes[(segments as usize - 1 - i) % segments as usize];
-                        brep.topology.add_edge(inner_he, outer_he);
+                    if merged.is_none() {
+                        let n = inner_hes.len();
+                        for i in 0..n {
+                            let hole_he = hole_hes[(2 * n - 2 - i) % n];
+                            brep.topology.add_edge(inner_hes[i], hole_he);
+                        }
                     }
 
                     // Add faces to shell
@@ -2442,16 +2603,14 @@ pub fn split_planar_face_by_circle(
 
     // Add twin edges between inner face circle and outer face hole
     // (they share the same physical edges but with opposite orientation)
-    for i in 0..if merged.is_some() {
-        0
-    } else {
-        segments as usize
-    } {
-        let inner_he = inner_hes[i];
-        // The outer hole is reversed, so we need to match edges correctly
-        // inner_hes[i] corresponds to outer_inner_hes[segments - 1 - i]
-        let outer_he = hole_hes[(segments as usize - 1 - i) % segments as usize];
-        brep.topology.add_edge(inner_he, outer_he);
+    if merged.is_none() {
+        // The hole runs the other way round: the edge from point i to i + 1
+        // starts at i + 1 there, which is entry n - 2 - i.
+        let n = inner_hes.len();
+        for i in 0..n {
+            let hole_he = hole_hes[(2 * n - 2 - i) % n];
+            brep.topology.add_edge(inner_hes[i], hole_he);
+        }
     }
 
     // Add the new faces to the shell
@@ -2498,15 +2657,14 @@ pub fn split_ruled_wall_at_plane(
         .topology
         .loop_half_edges(face.outer_loop)
         .map(|he| brep.topology.vertices[brep.topology.half_edges[he].origin].point)
+        // The neighbour, cut before, can have left a corner on a side edge.
+        .filter(|p| (*p - origin).dot(normal).abs() >= 1e-6)
         .collect();
     let n = verts.len();
     if n < 4 || !n.is_multiple_of(2) {
         return None;
     }
     let height: Vec<f64> = verts.iter().map(|v| (*v - origin).dot(normal)).collect();
-    if height.iter().any(|h| h.abs() < 1e-6) {
-        return None;
-    }
     let crossings: Vec<usize> = (0..n)
         .filter(|&i| (height[i] > 0.0) != (height[(i + 1) % n] > 0.0))
         .collect();
@@ -3280,6 +3438,35 @@ fn find_circle_polygon_intersections(
     intersections
 }
 
+/// Add the corners of a polygon that a circle passes a hair's breadth away from
+/// to its `intersections`. The face has nothing but a point there.
+fn add_grazed_corners(
+    intersections: &mut Vec<CirclePolygonIntersection>,
+    corners: &[Point3],
+    polygon_2d: &[(f64, f64)],
+    (cx, cy): (f64, f64),
+    circle: &vcad_kernel_geom::Circle3d,
+) {
+    const HAIR: f64 = 1e-5;
+    for (i, (corner, &(x, y))) in corners.iter().zip(polygon_2d).enumerate() {
+        let near =
+            |c: &CirclePolygonIntersection| (c.point_2d.0 - x).hypot(c.point_2d.1 - y) < 0.01;
+        if ((x - cx).hypot(y - cy) - circle.radius).abs() > HAIR || intersections.iter().any(near) {
+            continue;
+        }
+        intersections.push(CirclePolygonIntersection {
+            point: *corner,
+            point_2d: (x, y),
+            edge_index: i,
+            t_along_edge: 0.0,
+            angle: (y - cy)
+                .atan2(x - cx)
+                .rem_euclid(2.0 * std::f64::consts::PI),
+        });
+    }
+    intersections.sort_by(|a, b| a.angle.total_cmp(&b.angle));
+}
+
 /// Split a planar face along an arc where a circle partially intersects it.
 ///
 /// When a circle only partially overlaps a polygon face, this function:
@@ -3368,7 +3555,7 @@ pub fn split_planar_face_by_arc(
     let center_2d = project(&circle.center);
 
     // Find circle-polygon intersections
-    let intersections = find_circle_polygon_intersections(
+    let mut intersections = find_circle_polygon_intersections(
         &loop_verts,
         &poly_2d,
         center_2d,
@@ -3377,6 +3564,9 @@ pub fn split_planar_face_by_arc(
         u_axis,
         v_axis,
     );
+    if intersections.len() >= 2 {
+        add_grazed_corners(&mut intersections, &loop_verts, &poly_2d, center_2d, circle);
+    }
 
     // Fewer than 2 crossings: the circle doesn't cross the boundary at all
     // (fully inside/outside, handled by the caller) or only grazes it.
@@ -3678,13 +3868,7 @@ pub fn split_planar_face_by_arc(
         .topology
         .add_face(face2_loop, surface_index, orientation);
 
-    // Add twin edges for the chord (shared edge between face1 and face2)
-    // In face1, the chord goes from inside_end to inside_start (first edge after arc)
-    // In face2, the chord goes from inside_start to inside_end (last edge)
-    // These need to be matched correctly based on which edges share the intersection vertices
-    let chord_he1 = face1_hes[0]; // First edge of face1 starts at inside_end
-    let chord_he2 = face2_hes[face2_hes.len() - 1]; // Last edge of face2 ends at inside_end
-    brep.topology.add_edge(chord_he1, chord_he2);
+    // The two faces share the arc. Sewing pairs its edges by their end points.
 
     // Add faces to shell
     if let Some(shell_id) = brep.topology.faces[face_id].shell {
@@ -3847,9 +4031,16 @@ fn split_planar_face_by_multi_arc(
     let mut before_in = vec![false; m];
     for ci in 0..m {
         let k = seq_pos[ci];
-        let next = seq[(k + 1) % seq_len].0;
-        let prev = seq[(k + seq_len - 1) % seq_len].0;
         let here = seq[k].0;
+        // A contact at a corner has that corner for a neighbour, which tells
+        // nothing about the boundary beyond it.
+        let beyond = |step: usize| {
+            (1..seq_len)
+                .map(|i| seq[(k + i * step) % seq_len].0)
+                .find(|p| (p.0 - here.0).hypot(p.1 - here.1) > 1e-6)
+                .unwrap_or(here)
+        };
+        let (next, prev) = (beyond(1), beyond(seq_len - 1));
         entering[ci] = inside_disk(((here.0 + next.0) / 2.0, (here.1 + next.1) / 2.0));
         before_in[ci] = inside_disk(((here.0 + prev.0) / 2.0, (here.1 + prev.1) / 2.0));
     }
@@ -4432,6 +4623,7 @@ pub fn split_planar_face(
                 let spans = select_crossing_spans(&loop_verts, &crossings, entry, exit, |a, b| {
                     cutter_reaches(line, a, b)
                 });
+
                 let mut sub_faces = vec![face_id];
                 for (from, to) in spans {
                     // A grazing line (both crossings at one vertex) is a
@@ -7097,6 +7289,10 @@ pub fn split_cylindrical_face(
                 .or_else(|| crate::cyl_band::split_cylindrical_face_by_patch(brep, face_id, points))
                 .or_else(|| {
                     crate::cyl_band::split_cylindrical_face_by_open_loop(brep, face_id, points)
+                })
+                // A hole reaching over the wall's end by less than half.
+                .or_else(|| {
+                    crate::cyl_band::split_cylindrical_face_by_outline(brep, face_id, points)
                 }) {
                 Some(result) => result,
                 None => {

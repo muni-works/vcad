@@ -230,6 +230,18 @@ const TUBE_WITH_SLOT: &str = r#"[root
 fn a_through_wall_slot_leaves_closed_sections() {
     let mesh = mesh_of(TUBE_WITH_SLOT);
 
+    // The slot is there at all: 0.5 % of the tube.
+    let volume: f64 = (mesh.indices.as_chunks::<3>().0.iter())
+        .map(|t| {
+            let [a, b, c] = t.map(|i| vert(&mesh, i));
+            (a[0] * (b[1] * c[2] - b[2] * c[1])
+                + a[1] * (b[2] * c[0] - b[0] * c[2])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                / 6.0
+        })
+        .sum();
+    assert!((volume - 10352.7).abs() < 0.5, "{volume}");
+
     // Adapted from rana's tools/slice-check.py: a manifold check asks whether
     // the whole mesh is watertight; this asks the question that actually
     // stops a print — at height z, do the triangle/plane intersections join

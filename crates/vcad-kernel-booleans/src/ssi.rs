@@ -1001,7 +1001,7 @@ fn parallel_cylinders(a: &CylinderSurface, b: &CylinderSurface) -> IntersectionC
 /// The marching sampler this replaces returned an unordered point cloud,
 /// which no splitter can follow: a blind radial hole into a cylinder lost
 /// its floor and fell back to a mesh boolean (the K1 counterbore).
-/// Partial overlaps (`d + r > R`) keep the old path.
+/// Where the small one only partly enters (`d + r > R`) it is one loop.
 fn perpendicular_unequal_cylinders(
     a: &CylinderSurface,
     b: &CylinderSurface,
@@ -1018,10 +1018,27 @@ fn perpendicular_unequal_cylinders(
     let d = delta.dot(e2);
     let s0 = -delta.dot(ax_small);
     let c = small.center + s0 * ax_small;
-    if d.abs() + r > rr - 1e-9 * rr {
-        return None;
-    }
     let n = ellipse_samples(r);
+    if d.abs() + r > rr - 1e-9 * rr {
+        // The small one runs only partly through the big one: one loop round
+        // the part of it inside, there and back along its length. It turns
+        // where the two walls touch, so step it by the angle of the turn.
+        let sin_turn = (rr - d.abs()) / r;
+        if !(-1.0 + 1e-6..=1.0 - 1e-6).contains(&sin_turn) {
+            return None;
+        }
+        let side = if d < 0.0 { -1.0 } else { 1.0 };
+        let half = std::f64::consts::FRAC_PI_2 + sin_turn.asin();
+        let points = (0..=2 * n).map(|i| {
+            let turn = std::f64::consts::PI * (i % (2 * n)) as f64 / n as f64;
+            let phi = half * turn.cos() - std::f64::consts::FRAC_PI_2;
+            let lateral = d.abs() + r * phi.sin();
+            let s = (rr * rr - lateral * lateral).max(0.0).sqrt() * turn.sin().signum();
+            let s = if i % n == 0 { 0.0 } else { s };
+            c + r * phi.cos() * ax_big + side * r * phi.sin() * e2 + s * ax_small
+        });
+        return Some(IntersectionCurve::Sampled(points.collect()));
+    }
     let mut plus = Vec::with_capacity(n + 1);
     let mut minus = Vec::with_capacity(n + 1);
     for i in 0..=n {
@@ -1050,27 +1067,24 @@ fn cylinder_cylinder(a: &CylinderSurface, b: &CylinderSurface) -> IntersectionCu
         return parallel_cylinders(a, b);
     }
 
-    // Only the perpendicular intersecting equal-radii case has a clean
-    // analytic form. Everything else: fall through to the marching sampler
+    // Only equal radii with intersecting axes have a clean analytic form.
+    // Everything else: fall through to the marching sampler
     // with a denser grid than the catch-all.
     if dot_ab.abs() <= 1e-6 && (a.radius - b.radius).abs() > 1e-6 {
         if let Some(curve) = perpendicular_unequal_cylinders(a, b) {
             return curve;
         }
     }
-    if dot_ab.abs() > 1e-6 || (a.radius - b.radius).abs() > 1e-6 {
+    if (a.radius - b.radius).abs() > 1e-6 {
         return marching_ssi(a as &dyn Surface, b as &dyn Surface, 64);
     }
 
-    // Closest points on the two axis lines. With perpendicular axes
-    // (dot_ab ≈ 0) the linear system simplifies: t along axis_a, s along
-    // axis_b that minimise |c_a + t·axis_a − c_b − s·axis_b|² are
-    // t = (c_b − c_a)·axis_a, s = (c_a − c_b)·axis_b.
+    // Closest points on the two axis lines.
     let cb_minus_ca = b.center - a.center;
-    let t = cb_minus_ca.dot(*axis_a);
-    let s = -cb_minus_ca.dot(*axis_b);
-    let p_a = a.center + t * (*axis_a);
-    let p_b = b.center + s * (*axis_b);
+    let (da, db) = (cb_minus_ca.dot(*axis_a), cb_minus_ca.dot(*axis_b));
+    let sin_sq = 1.0 - dot_ab * dot_ab;
+    let p_a = a.center + (da - dot_ab * db) / sin_sq * (*axis_a);
+    let p_b = b.center + (dot_ab * da - db) / sin_sq * (*axis_b);
     let skew_distance = (p_a - p_b).norm();
 
     // Skew (axes don't actually intersect) — sample.
@@ -1078,22 +1092,21 @@ fn cylinder_cylinder(a: &CylinderSurface, b: &CylinderSurface) -> IntersectionCu
         return marching_ssi(a as &dyn Surface, b as &dyn Surface, 64);
     }
 
-    // Perpendicular intersecting axes, equal radii. The SSI is two ellipses
-    // on planes spanned by `axis_a ± axis_b`. Parametrise each on cylinder A:
+    // Intersecting axes, equal radii. The SSI is two ellipses, on the planes
+    // through the meeting point that halve the angle between the axes.
+    // Parametrise each on cylinder A:
     //
-    //     point(θ) = p_intersect + r·cos(θ)·ref_a + r·sin(θ)·y_a ± r·cos(θ)·axis_a
+    //     point(θ) = p_intersect + r·cos(θ)·ref_a + r·sin(θ)·y_a + k·r·cos(θ)·axis_a
     //
-    // Here `ref_a` is a unit vector perpendicular to `axis_a` chosen along
-    // `axis_b` (so v=0 in cylinder-B's frame ↔ θ=π/2 on cylinder-A's surface).
+    // Here `ref_a` is the unit vector perpendicular to `axis_a` in the plane of
+    // the two axes, and `k` is how steeply the halving plane leans along A:
+    // ±1 for perpendicular axes.
     let p_intersect = p_a;
     let r = a.radius;
-
-    // Build the orthonormal frame on cylinder A that aligns its u-axis with
-    // axis_b. ref_a points along axis_b (perpendicular to axis_a since the
-    // axes are perpendicular). y_a = axis_a × ref_a closes the right-handed
-    // frame. With this choice θ=0 on A's surface lies on B's axis line.
-    let ref_a = Vec3::new(axis_b.x, axis_b.y, axis_b.z);
+    let ref_a: Vec3 = (*axis_b - dot_ab * *axis_a) / sin_sq.sqrt();
     let y_a = axis_a.cross(ref_a);
+    let lean_plus = (1.0 + dot_ab) / sin_sq.sqrt();
+    let lean_minus = (dot_ab - 1.0) / sin_sq.sqrt();
 
     let n_samples = 64;
     let mut curve_plus = Vec::with_capacity(n_samples + 1);
@@ -1103,10 +1116,9 @@ fn cylinder_cylinder(a: &CylinderSurface, b: &CylinderSurface) -> IntersectionCu
         let (sin_t, cos_t) = theta.sin_cos();
         // Lateral offset on A's surface at angle θ measured from axis_b.
         let lateral = r * cos_t * ref_a + r * sin_t * y_a;
-        // Axial offset along axis_a: ±r·cos(θ).
         let axial = r * cos_t * (*axis_a);
-        curve_plus.push(p_intersect + lateral + axial);
-        curve_minus.push(p_intersect + lateral - axial);
+        curve_plus.push(p_intersect + lateral + lean_plus * axial);
+        curve_minus.push(p_intersect + lateral + lean_minus * axial);
     }
 
     IntersectionCurve::TwoSampled(curve_plus, curve_minus)

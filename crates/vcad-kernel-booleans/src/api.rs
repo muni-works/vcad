@@ -5,7 +5,7 @@ use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_tessellate::{mesh_surface_deviation, tessellate_brep, TriangleMesh};
 
 use crate::bbox;
-use crate::pipeline::{brep_boolean, non_overlapping_boolean};
+use crate::pipeline::{brep_boolean, non_overlapping_boolean, Refused};
 use crate::ssi::SsiError;
 use crate::validate::{validate_boolean_result, ValidityError};
 
@@ -428,7 +428,8 @@ enum Recut {
 ///
 /// A refused cut leaves its face whole, and the result can close all the same,
 /// a piece short. Carried out, it can go wrong elsewhere. A first result that is
-/// open stays as it is, for the checks after this one. A closed one stands if
+/// open is replaced only by a second that closes and matches the mesh boolean;
+/// otherwise it is left to the checks after this one. A closed one stands if
 /// the second closes too and is the same solid. Otherwise the mesh boolean of
 /// the same operands decides. A result matches it if their volumes agree within
 /// [`SAME_VOLUME`] and their surfaces nowhere lie further apart than
@@ -454,9 +455,7 @@ fn recut_beside_holes(
 ) -> Result<Recut, BooleanError> {
     /// Triangles of both operands the mesh boolean may take on.
     const MOST_TRIANGLES: usize = 20_000;
-    let Some(first) = closed_volume(result_mesh) else {
-        return Ok(Recut::Keep);
-    };
+    let first = closed_volume(result_mesh);
     // Test hook: no drawing is known that runs into a limit, or where the
     // second try alone stays open and the first is wrong.
     let forced = std::env::var("VCAD_FORCE_UNSETTLED").unwrap_or_default();
@@ -466,20 +465,31 @@ fn recut_beside_holes(
     } else {
         1000 + 4 * faces
     };
-    let mut unsound = false;
+    let mut refused = Refused::default();
     let again = crate::split::carrying_out_cuts_beside_holes(most_faces, || {
-        brep_boolean(solid_a, solid_b, op, segments, &mut unsound)
+        brep_boolean(solid_a, solid_b, op, segments, &mut refused)
     });
-    let Some(again) = again else {
-        return Err(BooleanError::Unsettled);
+    // What there is to say where nothing more can be found out.
+    let unsettled = || match first {
+        Some(_) => Err(BooleanError::Unsettled),
+        None => Ok(Recut::Keep),
     };
-    let again = again.ok().filter(|_| !unsound).and_then(|again| {
-        let mesh = again.to_mesh(segments);
-        closed_volume(&mesh)
-            .filter(|_| forced != "open")
-            .map(|volume| (again, mesh, volume))
-    });
-    if let Some((_, again_mesh, second)) = &again {
+    let Some(again) = again else {
+        return unsettled();
+    };
+    let again = again
+        .ok()
+        .filter(|_| !refused.sphere && !refused.facets)
+        .and_then(|again| {
+            let mesh = again.to_mesh(segments);
+            closed_volume(&mesh)
+                .filter(|_| forced != "open")
+                .map(|volume| (again, mesh, volume))
+        });
+    if first.is_none() && again.is_none() {
+        return Ok(Recut::Keep);
+    }
+    if let (Some(first), Some((_, again_mesh, second))) = (first, &again) {
         if (second - first).abs() <= 1e-6 * first.abs()
             && mesh_surface_deviation(result_mesh, again_mesh).is_some_and(|d| d <= SAME_SURFACE)
         {
@@ -493,12 +503,15 @@ fn recut_beside_holes(
     });
     let triangles = (mesh_a.indices.len() + mesh_b.indices.len()) / 3;
     if forced == "mesh" || triangles > MOST_TRIANGLES {
-        return Err(BooleanError::Unsettled);
+        return unsettled();
     }
-    let referee = closed_mesh_fallback(&mesh_a, &mesh_b, op, quadrics, segments)
-        .map_err(|_| BooleanError::Unsettled)?;
+    let Ok(referee) = closed_mesh_fallback(&mesh_a, &mesh_b, op, quadrics, segments) else {
+        return unsettled();
+    };
     let referee_mesh = referee.to_mesh(segments);
-    let volume = closed_volume(&referee_mesh).ok_or(BooleanError::Unsettled)?;
+    let Some(volume) = closed_volume(&referee_mesh) else {
+        return unsettled();
+    };
     // How far off in volume, if it matches.
     let matches = |mesh: &TriangleMesh, own: f64| {
         let off = (own - volume).abs();
@@ -511,7 +524,8 @@ fn recut_beside_holes(
         }
         (off <= SAME_VOLUME * volume.abs() && apart <= SAME_SURFACE).then_some(off)
     };
-    let first = matches(result_mesh, first);
+    let open = first.is_none();
+    let first = first.and_then(|first| matches(result_mesh, first));
     let Some((again, again_mesh, second)) = again else {
         return Ok(match first {
             Some(_) => Recut::Keep,
@@ -519,11 +533,33 @@ fn recut_beside_holes(
         });
     };
     match (first, matches(&again_mesh, second)) {
+        (None, None) if open => Ok(Recut::Keep),
         (None, None) => Err(BooleanError::Unsettled),
         (Some(first), Some(second)) if second < first => Ok(Recut::Take(again, again_mesh)),
         (None, Some(_)) => Ok(Recut::Take(again, again_mesh)),
         (Some(_), _) => Ok(Recut::Keep),
     }
+}
+
+/// Whether two parts, one of them finely faceted, are worth cutting exactly:
+/// neither has thousands of faces, and few faces of one lie near faces of the
+/// other.
+///
+/// A swept tool cutting a corner off a machined part is such a case, and so is
+/// joining it with the next tool: once either is triangles, so is the part.
+/// The time goes with the pairs of faces, so the limit is on those.
+fn facets_meet_few_faces(a: &BRepSolid, b: &BRepSolid, segments: u32) -> bool {
+    const MOST_FACES: usize = 2000;
+    const MOST_PAIRS: usize = 1000;
+    if a.topology.faces.len().max(b.topology.faces.len()) > MOST_FACES {
+        return false;
+    }
+    // Counted the way the pipeline does, with full circles as polylines: the
+    // box around a round face with a single corner is no box at all.
+    let (mut a, mut b) = (a.clone(), b.clone());
+    crate::freeze::freeze_circle_loops(&mut a, segments);
+    crate::freeze::freeze_circle_loops(&mut b, segments);
+    bbox::find_candidate_face_pairs(&a, &b).len() <= MOST_PAIRS
 }
 
 fn boolean_op_reported_untimed(
@@ -571,13 +607,20 @@ fn boolean_op_reported_untimed(
     // Unrefined, like the soup path: the membrane/watertightness passes
     // are quadratic-ish in triangle count and were the next ~60 s on the
     // field file, while the BSP result on clean planar input is closed.
-    if crate::mesh::is_dense_faceted(solid_a) || crate::mesh::is_dense_faceted(solid_b) {
+    // Not where only a small patch of the facets is near the other part: that
+    // is quick, and the part stays exact.
+    let on_triangles = || {
         let mesh_a = tessellate_brep(solid_a, segments);
         let mesh_b = tessellate_brep(solid_b, segments);
         let result = mesh_fallback(&mesh_a, &mesh_b, op, &quadrics, false)?;
         let report =
             BooleanReport::degraded(op, DegradeReason::FacetedOperand).with_result(&result);
-        return Ok((result, report));
+        Ok((result, report))
+    };
+    if (crate::mesh::is_dense_faceted(solid_a) || crate::mesh::is_dense_faceted(solid_b))
+        && !facets_meet_few_faces(solid_a, solid_b, segments)
+    {
+        return on_triangles();
     }
 
     // Flag arrangements the splitters provably cannot represent. This is a
@@ -592,9 +635,13 @@ fn boolean_op_reported_untimed(
     // `sphere_unrepresentable` reports the one unsound path the pipeline
     // can only detect from the inside: a spherical face cut by intersecting
     // circles, which the cap splitter cannot partition.
-    let mut sphere_unrepresentable = false;
+    let mut refused = Refused::default();
     crate::split::take_refused_beside_hole();
-    let mut result = brep_boolean(solid_a, solid_b, op, segments, &mut sphere_unrepresentable)?;
+    let mut result = brep_boolean(solid_a, solid_b, op, segments, &mut refused)?;
+    if refused.facets {
+        return on_triangles();
+    }
+    let sphere_unrepresentable = refused.sphere;
     let mut result_mesh = result.to_mesh(segments);
     if crate::split::take_refused_beside_hole() && !sphere_unrepresentable {
         match recut_beside_holes(solid_a, solid_b, op, segments, &quadrics, &result_mesh)? {
@@ -857,11 +904,15 @@ fn boolean_op_reported_untimed(
     // their outlines meet a hairline can stay open. Such a pair is offered to
     // the swap as soon as it isn't closed.
     let open_bars = equal_bars && result_open_edges > 0;
+    // Neither count nor width alone tells a torn result from a good one with
+    // hairline seams, but dozens of open edges whose rails stand visibly apart
+    // are no seam: a wall whose cut could not be carried out ends up like that.
+    let torn = result_open_edges >= TORN_EDGES && max_open_edge_gap(&result_mesh) > TORN_GAP;
     if std::env::var_os("VCAD_BOOLEAN_WARN").is_some() {
         eprintln!(
             "vcad boolean: {op:?} swap gate: flagged={flagged} sphere={sphere_unrepresentable} \
              inverted={inverted} wide_cracks={wide_cracks} (gap {:.6}) missed_cut={missed_cut} \
-             doubled={doubled_difference} open={result_open_edges} over={}",
+             doubled={doubled_difference} torn={torn} open={result_open_edges} over={}",
             max_open_edge_gap(&result_mesh),
             result_structure.overused_edges
         );
@@ -917,13 +968,15 @@ fn boolean_op_reported_untimed(
             }
         }
     }
+
     if !(flagged
         || sphere_unrepresentable
         || inverted
         || wide_cracks
         || missed_cut
         || doubled_difference
-        || open_bars)
+        || open_bars
+        || torn)
     {
         return Ok(keep(result));
     }
@@ -1039,6 +1092,12 @@ pub fn repair_export_mesh(brep: &BRepSolid, mesh: &mut TriangleMesh) {
 /// multi-tool reproducer) measure 2.9–4.0 mm. The threshold sits an
 /// order of magnitude clear of both neighbours.
 const WIDE_CRACK_GAP: f64 = 0.5;
+
+/// Fewest open edges, and least distance (mm) between their rails, of a result
+/// that is torn rather than seamed.
+const TORN_EDGES: usize = 32;
+/// See [`TORN_EDGES`].
+const TORN_GAP: f64 = 0.05;
 
 /// Width of the crack in this mesh, if it is a genuine gap (over 0.5 mm)
 /// and not a hairline seam. Measure the mesh as tessellated: a repair for

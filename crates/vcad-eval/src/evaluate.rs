@@ -3252,6 +3252,14 @@ fn cut_chain(base: Solid, tools: &[Solid]) -> Result<Solid, EvalError> {
                 let opened_by_joining =
                     || merged.open_edges() > 0 && tools.iter().all(|t| t.open_edges() == 0);
                 if !opened_by_joining() || !batched.is_closed() {
+                    // Two tools that touch can leave a face of their joint
+                    // without a neighbour. One at a time they may cut clean.
+                    if loose_edges(&batched) > 0 {
+                        let by_tool = tools.iter().fold(base, |acc, t| acc.difference(t));
+                        let clean = by_tool.fidelity() == SolidFidelity::Analytic
+                            && loose_edges(&by_tool) == 0;
+                        return Ok(if clean { by_tool } else { batched });
+                    }
                     return Ok(batched);
                 }
                 unconfirmed = Some(batched);
@@ -3279,6 +3287,31 @@ fn cut_chain(base: Solid, tools: &[Solid]) -> Result<Solid, EvalError> {
         return closed_or_error(acc, gap);
     }
     Ok(acc)
+}
+
+/// Edges of a true B-rep that don't join two faces, by where they end. 0 for
+/// a mesh.
+fn loose_edges(solid: &Solid) -> usize {
+    let Some(brep) = solid.as_brep() else {
+        return 0;
+    };
+    let topo = &brep.topology;
+    let end = |v| {
+        let p = topo.vertices[v].point;
+        [p.x, p.y, p.z].map(|c: f64| (c * 1e5).round() as i64)
+    };
+    let mut uses: HashMap<_, usize> = HashMap::new();
+    for face in topo.faces.values() {
+        for &l in std::iter::once(&face.outer_loop).chain(&face.inner_loops) {
+            for he in topo.loop_half_edges(l) {
+                let half = &topo.half_edges[he];
+                let Some(next) = half.next else { continue };
+                let (a, b) = (end(half.origin), end(topo.half_edges[next].origin));
+                *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+    }
+    uses.values().filter(|n| *n % 2 == 1).count()
 }
 
 /// The part cut tool by tool, unless it has a wide gap as well, like the
@@ -3328,10 +3361,28 @@ impl BatchBudget {
             Some(brep) => brep.topology.half_edges.len() as u64,
             None => 3 * s.num_triangles() as u64,
         };
+        // The part of a solid that lies within the other's box. A union pairs
+        // up nothing else.
+        let near = |s: &Solid, other: &Solid| match s.as_brep() {
+            Some(brep) => {
+                let (lo, hi) = other.bounding_box();
+                let topo = &brep.topology;
+                let within =
+                    |p: [f64; 3]| (0..3).all(|k| p[k] >= lo[k] - 0.1 && p[k] <= hi[k] + 0.1);
+                topo.half_edges
+                    .values()
+                    .filter(|he| {
+                        let p = topo.vertices[he.origin].point;
+                        within([p.x, p.y, p.z])
+                    })
+                    .count() as u64
+            }
+            None => size(s),
+        };
         // Every solid is walked once, and the pairs between two large ones
         // start to count from a few hundred half-edges on.
-        let (a, b) = (size(a), size(b));
-        let cost = a + b + a.saturating_mul(b) / 500;
+        let pairs = near(a, b).saturating_mul(near(b, a));
+        let cost = size(a) + size(b) + pairs / 500;
         let fits = cost <= self.left;
         self.left = self.left.saturating_sub(cost);
         fits

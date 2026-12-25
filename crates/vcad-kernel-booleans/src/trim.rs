@@ -139,11 +139,662 @@ pub fn point_in_polygon(point: &Point2, polygon: &[Point2]) -> bool {
 /// Projects the point into the face's (u,v) parameter space and tests
 /// against the face's trim loops.
 pub fn point_in_face(brep: &BRepSolid, face_id: FaceId, point_3d: &Point3) -> bool {
-    let r = point_in_face_inner(brep, face_id, point_3d);
-    if !r && std::env::var("VCAD_PIF_DEBUG").is_ok() {
-        eprintln!("pif FALSE {face_id:?} p {point_3d:?}");
+    FaceProbe::new(brep, face_id).contains(point_3d)
+}
+
+/// A face to test many points against: what the test needs of the face's
+/// outline is worked out once, when the first point asks for it.
+pub(crate) struct FaceProbe<'a> {
+    brep: &'a BRepSolid,
+    face_id: FaceId,
+    /// Corners of the outer loop.
+    outer: Vec<Point3>,
+    /// The corners with near-duplicates dropped.
+    unique: std::cell::OnceCell<Vec<Point3>>,
+    /// Whether a round wall or cone runs between two level rims all the way
+    /// round.
+    full_band: std::cell::OnceCell<bool>,
+    /// The face as a band all the way round, if it is one.
+    band: std::cell::OnceCell<Option<crate::cyl_band::FullWrap>>,
+    outline: std::cell::OnceCell<UvOutline>,
+}
+
+/// A face's loops in its surface's parameters, unwrapped at the cuts.
+struct UvOutline {
+    outer: Vec<Point2>,
+    inner: Vec<Vec<Point2>>,
+    u_cut: f64,
+    v_cut: f64,
+}
+
+impl<'a> FaceProbe<'a> {
+    pub(crate) fn new(brep: &'a BRepSolid, face_id: FaceId) -> Self {
+        let topo = &brep.topology;
+        let outer = topo
+            .loop_half_edges(topo.faces[face_id].outer_loop)
+            .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
+            .collect();
+        Self {
+            brep,
+            face_id,
+            outer,
+            unique: std::cell::OnceCell::new(),
+            full_band: std::cell::OnceCell::new(),
+            band: std::cell::OnceCell::new(),
+            outline: std::cell::OnceCell::new(),
+        }
     }
-    r
+
+    /// Whether a point on the face's surface lies on the face.
+    pub(crate) fn contains(&self, point_3d: &Point3) -> bool {
+        let r = self.contains_inner(point_3d);
+        if !r && std::env::var("VCAD_PIF_DEBUG").is_ok() {
+            eprintln!("pif FALSE {:?} p {point_3d:?}", self.face_id);
+        }
+        r
+    }
+
+    fn unique(&self) -> &[Point3] {
+        self.unique
+            .get_or_init(|| dedup_positions(&self.outer, 1e-6))
+    }
+
+    fn full_wrap_contains(&self, p: &Point3) -> Option<bool> {
+        self.band
+            .get_or_init(|| crate::cyl_band::FullWrap::of(self.brep, self.face_id))
+            .as_ref()
+            .map(|band| band.contains(p))
+    }
+
+    /// The loops of a face whose `u` runs round.
+    fn unwrapped_outline(&self) -> &UvOutline {
+        self.outline.get_or_init(|| {
+            let topo = &self.brep.topology;
+            let face = &topo.faces[self.face_id];
+            let surface = &self.brep.geometry.surfaces[face.surface_index];
+            let outer_uv = project_points_to_uv(surface.as_ref(), &self.outer);
+            let (outer, u_cut) = unwrap_cylindrical_loop(&outer_uv);
+            let inner = face
+                .inner_loops
+                .iter()
+                .map(|&inner_loop_id| {
+                    let inner_verts: Vec<Point3> = topo
+                        .loop_half_edges(inner_loop_id)
+                        .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
+                        .collect();
+                    let inner_uv = project_points_to_uv(surface.as_ref(), &inner_verts);
+                    unwrap_cylindrical_loop_with_cut(&inner_uv, u_cut)
+                })
+                .collect();
+            UvOutline {
+                outer,
+                inner,
+                u_cut,
+                v_cut: 0.0,
+            }
+        })
+    }
+
+    fn contains_inner(&self, point_3d: &Point3) -> bool {
+        let (brep, face_id) = (self.brep, self.face_id);
+        let topo = &brep.topology;
+        let face = &topo.faces[face_id];
+        let surface = &brep.geometry.surfaces[face.surface_index];
+
+        // The outer loop vertices in 3D
+        let outer_verts_3d = &self.outer;
+
+        // Special case: circular face (e.g., cylinder cap with single circular edge)
+        // The loop has only 1 vertex (the seam point), so check using 3D circle geometry
+        if outer_verts_3d.len() == 1 {
+            // This is likely a circular cap face
+            // Get the face's 3D curve (should be a circle)
+            let half_edges: Vec<_> = topo.loop_half_edges(face.outer_loop).collect();
+            if !half_edges.is_empty() {
+                // Try to find the associated 3D curve
+                // For now, use a simpler approach: assume it's a disk centered at the surface origin
+                if let Some(plane) = surface.as_any().downcast_ref::<vcad_kernel_geom::Plane>() {
+                    // Project point onto the plane
+                    let d = point_3d - plane.origin;
+                    let dist_along_normal = d.dot(plane.normal_dir.as_ref());
+
+                    // If point is not on the plane (within tolerance), it's outside
+                    if dist_along_normal.abs() > 1e-4 {
+                        return false;
+                    }
+
+                    // Get the circle radius from the vertex position
+                    let seam_vert = outer_verts_3d[0];
+                    let center_to_seam = seam_vert - plane.origin;
+                    let radius = center_to_seam.norm();
+
+                    // Check if point is within the outer circle
+                    let center_to_point = point_3d - plane.origin;
+                    let dist_from_center = (center_to_point
+                        - dist_along_normal * plane.normal_dir.into_inner())
+                    .norm();
+
+                    if dist_from_center > radius + 1e-6 {
+                        return false;
+                    }
+
+                    // Also check inner loops — point must not be inside any hole.
+                    // Each inner loop is also a circle (from boolean operations).
+                    for &inner_loop in &face.inner_loops {
+                        let inner_verts: Vec<Point3> = topo
+                            .loop_half_edges(inner_loop)
+                            .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
+                            .collect();
+                        if inner_verts.len() == 1 {
+                            // Degenerate circular inner loop
+                            let iv = inner_verts[0];
+                            let inner_r = (iv - plane.origin).norm();
+                            if dist_from_center < inner_r - 1e-6 {
+                                return false; // strictly inside a hole
+                            }
+                        } else if inner_verts.len() >= 3 {
+                            // Polygonal inner loop — project to 2D and check containment
+                            let normal = plane.normal_dir.into_inner();
+                            let x_axis = if radius > 1e-12 {
+                                center_to_seam.normalize()
+                            } else {
+                                *plane.x_dir.as_ref()
+                            };
+                            let y_axis = normal.cross(x_axis);
+                            let pt_2d = Point2::new(
+                                center_to_point.dot(x_axis),
+                                center_to_point.dot(y_axis),
+                            );
+                            let poly_2d: Vec<Point2> = inner_verts
+                                .iter()
+                                .map(|v| {
+                                    let d = v - plane.origin;
+                                    Point2::new(d.dot(x_axis), d.dot(y_axis))
+                                })
+                                .collect();
+                            // Ray-casting point-in-polygon
+                            if point_in_polygon(&pt_2d, &poly_2d) {
+                                return false; // inside a hole
+                            }
+                        }
+                    }
+
+                    return true;
+                }
+            }
+            // If we can't determine the circle, conservatively return true
+            return true;
+        }
+
+        // Special case: an untrimmed sphere. Its outer loop is the seam cycle
+        // (south pole, seam up, north pole, seam down): four half-edges over
+        // only two distinct positions, which is not a polygon. Counted by
+        // POSITION — counting half-edges (4) sent every untrimmed sphere on to
+        // the UV-polygon test below, which reads the degenerate cycle as a
+        // sliver along the seam and answered "outside" everywhere else on the
+        // sphere. Check the point against the sphere itself (and its holes).
+        // Only a sphere asks this, so only a sphere pays for it.
+        if surface.surface_type() == vcad_kernel_geom::SurfaceKind::Sphere
+            && dedup_positions(outer_verts_3d, 1e-9).len() <= 2
+        {
+            if let Some(sph) = surface
+                .as_any()
+                .downcast_ref::<vcad_kernel_geom::SphereSurface>()
+            {
+                let dist = (*point_3d - sph.center).norm();
+                // Point must be on the sphere surface (within tolerance)
+                if (dist - sph.radius).abs() > 1e-4 {
+                    return false;
+                }
+
+                // Check inner loops — point must not be inside any hole.
+                // Inner loops on sphere faces are circles from boolean intersections.
+                for &inner_loop in &face.inner_loops {
+                    let inner_verts: Vec<Point3> = topo
+                        .loop_half_edges(inner_loop)
+                        .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
+                        .collect();
+                    if inner_verts.len() >= 3 {
+                        // Polygonal inner loop (circle approximated with segments).
+                        // Compute the hole's centroid and max radius as exclusion zone.
+                        let n = inner_verts.len() as f64;
+                        let hole_center = Point3::new(
+                            inner_verts.iter().map(|v| v.x).sum::<f64>() / n,
+                            inner_verts.iter().map(|v| v.y).sum::<f64>() / n,
+                            inner_verts.iter().map(|v| v.z).sum::<f64>() / n,
+                        );
+                        let hole_radius = inner_verts
+                            .iter()
+                            .map(|v| (*v - hole_center).norm())
+                            .fold(0.0f64, f64::max);
+                        // Use angular distance on the sphere for containment:
+                        // compute the angle subtended from center between point and hole center
+                        let to_point = (*point_3d - sph.center).normalize();
+                        let to_hole = (hole_center - sph.center).normalize();
+                        let angle = to_point.dot(to_hole).clamp(-1.0, 1.0).acos();
+                        let hole_angle = (hole_radius / sph.radius).clamp(0.0, 1.0).asin();
+                        if angle < hole_angle - 1e-6 {
+                            return false; // inside a hole
+                        }
+                    }
+                }
+
+                return true;
+            }
+        }
+
+        // Project the test point to UV
+        let test_uv = project_point_to_uv(surface.as_ref(), point_3d);
+
+        // Special handling for cylindrical surfaces
+        // A standard cylinder lateral face has only 2 unique vertices (seam top/bottom)
+        // which don't form a proper polygon. Instead, check V range and U wrap.
+        if surface.surface_type() == vcad_kernel_geom::SurfaceKind::Cylinder {
+            // Get unique vertices by position
+            let unique_verts = self.unique();
+
+            // A frozen full-wrap wall (crate::freeze rewrote the analytic seam
+            // loop into two dense canonical rings) also spans the full U range:
+            // every vertex sits on one of two v-levels and the u samples cover
+            // the whole circle with no gap. The general UV-polygon fallback
+            // cannot represent that annular domain (any seam cut tears the
+            // rings into a self-overlapping polygon), so route it through the
+            // same V-range test as the analytic 2-vertex loop.
+            let frozen_full_band = *self.full_band.get_or_init(|| {
+                std::env::var("VCAD_NO_VBAND").is_err()
+                    && unique_verts.len() >= 8
+                    && surface
+                        .as_any()
+                        .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
+                        .is_some_and(|cyl| {
+                            let axis = cyl.axis.as_ref();
+                            let vs: Vec<f64> = unique_verts
+                                .iter()
+                                .map(|p| (*p - cyl.center).dot(axis))
+                                .collect();
+                            let v_min = vs.iter().cloned().fold(f64::INFINITY, f64::min);
+                            let v_max = vs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                            if v_max - v_min < 1e-9 {
+                                return false;
+                            }
+                            if !vs
+                                .iter()
+                                .all(|v| (v - v_min).abs() < 1e-6 || (v - v_max).abs() < 1e-6)
+                            {
+                                return false;
+                            }
+                            let ref_dir = cyl.ref_dir.as_ref();
+                            let y_dir = axis.cross(ref_dir);
+                            let mut us: Vec<f64> = unique_verts
+                                .iter()
+                                .map(|p| {
+                                    let d = *p - cyl.center;
+                                    let u = d.dot(y_dir).atan2(d.dot(ref_dir));
+                                    if u < 0.0 {
+                                        u + 2.0 * std::f64::consts::PI
+                                    } else {
+                                        u
+                                    }
+                                })
+                                .collect();
+                            us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                            let mut max_gap = us[0] + 2.0 * std::f64::consts::PI - us[us.len() - 1];
+                            for w in us.windows(2) {
+                                max_gap = max_gap.max(w[1] - w[0]);
+                            }
+                            max_gap < std::f64::consts::FRAC_PI_2
+                        })
+            });
+
+            // If we have only 2 unique vertices (standard full cylinder lateral face)
+            // then the face spans the full U range and we only need to check V
+            if unique_verts.len() == 2 || frozen_full_band {
+                // Get V range from the two seam vertices
+                if let Some(cyl) = surface
+                    .as_any()
+                    .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
+                {
+                    let vs: Vec<f64> = unique_verts
+                        .iter()
+                        .map(|p| (*p - cyl.center).dot(cyl.axis.as_ref()))
+                        .collect();
+                    let v_min = vs.iter().cloned().fold(f64::INFINITY, f64::min);
+                    let v_max = vs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let test_v = test_uv.y; // V coordinate
+
+                    // For a full cylinder, just check V is in range
+                    let in_v_range = test_v >= v_min - 1e-6 && test_v <= v_max + 1e-6;
+
+                    // Check inner loops (holes) on cylindrical faces
+                    if in_v_range && !face.inner_loops.is_empty() {
+                        let ref_dir = cyl.ref_dir.as_ref();
+                        let y_dir = cyl.axis.as_ref().cross(ref_dir);
+                        for &inner_loop_id in &face.inner_loops {
+                            let inner_verts: Vec<Point3> = topo
+                                .loop_half_edges(inner_loop_id)
+                                .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
+                                .collect();
+                            if inner_verts.is_empty() {
+                                continue;
+                            }
+                            // Project inner loop vertices to UV
+                            let inner_uv: Vec<Point2> = inner_verts
+                                .iter()
+                                .map(|v| {
+                                    let d = v - cyl.center;
+                                    let u = d.dot(y_dir).atan2(d.dot(ref_dir));
+                                    let u = if u < 0.0 {
+                                        u + 2.0 * std::f64::consts::PI
+                                    } else {
+                                        u
+                                    };
+                                    let v_coord = d.dot(cyl.axis.as_ref());
+                                    Point2::new(u, v_coord)
+                                })
+                                .collect();
+                            if inner_uv.len() >= 3 {
+                                // Unwrap U coordinates to avoid seam issues
+                                let (inner_unwrapped, seam_cut) =
+                                    unwrap_cylindrical_loop(&inner_uv);
+                                let test_unwrapped = unwrap_cylindrical_uv(&test_uv, seam_cut);
+                                if point_in_polygon(&test_unwrapped, &inner_unwrapped) {
+                                    return false; // inside a hole
+                                }
+                            }
+                        }
+                    }
+
+                    return in_v_range;
+                }
+            }
+
+            // A full-wrap band whose rims are NOT constant-v (a bore wall
+            // bounded by a crossing bore's Steinmetz arc, or by an oblique
+            // cut) is the same annular domain the frozen-band test above
+            // handles, and the UV polygon below cannot represent it either:
+            // the seam cut tears it, and most of the band reads as outside.
+            // Measured on a bore wall crossed by an equal-radius bore: a
+            // generator spanning x 22.6..40 on the face trimmed to 22.6..23.3.
+            // Test it against its own two chains instead.
+            if unique_verts.len() >= 8 && face.inner_loops.is_empty() {
+                if let Some(inside) = self.full_wrap_contains(point_3d) {
+                    return inside;
+                }
+            }
+
+            // Fall through to general polygon test for partial cylinder faces
+            let UvOutline {
+                outer: outer_uv,
+                inner: inner_uv,
+                u_cut,
+                ..
+            } = self.unwrapped_outline();
+            let test_uv = unwrap_cylindrical_uv(&test_uv, *u_cut);
+
+            if !point_in_polygon(&test_uv, outer_uv)
+                && !near_polygon_boundary(&test_uv, outer_uv, 1e-7)
+            {
+                trim_dbg!(
+                    "pif-cyl generic FALSE: test {:?} outer {:?}",
+                    test_uv,
+                    &outer_uv[..outer_uv.len().min(8)]
+                );
+                return false;
+            }
+            for inner_uv in inner_uv {
+                if point_in_polygon(&test_uv, inner_uv)
+                    && !near_polygon_boundary(&test_uv, inner_uv, 1e-7)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Special handling for conical surfaces (similar to cylinder but with v-dependent radius)
+        if surface.surface_type() == vcad_kernel_geom::SurfaceKind::Cone {
+            let unique_verts = self.unique();
+
+            // A frozen full band (dense canonical rims from freeze_circle_loops)
+            // spans the whole turn just like the analytic ≤2-vertex seam loop:
+            // every vertex sits on one of two rims and the u coverage has no
+            // wide gap. Mirrors the cylinder branch's detection above.
+            let frozen_full_band = *self.full_band.get_or_init(|| {
+                unique_verts.len() > 2
+                    && surface
+                        .as_any()
+                        .downcast_ref::<vcad_kernel_geom::ConeSurface>()
+                        .map(|cone| {
+                            let ca = cone.half_angle.cos();
+                            let axis = *cone.axis.as_ref();
+                            let vs: Vec<f64> = unique_verts
+                                .iter()
+                                .map(|p| (*p - cone.apex).dot(axis) / ca)
+                                .collect();
+                            let v_min = vs.iter().cloned().fold(f64::INFINITY, f64::min);
+                            let v_max = vs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                            if v_max - v_min < 1e-9
+                                || !vs
+                                    .iter()
+                                    .all(|v| (v - v_min).abs() < 1e-6 || (v - v_max).abs() < 1e-6)
+                            {
+                                return false;
+                            }
+                            let ref_dir = cone.ref_dir.as_ref();
+                            let y_dir = axis.cross(ref_dir);
+                            let mut us: Vec<f64> = unique_verts
+                                .iter()
+                                .filter_map(|p| {
+                                    let d = *p - cone.apex;
+                                    let d_perp = d - d.dot(axis) * axis;
+                                    if d_perp.norm() < 1e-9 {
+                                        return None;
+                                    }
+                                    let u = d_perp.dot(y_dir).atan2(d_perp.dot(ref_dir));
+                                    Some(if u < 0.0 {
+                                        u + 2.0 * std::f64::consts::PI
+                                    } else {
+                                        u
+                                    })
+                                })
+                                .collect();
+                            if us.len() < 3 {
+                                return false;
+                            }
+                            us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                            let mut max_gap = us[0] + 2.0 * std::f64::consts::PI - us[us.len() - 1];
+                            for w in us.windows(2) {
+                                max_gap = max_gap.max(w[1] - w[0]);
+                            }
+                            max_gap < std::f64::consts::FRAC_PI_2
+                        })
+                        .unwrap_or(false)
+            });
+
+            // Full cone lateral face: check V range only
+            if unique_verts.len() <= 2 || frozen_full_band {
+                if let Some(cone) = surface
+                    .as_any()
+                    .downcast_ref::<vcad_kernel_geom::ConeSurface>()
+                {
+                    let ca = cone.half_angle.cos();
+                    let v_values: Vec<f64> = unique_verts
+                        .iter()
+                        .map(|p| {
+                            let d = *p - cone.apex;
+                            d.dot(cone.axis.as_ref()) / ca
+                        })
+                        .collect();
+                    let v_min = v_values.iter().cloned().fold(f64::INFINITY, f64::min);
+                    let v_max = v_values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let test_v = test_uv.y;
+                    return test_v >= v_min - 1e-6 && test_v <= v_max + 1e-6;
+                }
+            }
+
+            // All the way round with a section cut out of a rim: its own two
+            // chains bound it (as on the cylinder above).
+            if unique_verts.len() >= 8 && face.inner_loops.is_empty() {
+                if let Some(inside) = self.full_wrap_contains(point_3d) {
+                    return inside;
+                }
+            }
+
+            // Fall through to UV polygon test for partial cone faces
+            let UvOutline {
+                outer: outer_uv,
+                inner: inner_uv,
+                u_cut,
+                ..
+            } = self.unwrapped_outline();
+            let test_uv = unwrap_cylindrical_uv(&test_uv, *u_cut);
+
+            if !point_in_polygon(&test_uv, outer_uv)
+                && !near_polygon_boundary(&test_uv, outer_uv, 1e-7)
+            {
+                trim_dbg!(
+                    "pif-cyl generic FALSE: test {:?} outer {:?}",
+                    test_uv,
+                    &outer_uv[..outer_uv.len().min(8)]
+                );
+                return false;
+            }
+            for inner_uv in inner_uv {
+                if point_in_polygon(&test_uv, inner_uv)
+                    && !near_polygon_boundary(&test_uv, inner_uv, 1e-7)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Special handling for toroidal surfaces (both u and v wrap at 2pi)
+        if surface.surface_type() == vcad_kernel_geom::SurfaceKind::Torus {
+            let UvOutline {
+                outer: outer_uv,
+                inner: inner_uv,
+                u_cut: u_seam_cut,
+                v_cut: v_seam_cut,
+            } = self.outline.get_or_init(|| {
+                let outer_uv = project_points_to_uv(surface.as_ref(), outer_verts_3d);
+                // Unwrap U dimension (same as cylinder)
+                let (outer_uv, u_seam_cut) = unwrap_cylindrical_loop(&outer_uv);
+
+                // Unwrap V dimension: find best seam cut for V coordinates
+                let v_values: Vec<f64> = outer_uv.iter().map(|p| p.y).collect();
+                let v_seam_cut = find_seam_cut_for_values(&v_values);
+                let outer_uv: Vec<Point2> = outer_uv
+                    .iter()
+                    .map(|p| {
+                        let mut v = p.y;
+                        if v < v_seam_cut {
+                            v += 2.0 * std::f64::consts::PI;
+                        }
+                        Point2::new(p.x, v)
+                    })
+                    .collect();
+
+                let inner = face
+                    .inner_loops
+                    .iter()
+                    .map(|&inner_loop_id| {
+                        let inner_verts: Vec<Point3> = topo
+                            .loop_half_edges(inner_loop_id)
+                            .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
+                            .collect();
+                        let inner_uv = project_points_to_uv(surface.as_ref(), &inner_verts);
+                        let inner_uv = unwrap_cylindrical_loop_with_cut(&inner_uv, u_seam_cut);
+                        inner_uv
+                            .iter()
+                            .map(|p| {
+                                let mut v = p.y;
+                                if v < v_seam_cut {
+                                    v += 2.0 * std::f64::consts::PI;
+                                }
+                                Point2::new(p.x, v)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                UvOutline {
+                    outer: outer_uv,
+                    inner,
+                    u_cut: u_seam_cut,
+                    v_cut: v_seam_cut,
+                }
+            });
+            let (u_seam_cut, v_seam_cut) = (*u_seam_cut, *v_seam_cut);
+
+            // Unwrap test point with same cuts
+            let mut test_uv = unwrap_cylindrical_uv(&test_uv, u_seam_cut);
+            if test_uv.y < v_seam_cut {
+                test_uv = Point2::new(test_uv.x, test_uv.y + 2.0 * std::f64::consts::PI);
+            }
+
+            if !point_in_polygon(&test_uv, outer_uv)
+                && !near_polygon_boundary(&test_uv, outer_uv, 1e-7)
+            {
+                return false;
+            }
+            for inner in inner_uv {
+                if point_in_polygon(&test_uv, inner)
+                    && !near_polygon_boundary(&test_uv, inner, 1e-7)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Non-cylindrical, non-toroidal surfaces: standard UV polygon test
+        let UvOutline {
+            outer: outer_uv,
+            inner: inner_uv,
+            ..
+        } = self.outline.get_or_init(|| {
+            let outer_uv = project_points_to_uv(surface.as_ref(), outer_verts_3d);
+            let inner = face
+                .inner_loops
+                .iter()
+                .map(|&inner_loop_id| {
+                    let inner_verts: Vec<Point3> = topo
+                        .loop_half_edges(inner_loop_id)
+                        .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
+                        .collect();
+                    project_points_to_uv(surface.as_ref(), &inner_verts)
+                })
+                .collect();
+            UvOutline {
+                outer: outer_uv,
+                inner,
+                u_cut: 0.0,
+                v_cut: 0.0,
+            }
+        });
+
+        // Test if inside outer loop. `point_in_polygon` treats exactly-on-edge
+        // as inside via exact predicates, but the UV projection carries fp
+        // error — a point mathematically ON the boundary (e.g. the tangency
+        // where an ellipse touches a face edge) can project a hair outside and
+        // flip the verdict, which shifts trim endpoints a whole curve sample.
+        // Give the boundary an explicit metric tolerance.
+        if !point_in_polygon(&test_uv, outer_uv) && !near_polygon_boundary(&test_uv, outer_uv, 1e-7)
+        {
+            return false;
+        }
+
+        // Test if outside all inner loops (holes)
+        for inner_uv in inner_uv {
+            if point_in_polygon(&test_uv, inner_uv)
+                && !near_polygon_boundary(&test_uv, inner_uv, 1e-7)
+            {
+                return false; // inside a hole
+            }
+        }
+
+        true
+    }
 }
 
 /// Hasher for integer grid-cell keys: the Fx multiply-rotate mix. The
@@ -227,549 +878,6 @@ fn dedup_positions(points: &[Point3], tol: f64) -> Vec<Point3> {
         }
     }
     kept
-}
-
-fn point_in_face_inner(brep: &BRepSolid, face_id: FaceId, point_3d: &Point3) -> bool {
-    let topo = &brep.topology;
-    let face = &topo.faces[face_id];
-    let surface = &brep.geometry.surfaces[face.surface_index];
-
-    // Get the outer loop vertices in 3D
-    let outer_verts_3d: Vec<Point3> = topo
-        .loop_half_edges(face.outer_loop)
-        .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
-        .collect();
-
-    // Special case: circular face (e.g., cylinder cap with single circular edge)
-    // The loop has only 1 vertex (the seam point), so check using 3D circle geometry
-    if outer_verts_3d.len() == 1 {
-        // This is likely a circular cap face
-        // Get the face's 3D curve (should be a circle)
-        let half_edges: Vec<_> = topo.loop_half_edges(face.outer_loop).collect();
-        if !half_edges.is_empty() {
-            // Try to find the associated 3D curve
-            // For now, use a simpler approach: assume it's a disk centered at the surface origin
-            if let Some(plane) = surface.as_any().downcast_ref::<vcad_kernel_geom::Plane>() {
-                // Project point onto the plane
-                let d = point_3d - plane.origin;
-                let dist_along_normal = d.dot(plane.normal_dir.as_ref());
-
-                // If point is not on the plane (within tolerance), it's outside
-                if dist_along_normal.abs() > 1e-4 {
-                    return false;
-                }
-
-                // Get the circle radius from the vertex position
-                let seam_vert = outer_verts_3d[0];
-                let center_to_seam = seam_vert - plane.origin;
-                let radius = center_to_seam.norm();
-
-                // Check if point is within the outer circle
-                let center_to_point = point_3d - plane.origin;
-                let dist_from_center =
-                    (center_to_point - dist_along_normal * plane.normal_dir.into_inner()).norm();
-
-                if dist_from_center > radius + 1e-6 {
-                    return false;
-                }
-
-                // Also check inner loops — point must not be inside any hole.
-                // Each inner loop is also a circle (from boolean operations).
-                for &inner_loop in &face.inner_loops {
-                    let inner_verts: Vec<Point3> = topo
-                        .loop_half_edges(inner_loop)
-                        .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
-                        .collect();
-                    if inner_verts.len() == 1 {
-                        // Degenerate circular inner loop
-                        let iv = inner_verts[0];
-                        let inner_r = (iv - plane.origin).norm();
-                        if dist_from_center < inner_r - 1e-6 {
-                            return false; // strictly inside a hole
-                        }
-                    } else if inner_verts.len() >= 3 {
-                        // Polygonal inner loop — project to 2D and check containment
-                        let normal = plane.normal_dir.into_inner();
-                        let x_axis = if radius > 1e-12 {
-                            center_to_seam.normalize()
-                        } else {
-                            *plane.x_dir.as_ref()
-                        };
-                        let y_axis = normal.cross(x_axis);
-                        let pt_2d =
-                            Point2::new(center_to_point.dot(x_axis), center_to_point.dot(y_axis));
-                        let poly_2d: Vec<Point2> = inner_verts
-                            .iter()
-                            .map(|v| {
-                                let d = v - plane.origin;
-                                Point2::new(d.dot(x_axis), d.dot(y_axis))
-                            })
-                            .collect();
-                        // Ray-casting point-in-polygon
-                        if point_in_polygon(&pt_2d, &poly_2d) {
-                            return false; // inside a hole
-                        }
-                    }
-                }
-
-                return true;
-            }
-        }
-        // If we can't determine the circle, conservatively return true
-        return true;
-    }
-
-    // Special case: an untrimmed sphere. Its outer loop is the seam cycle
-    // (south pole, seam up, north pole, seam down): four half-edges over
-    // only two distinct positions, which is not a polygon. Counted by
-    // POSITION — counting half-edges (4) sent every untrimmed sphere on to
-    // the UV-polygon test below, which reads the degenerate cycle as a
-    // sliver along the seam and answered "outside" everywhere else on the
-    // sphere. Check the point against the sphere itself (and its holes).
-    // Only a sphere asks this, so only a sphere pays for it.
-    if surface.surface_type() == vcad_kernel_geom::SurfaceKind::Sphere
-        && dedup_positions(&outer_verts_3d, 1e-9).len() <= 2
-    {
-        if let Some(sph) = surface
-            .as_any()
-            .downcast_ref::<vcad_kernel_geom::SphereSurface>()
-        {
-            let dist = (*point_3d - sph.center).norm();
-            // Point must be on the sphere surface (within tolerance)
-            if (dist - sph.radius).abs() > 1e-4 {
-                return false;
-            }
-
-            // Check inner loops — point must not be inside any hole.
-            // Inner loops on sphere faces are circles from boolean intersections.
-            for &inner_loop in &face.inner_loops {
-                let inner_verts: Vec<Point3> = topo
-                    .loop_half_edges(inner_loop)
-                    .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
-                    .collect();
-                if inner_verts.len() >= 3 {
-                    // Polygonal inner loop (circle approximated with segments).
-                    // Compute the hole's centroid and max radius as exclusion zone.
-                    let n = inner_verts.len() as f64;
-                    let hole_center = Point3::new(
-                        inner_verts.iter().map(|v| v.x).sum::<f64>() / n,
-                        inner_verts.iter().map(|v| v.y).sum::<f64>() / n,
-                        inner_verts.iter().map(|v| v.z).sum::<f64>() / n,
-                    );
-                    let hole_radius = inner_verts
-                        .iter()
-                        .map(|v| (*v - hole_center).norm())
-                        .fold(0.0f64, f64::max);
-                    // Use angular distance on the sphere for containment:
-                    // compute the angle subtended from center between point and hole center
-                    let to_point = (*point_3d - sph.center).normalize();
-                    let to_hole = (hole_center - sph.center).normalize();
-                    let angle = to_point.dot(to_hole).clamp(-1.0, 1.0).acos();
-                    let hole_angle = (hole_radius / sph.radius).clamp(0.0, 1.0).asin();
-                    if angle < hole_angle - 1e-6 {
-                        return false; // inside a hole
-                    }
-                }
-            }
-
-            return true;
-        }
-    }
-
-    // Project the test point to UV
-    let test_uv = project_point_to_uv(surface.as_ref(), point_3d);
-
-    // Special handling for cylindrical surfaces
-    // A standard cylinder lateral face has only 2 unique vertices (seam top/bottom)
-    // which don't form a proper polygon. Instead, check V range and U wrap.
-    if surface.surface_type() == vcad_kernel_geom::SurfaceKind::Cylinder {
-        // Get unique vertices by position
-        let unique_verts = dedup_positions(&outer_verts_3d, 1e-6);
-
-        // A frozen full-wrap wall (crate::freeze rewrote the analytic seam
-        // loop into two dense canonical rings) also spans the full U range:
-        // every vertex sits on one of two v-levels and the u samples cover
-        // the whole circle with no gap. The general UV-polygon fallback
-        // cannot represent that annular domain (any seam cut tears the
-        // rings into a self-overlapping polygon), so route it through the
-        // same V-range test as the analytic 2-vertex loop.
-        let frozen_full_band = std::env::var("VCAD_NO_VBAND").is_err()
-            && unique_verts.len() >= 8
-            && surface
-                .as_any()
-                .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
-                .is_some_and(|cyl| {
-                    let axis = cyl.axis.as_ref();
-                    let vs: Vec<f64> = unique_verts
-                        .iter()
-                        .map(|p| (*p - cyl.center).dot(axis))
-                        .collect();
-                    let v_min = vs.iter().cloned().fold(f64::INFINITY, f64::min);
-                    let v_max = vs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                    if v_max - v_min < 1e-9 {
-                        return false;
-                    }
-                    if !vs
-                        .iter()
-                        .all(|v| (v - v_min).abs() < 1e-6 || (v - v_max).abs() < 1e-6)
-                    {
-                        return false;
-                    }
-                    let ref_dir = cyl.ref_dir.as_ref();
-                    let y_dir = axis.cross(ref_dir);
-                    let mut us: Vec<f64> = unique_verts
-                        .iter()
-                        .map(|p| {
-                            let d = *p - cyl.center;
-                            let u = d.dot(y_dir).atan2(d.dot(ref_dir));
-                            if u < 0.0 {
-                                u + 2.0 * std::f64::consts::PI
-                            } else {
-                                u
-                            }
-                        })
-                        .collect();
-                    us.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                    let mut max_gap = us[0] + 2.0 * std::f64::consts::PI - us[us.len() - 1];
-                    for w in us.windows(2) {
-                        max_gap = max_gap.max(w[1] - w[0]);
-                    }
-                    max_gap < std::f64::consts::FRAC_PI_2
-                });
-
-        // If we have only 2 unique vertices (standard full cylinder lateral face)
-        // then the face spans the full U range and we only need to check V
-        if unique_verts.len() == 2 || frozen_full_band {
-            // Get V range from the two seam vertices
-            if let Some(cyl) = surface
-                .as_any()
-                .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
-            {
-                let vs: Vec<f64> = unique_verts
-                    .iter()
-                    .map(|p| (*p - cyl.center).dot(cyl.axis.as_ref()))
-                    .collect();
-                let v_min = vs.iter().cloned().fold(f64::INFINITY, f64::min);
-                let v_max = vs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                let test_v = test_uv.y; // V coordinate
-
-                // For a full cylinder, just check V is in range
-                let in_v_range = test_v >= v_min - 1e-6 && test_v <= v_max + 1e-6;
-
-                // Check inner loops (holes) on cylindrical faces
-                if in_v_range && !face.inner_loops.is_empty() {
-                    let ref_dir = cyl.ref_dir.as_ref();
-                    let y_dir = cyl.axis.as_ref().cross(ref_dir);
-                    for &inner_loop_id in &face.inner_loops {
-                        let inner_verts: Vec<Point3> = topo
-                            .loop_half_edges(inner_loop_id)
-                            .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
-                            .collect();
-                        if inner_verts.is_empty() {
-                            continue;
-                        }
-                        // Project inner loop vertices to UV
-                        let inner_uv: Vec<Point2> = inner_verts
-                            .iter()
-                            .map(|v| {
-                                let d = v - cyl.center;
-                                let u = d.dot(y_dir).atan2(d.dot(ref_dir));
-                                let u = if u < 0.0 {
-                                    u + 2.0 * std::f64::consts::PI
-                                } else {
-                                    u
-                                };
-                                let v_coord = d.dot(cyl.axis.as_ref());
-                                Point2::new(u, v_coord)
-                            })
-                            .collect();
-                        if inner_uv.len() >= 3 {
-                            // Unwrap U coordinates to avoid seam issues
-                            let (inner_unwrapped, seam_cut) = unwrap_cylindrical_loop(&inner_uv);
-                            let test_unwrapped = unwrap_cylindrical_uv(&test_uv, seam_cut);
-                            if point_in_polygon(&test_unwrapped, &inner_unwrapped) {
-                                return false; // inside a hole
-                            }
-                        }
-                    }
-                }
-
-                return in_v_range;
-            }
-        }
-
-        // A full-wrap band whose rims are NOT constant-v (a bore wall
-        // bounded by a crossing bore's Steinmetz arc, or by an oblique
-        // cut) is the same annular domain the frozen-band test above
-        // handles, and the UV polygon below cannot represent it either:
-        // the seam cut tears it, and most of the band reads as outside.
-        // Measured on a bore wall crossed by an equal-radius bore: a
-        // generator spanning x 22.6..40 on the face trimmed to 22.6..23.3.
-        // Test it against its own two chains instead.
-        if unique_verts.len() >= 8 && face.inner_loops.is_empty() {
-            if let Some(inside) = crate::cyl_band::full_wrap_band_contains(brep, face_id, point_3d)
-            {
-                return inside;
-            }
-        }
-
-        // Fall through to general polygon test for partial cylinder faces
-        let outer_uv = project_points_to_uv(surface.as_ref(), &outer_verts_3d);
-        let (outer_uv, seam_cut) = unwrap_cylindrical_loop(&outer_uv);
-        let inner_uv: Vec<Vec<Point2>> = face
-            .inner_loops
-            .iter()
-            .map(|&inner_loop_id| {
-                let inner_verts: Vec<Point3> = topo
-                    .loop_half_edges(inner_loop_id)
-                    .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
-                    .collect();
-                let inner_uv = project_points_to_uv(surface.as_ref(), &inner_verts);
-                unwrap_cylindrical_loop_with_cut(&inner_uv, seam_cut)
-            })
-            .collect();
-        let test_uv = unwrap_cylindrical_uv(&test_uv, seam_cut);
-
-        if !point_in_polygon(&test_uv, &outer_uv)
-            && !near_polygon_boundary(&test_uv, &outer_uv, 1e-7)
-        {
-            trim_dbg!(
-                "pif-cyl generic FALSE: test {:?} outer {:?}",
-                test_uv,
-                &outer_uv[..outer_uv.len().min(8)]
-            );
-            return false;
-        }
-        for inner_uv in &inner_uv {
-            if point_in_polygon(&test_uv, inner_uv)
-                && !near_polygon_boundary(&test_uv, inner_uv, 1e-7)
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // Special handling for conical surfaces (similar to cylinder but with v-dependent radius)
-    if surface.surface_type() == vcad_kernel_geom::SurfaceKind::Cone {
-        let unique_verts = dedup_positions(&outer_verts_3d, 1e-6);
-
-        // A frozen full band (dense canonical rims from freeze_circle_loops)
-        // spans the whole turn just like the analytic ≤2-vertex seam loop:
-        // every vertex sits on one of two rims and the u coverage has no
-        // wide gap. Mirrors the cylinder branch's detection above.
-        let frozen_full_band = unique_verts.len() > 2
-            && surface
-                .as_any()
-                .downcast_ref::<vcad_kernel_geom::ConeSurface>()
-                .map(|cone| {
-                    let ca = cone.half_angle.cos();
-                    let axis = *cone.axis.as_ref();
-                    let vs: Vec<f64> = unique_verts
-                        .iter()
-                        .map(|p| (*p - cone.apex).dot(axis) / ca)
-                        .collect();
-                    let v_min = vs.iter().cloned().fold(f64::INFINITY, f64::min);
-                    let v_max = vs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                    if v_max - v_min < 1e-9
-                        || !vs
-                            .iter()
-                            .all(|v| (v - v_min).abs() < 1e-6 || (v - v_max).abs() < 1e-6)
-                    {
-                        return false;
-                    }
-                    let ref_dir = cone.ref_dir.as_ref();
-                    let y_dir = axis.cross(ref_dir);
-                    let mut us: Vec<f64> = unique_verts
-                        .iter()
-                        .filter_map(|p| {
-                            let d = *p - cone.apex;
-                            let d_perp = d - d.dot(axis) * axis;
-                            if d_perp.norm() < 1e-9 {
-                                return None;
-                            }
-                            let u = d_perp.dot(y_dir).atan2(d_perp.dot(ref_dir));
-                            Some(if u < 0.0 {
-                                u + 2.0 * std::f64::consts::PI
-                            } else {
-                                u
-                            })
-                        })
-                        .collect();
-                    if us.len() < 3 {
-                        return false;
-                    }
-                    us.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                    let mut max_gap = us[0] + 2.0 * std::f64::consts::PI - us[us.len() - 1];
-                    for w in us.windows(2) {
-                        max_gap = max_gap.max(w[1] - w[0]);
-                    }
-                    max_gap < std::f64::consts::FRAC_PI_2
-                })
-                .unwrap_or(false);
-
-        // Full cone lateral face: check V range only
-        if unique_verts.len() <= 2 || frozen_full_band {
-            if let Some(cone) = surface
-                .as_any()
-                .downcast_ref::<vcad_kernel_geom::ConeSurface>()
-            {
-                let ca = cone.half_angle.cos();
-                let v_values: Vec<f64> = unique_verts
-                    .iter()
-                    .map(|p| {
-                        let d = *p - cone.apex;
-                        d.dot(cone.axis.as_ref()) / ca
-                    })
-                    .collect();
-                let v_min = v_values.iter().cloned().fold(f64::INFINITY, f64::min);
-                let v_max = v_values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                let test_v = test_uv.y;
-                return test_v >= v_min - 1e-6 && test_v <= v_max + 1e-6;
-            }
-        }
-
-        // All the way round with a section cut out of a rim: its own two
-        // chains bound it (as on the cylinder above).
-        if unique_verts.len() >= 8 && face.inner_loops.is_empty() {
-            if let Some(inside) = crate::cyl_band::full_wrap_band_contains(brep, face_id, point_3d)
-            {
-                return inside;
-            }
-        }
-
-        // Fall through to UV polygon test for partial cone faces
-        let outer_uv = project_points_to_uv(surface.as_ref(), &outer_verts_3d);
-        let (outer_uv, seam_cut) = unwrap_cylindrical_loop(&outer_uv);
-        let inner_uv: Vec<Vec<Point2>> = face
-            .inner_loops
-            .iter()
-            .map(|&inner_loop_id| {
-                let inner_verts: Vec<Point3> = topo
-                    .loop_half_edges(inner_loop_id)
-                    .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
-                    .collect();
-                let inner_uv = project_points_to_uv(surface.as_ref(), &inner_verts);
-                unwrap_cylindrical_loop_with_cut(&inner_uv, seam_cut)
-            })
-            .collect();
-        let test_uv = unwrap_cylindrical_uv(&test_uv, seam_cut);
-
-        if !point_in_polygon(&test_uv, &outer_uv)
-            && !near_polygon_boundary(&test_uv, &outer_uv, 1e-7)
-        {
-            trim_dbg!(
-                "pif-cyl generic FALSE: test {:?} outer {:?}",
-                test_uv,
-                &outer_uv[..outer_uv.len().min(8)]
-            );
-            return false;
-        }
-        for inner_uv in &inner_uv {
-            if point_in_polygon(&test_uv, inner_uv)
-                && !near_polygon_boundary(&test_uv, inner_uv, 1e-7)
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // Special handling for toroidal surfaces (both u and v wrap at 2pi)
-    if surface.surface_type() == vcad_kernel_geom::SurfaceKind::Torus {
-        let outer_uv = project_points_to_uv(surface.as_ref(), &outer_verts_3d);
-        // Unwrap U dimension (same as cylinder)
-        let (outer_uv, u_seam_cut) = unwrap_cylindrical_loop(&outer_uv);
-
-        // Unwrap V dimension: find best seam cut for V coordinates
-        let v_values: Vec<f64> = outer_uv.iter().map(|p| p.y).collect();
-        let v_seam_cut = find_seam_cut_for_values(&v_values);
-        let outer_uv: Vec<Point2> = outer_uv
-            .iter()
-            .map(|p| {
-                let mut v = p.y;
-                if v < v_seam_cut {
-                    v += 2.0 * std::f64::consts::PI;
-                }
-                Point2::new(p.x, v)
-            })
-            .collect();
-
-        let inner_uv: Vec<Vec<Point2>> = face
-            .inner_loops
-            .iter()
-            .map(|&inner_loop_id| {
-                let inner_verts: Vec<Point3> = topo
-                    .loop_half_edges(inner_loop_id)
-                    .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
-                    .collect();
-                let inner_uv = project_points_to_uv(surface.as_ref(), &inner_verts);
-                let inner_uv = unwrap_cylindrical_loop_with_cut(&inner_uv, u_seam_cut);
-                inner_uv
-                    .iter()
-                    .map(|p| {
-                        let mut v = p.y;
-                        if v < v_seam_cut {
-                            v += 2.0 * std::f64::consts::PI;
-                        }
-                        Point2::new(p.x, v)
-                    })
-                    .collect()
-            })
-            .collect();
-
-        // Unwrap test point with same cuts
-        let mut test_uv = unwrap_cylindrical_uv(&test_uv, u_seam_cut);
-        if test_uv.y < v_seam_cut {
-            test_uv = Point2::new(test_uv.x, test_uv.y + 2.0 * std::f64::consts::PI);
-        }
-
-        if !point_in_polygon(&test_uv, &outer_uv)
-            && !near_polygon_boundary(&test_uv, &outer_uv, 1e-7)
-        {
-            return false;
-        }
-        for inner in &inner_uv {
-            if point_in_polygon(&test_uv, inner) && !near_polygon_boundary(&test_uv, inner, 1e-7) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // Non-cylindrical, non-toroidal surfaces: standard UV polygon test
-    let outer_uv = project_points_to_uv(surface.as_ref(), &outer_verts_3d);
-    let inner_uv: Vec<Vec<Point2>> = face
-        .inner_loops
-        .iter()
-        .map(|&inner_loop_id| {
-            let inner_verts: Vec<Point3> = topo
-                .loop_half_edges(inner_loop_id)
-                .map(|he_id| topo.vertices[topo.half_edges[he_id].origin].point)
-                .collect();
-            project_points_to_uv(surface.as_ref(), &inner_verts)
-        })
-        .collect();
-
-    // Test if inside outer loop. `point_in_polygon` treats exactly-on-edge
-    // as inside via exact predicates, but the UV projection carries fp
-    // error — a point mathematically ON the boundary (e.g. the tangency
-    // where an ellipse touches a face edge) can project a hair outside and
-    // flip the verdict, which shifts trim endpoints a whole curve sample.
-    // Give the boundary an explicit metric tolerance.
-    if !point_in_polygon(&test_uv, &outer_uv) && !near_polygon_boundary(&test_uv, &outer_uv, 1e-7) {
-        return false;
-    }
-
-    // Test if outside all inner loops (holes)
-    for inner_uv in &inner_uv {
-        if point_in_polygon(&test_uv, inner_uv) && !near_polygon_boundary(&test_uv, inner_uv, 1e-7)
-        {
-            return false; // inside a hole
-        }
-    }
-
-    true
 }
 
 /// Is `p` within `tol` of any edge of `polygon` (UV metric)?
@@ -1028,41 +1136,25 @@ pub fn trim_curve_to_face(
                 return Vec::new();
             }
 
-            // Ray-slab intersection: for each axis, find t where line enters/exits AABB
+            // Ray-slab intersection: for each axis, find t where line enters/exits AABB.
+            // A line in the plane of a flat face can lean out of it by a rounding
+            // error, and the face's box has no thickness there: such an axis only
+            // says whether the line is in the plane, not where it enters the box.
+            const LEAN: f64 = 1e-9;
             let mut t_min = f64::NEG_INFINITY;
             let mut t_max = f64::INFINITY;
-
-            // X axis
-            if line.direction.x.abs() > 1e-15 {
-                let t1 = (aabb.min.x - line.origin.x) / line.direction.x;
-                let t2 = (aabb.max.x - line.origin.x) / line.direction.x;
-                let (t_enter, t_exit) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
-                t_min = t_min.max(t_enter);
-                t_max = t_max.min(t_exit);
-            } else if line.origin.x < aabb.min.x - 1e-9 || line.origin.x > aabb.max.x + 1e-9 {
-                return Vec::new(); // Line parallel to X but outside X range
-            }
-
-            // Y axis
-            if line.direction.y.abs() > 1e-15 {
-                let t1 = (aabb.min.y - line.origin.y) / line.direction.y;
-                let t2 = (aabb.max.y - line.origin.y) / line.direction.y;
-                let (t_enter, t_exit) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
-                t_min = t_min.max(t_enter);
-                t_max = t_max.min(t_exit);
-            } else if line.origin.y < aabb.min.y - 1e-9 || line.origin.y > aabb.max.y + 1e-9 {
-                return Vec::new(); // Line parallel to Y but outside Y range
-            }
-
-            // Z axis
-            if line.direction.z.abs() > 1e-15 {
-                let t1 = (aabb.min.z - line.origin.z) / line.direction.z;
-                let t2 = (aabb.max.z - line.origin.z) / line.direction.z;
-                let (t_enter, t_exit) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
-                t_min = t_min.max(t_enter);
-                t_max = t_max.min(t_exit);
-            } else if line.origin.z < aabb.min.z - 1e-9 || line.origin.z > aabb.max.z + 1e-9 {
-                return Vec::new(); // Line parallel to Z but outside Z range
+            for (origin, direction, min, max) in [
+                (line.origin.x, line.direction.x, aabb.min.x, aabb.max.x),
+                (line.origin.y, line.direction.y, aabb.min.y, aabb.max.y),
+                (line.origin.z, line.direction.z, aabb.min.z, aabb.max.z),
+            ] {
+                if direction.abs() > LEAN * dir_len {
+                    let (t1, t2) = ((min - origin) / direction, (max - origin) / direction);
+                    t_min = t_min.max(t1.min(t2));
+                    t_max = t_max.min(t1.max(t2));
+                } else if origin < min - 1e-6 || origin > max + 1e-6 {
+                    return Vec::new();
+                }
             }
 
             // If t_min > t_max, line doesn't intersect AABB
@@ -1174,11 +1266,12 @@ pub fn trim_curve_to_face(
                 best
             };
 
+            let probe = FaceProbe::new(brep, face_id);
             // (t, inside) samples: originals plus refinement points.
             let mut samples: Vec<(f64, bool)> = Vec::with_capacity(n * 2);
             for (i, p) in points.iter().enumerate() {
                 let t = i as f64 / (n - 1).max(1) as f64;
-                samples.push((t, point_in_face(brep, face_id, p)));
+                samples.push((t, probe.contains(p)));
             }
             const SUBDIVISIONS: usize = 16;
             for i in 0..n - 1 {
@@ -1195,7 +1288,7 @@ pub fn trim_curve_to_face(
                 for k in 1..SUBDIVISIONS {
                     let f = k as f64 / SUBDIVISIONS as f64;
                     let p = pa + f * (pb - pa);
-                    samples.push((t0 + f * (t1 - t0), point_in_face(brep, face_id, &p)));
+                    samples.push((t0 + f * (t1 - t0), probe.contains(&p)));
                 }
             }
             samples.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -1218,7 +1311,7 @@ pub fn trim_curve_to_face(
                 let (mut lo, mut hi) = (t_a, t_b);
                 for _ in 0..40 {
                     let tm = 0.5 * (lo + hi);
-                    if point_in_face(brep, face_id, &lerp_curve(tm)) == in_a {
+                    if probe.contains(&lerp_curve(tm)) == in_a {
                         lo = tm;
                     } else {
                         hi = tm;
@@ -1294,8 +1387,7 @@ fn refine_crossing(
     eval: &impl Fn(f64) -> Point3,
     t_inside: f64,
     t_outside: f64,
-    face_id: FaceId,
-    brep: &BRepSolid,
+    probe: &FaceProbe,
     iterations: usize,
 ) -> f64 {
     let mut t_in = t_inside;
@@ -1303,7 +1395,7 @@ fn refine_crossing(
     for _ in 0..iterations {
         let t_mid = 0.5 * (t_in + t_out);
         let p = eval(t_mid);
-        if point_in_face(brep, face_id, &p) {
+        if probe.contains(&p) {
             t_in = t_mid;
         } else {
             t_out = t_mid;
@@ -1377,6 +1469,7 @@ fn sample_and_trim(
 ) -> Vec<TrimmedSegment> {
     let mut segments = Vec::new();
     let n = n_samples.max(2);
+    let probe = FaceProbe::new(brep, face_id);
 
     // First pass: find sample transitions
     let mut samples: Vec<(f64, bool)> = Vec::with_capacity(n + 1);
@@ -1384,7 +1477,7 @@ fn sample_and_trim(
     let extra = extra.iter().copied().filter(|t| *t > t_min && *t < t_max);
     for t in even.chain(extra) {
         let p = eval(t);
-        let inside = point_in_face(brep, face_id, &p);
+        let inside = probe.contains(&p);
         samples.push((t, inside));
     }
     samples.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1399,11 +1492,11 @@ fn sample_and_trim(
 
         if inside_curr && !inside_prev {
             // Transition from outside to inside - refine to find exact entry
-            seg_start = refine_crossing(&eval, t_curr, t_prev, face_id, brep, 20);
+            seg_start = refine_crossing(&eval, t_curr, t_prev, &probe, 20);
             in_segment = true;
         } else if !inside_curr && inside_prev {
             // Transition from inside to outside - refine to find exact exit
-            let seg_end = refine_crossing(&eval, t_prev, t_curr, face_id, brep, 20);
+            let seg_end = refine_crossing(&eval, t_prev, t_curr, &probe, 20);
             if in_segment {
                 segments.push(TrimmedSegment {
                     t_start: seg_start,

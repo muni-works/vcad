@@ -735,11 +735,13 @@ fn try_parse_two_chain(uvs: &[(f64, f64)], policy: TiePolicy) -> Option<CylBand>
     // the point where the first chain ends. A side read as part of a chain
     // has no direction, so one of its inner corners can count as the chain's
     // start, and the wedge loses everything beyond it. The inner corners are
-    // put back when the faces are sewn.
-    if chain_b
-        .iter()
-        .all(|p| (p.0 - chain_b[0].0).abs() <= SPIKE_U)
-    {
+    // put back when the faces are sewn. (A second chain of one corner away
+    // from the side is not this: there the loop merely starts on the side.)
+    let side = chain_a[0].0;
+    if chain_b.iter().all(|p| {
+        let turns = ((p.0 - side) / (2.0 * PI)).round();
+        (p.0 - side - turns * 2.0 * PI).abs() <= SPIKE_U
+    }) {
         while chain_a.len() > 2 && (chain_a[1].0 - chain_a[0].0).abs() <= SPIKE_U {
             chain_a.remove(0);
         }
@@ -1472,6 +1474,72 @@ pub(crate) fn realize_bands(
     new_faces
 }
 
+/// Cut a wall in two along an outline that runs all the way round it with
+/// upright steps on the way. `None` for any other outline: one without steps is
+/// a profile, see [`split_cylindrical_face_by_sampled`].
+pub(crate) fn split_cylindrical_face_by_stepped_ring(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    outline: &[Point3],
+) -> Option<SplitResult> {
+    let (cyl, band) = parse_band(brep, face_id)?;
+    let uv: Vec<(f64, f64)> = outline.iter().map(|p| uv_of(p, &cyl)).collect();
+    let mut ring: Chain = vec![*uv.first()?];
+    for &(u, v) in &uv[1..] {
+        let at = ring[ring.len() - 1].0;
+        ring.push((at + (u - at + PI).rem_euclid(2.0 * PI) - PI, v));
+    }
+    if ring[ring.len() - 1].0 < ring[0].0 {
+        ring.reverse();
+    }
+    let step = |w: &[(f64, f64)]| (w[1].0 - w[0].0).abs() < U_EPS && (w[1].1 - w[0].1).abs() > 1e-6;
+    let forward = ring.windows(2).all(|w| w[1].0 > w[0].0 - U_EPS);
+    // The last point is the first again, a turn on.
+    let turn = ring[ring.len() - 1].0 - ring[0].0;
+    if !forward || (turn - 2.0 * PI).abs() > 1e-6 || !ring.windows(2).any(step) {
+        return None;
+    }
+    ring.pop();
+    let (from, to) = (band.u_start(), band.u_end());
+    let first = ((from - ring[0].0) / (2.0 * PI)).floor() - 1.0;
+    let unrolled: Chain = (0..4)
+        .flat_map(|k| {
+            let by = (first + f64::from(k)) * 2.0 * PI;
+            ring.iter().map(move |&(u, v)| (u + by, v))
+        })
+        .collect();
+    let mut cut: Chain = vec![(from, chain_limit(&unrolled, from, true))];
+    cut.extend(
+        unrolled
+            .iter()
+            .filter(|p| p.0 > from + U_EPS && p.0 < to - U_EPS),
+    );
+    cut.push((to, chain_limit(&unrolled, to, false)));
+    if band.full_wrap && (cut[0].1 - cut[cut.len() - 1].1).abs() > 1e-9 {
+        return None;
+    }
+    let margin = 1e-6;
+    let sides = |inside: &dyn Fn(f64, f64) -> bool| cut.iter().all(|&(u, v)| inside(u, v));
+    if sides(&|u, v| v < chain_interp(&band.lo, u) + margin)
+        || sides(&|u, v| v > chain_interp(&band.hi, u) - margin)
+    {
+        return Some(SplitResult {
+            sub_faces: vec![face_id],
+        });
+    }
+    if !sides(&|u, v| {
+        v > chain_interp(&band.lo, u) + margin && v < chain_interp(&band.hi, u) - margin
+    }) {
+        return None;
+    }
+    let mut below = band.clone();
+    below.hi.clone_from(&cut);
+    let mut above = band;
+    above.lo = cut;
+    let sub_faces = realize_bands(brep, face_id, &cyl, &[below, above]);
+    (sub_faces.len() == 2).then_some(SplitResult { sub_faces })
+}
+
 /// Split a cylindrical face along an oblique sampled intersection curve
 /// (e.g. the ellipse where a tilted plane crosses the cylinder). Returns
 /// `None` when the face or curve is outside the band family; the caller
@@ -1663,23 +1731,28 @@ pub(crate) fn split_wavy_cone_by_ruling(
     (sub_faces.len() >= 2).then_some(SplitResult { sub_faces })
 }
 
-/// Containment test for a FULL-WRAP band face: `Some(lo(u) ≤ v ≤ hi(u))`
-/// (with a small slack) for a point on the face's cylinder, `None` when the
-/// face is not a full-wrap band or the point is off the surface.
-pub(crate) fn full_wrap_band_contains(
-    brep: &BRepSolid,
-    face_id: FaceId,
-    p: &Point3,
-) -> Option<bool> {
-    const TOL: f64 = 1e-6;
-    let (cyl, band) = parse_band(brep, face_id)?;
-    if !band.full_wrap {
-        return None;
+/// A FULL-WRAP band face, to test points against.
+pub(crate) struct FullWrap {
+    wall: Wall,
+    band: CylBand,
+}
+
+impl FullWrap {
+    /// `None` when the face is not a full-wrap band.
+    pub(crate) fn of(brep: &BRepSolid, face_id: FaceId) -> Option<Self> {
+        let (wall, band) = parse_band(brep, face_id)?;
+        band.full_wrap.then_some(Self { wall, band })
     }
-    let (u, v) = uv_of(p, &cyl);
-    let u0 = band.u_start();
-    let x = u0 + (u - u0).rem_euclid(2.0 * PI);
-    Some(v >= band.lo_at(x) - TOL && v <= band.hi_at(x) + TOL)
+
+    /// `lo(u) ≤ v ≤ hi(u)`, with a small slack, for a point on the face's
+    /// surface.
+    pub(crate) fn contains(&self, p: &Point3) -> bool {
+        const TOL: f64 = 1e-6;
+        let (u, v) = uv_of(p, &self.wall);
+        let u0 = self.band.u_start();
+        let x = u0 + (u - u0).rem_euclid(2.0 * PI);
+        v >= self.band.lo_at(x) - TOL && v <= self.band.hi_at(x) + TOL
+    }
 }
 
 /// How an axis-parallel cut segment `entry → exit` relates to a band face
@@ -1768,22 +1841,29 @@ pub(crate) fn band_sample_point(brep: &BRepSolid, face_id: FaceId) -> Option<Poi
     if us.len() < 2 {
         return None;
     }
-    // Widest column-interval by mean width.
-    let mut best = 0usize;
-    let mut best_w = f64::MIN;
-    for i in 0..us.len() - 1 {
-        let w = 0.5
-            * ((band.hi_at(us[i]) - band.lo_at(us[i]))
-                + (band.hi_at(us[i + 1]) - band.lo_at(us[i + 1])));
-        if w > best_w {
-            best_w = w;
-            best = i;
-        }
-    }
-    if best_w <= V_EPS {
+    let widths: Vec<f64> = us
+        .windows(2)
+        .map(|w| {
+            let width = |u: f64| band.hi_at(u) - band.lo_at(u);
+            0.5 * (width(w[0]) + width(w[1]))
+        })
+        .collect();
+    let widest = widths.iter().copied().fold(f64::MIN, f64::max);
+    if widest <= V_EPS {
         return None;
     }
-    let u = 0.5 * (us[best] + us[best + 1]);
+    // A strip as wide in many places as in one is sampled in the middle of its
+    // longest such stretch: at an end it may be just about to be cut off.
+    let mut best = (0, 0);
+    let mut from = 0;
+    for (k, w) in widths.iter().enumerate() {
+        if *w < widest * (1.0 - 1e-3) {
+            from = k + 1;
+        } else if us[k + 1] - us[from] > us[best.1] - us[best.0] {
+            best = (from, k + 1);
+        }
+    }
+    let u = 0.5 * (us[best.0] + us[best.1]);
     let v = 0.5 * (band.lo_at(u) + band.hi_at(u));
     Some(point_at(&cyl, u, v))
 }
@@ -2565,9 +2645,129 @@ pub(crate) fn split_cylindrical_face_by_patch(
     face_id: FaceId,
     points: &[Point3],
 ) -> Option<SplitResult> {
+    split_by_patch(brep, face_id, points, false)
+}
+
+/// Whether two of the closed sampled cuts on a cylindrical wall run into each
+/// other: two round tools reaching over one another where they pass through
+/// it. Cut one after the other, the second would start inside one piece of
+/// the first and end inside the next.
+pub(crate) fn has_crossing_ovals(
+    brep: &BRepSolid,
+    face_id: FaceId,
+    cuts: &[(crate::ssi::IntersectionCurve, Point3, Point3)],
+) -> bool {
+    let surface = &brep.geometry.surfaces[brep.topology.faces[face_id].surface_index];
+    let Some(cyl) = surface.as_any().downcast_ref::<CylinderSurface>() else {
+        return false;
+    };
+    let Some(cyl) = Wall::of(cyl) else {
+        return false;
+    };
+    let turn = |du: f64| (du + PI).rem_euclid(2.0 * PI) - PI;
+    let ovals: Vec<Chain> = cuts
+        .iter()
+        .filter_map(|(curve, _, _)| {
+            let crate::ssi::IntersectionCurve::Sampled(points) = curve else {
+                return None;
+            };
+            let (first, last) = (points.first()?, points.last()?);
+            if points.len() < 8 || (*first - *last).norm() > 1e-9 {
+                return None;
+            }
+            let mut oval = vec![uv_of(first, &cyl)];
+            for p in &points[1..] {
+                let (u, v) = uv_of(p, &cyl);
+                let at = oval[oval.len() - 1].0;
+                oval.push((at + turn(u - at), v));
+            }
+            ((oval[oval.len() - 1].0 - oval[0].0).abs() < 1e-6).then_some(oval)
+        })
+        .collect();
+    if !ovals.is_empty() && cuts.len() > ovals.len() {
+        return true;
+    }
+    let holds = |oval: &Chain, p: &(f64, f64)| {
+        let at = oval[0].0 + turn(p.0 - oval[0].0);
+        oval.windows(2)
+            .filter(|w| (w[0].1 > p.1) != (w[1].1 > p.1))
+            .filter(|w| {
+                let t = (p.1 - w[0].1) / (w[1].1 - w[0].1);
+                at < w[0].0 + t * (w[1].0 - w[0].0)
+            })
+            .count()
+            % 2
+            == 1
+    };
+    ovals.iter().enumerate().any(|(i, a)| {
+        ovals.iter().skip(i + 1).any(|b| {
+            let inside = b.iter().filter(|p| holds(a, p)).count();
+            inside > 0 && inside < b.len()
+        })
+    })
+}
+
+/// [`split_cylindrical_face_by_patch`] for a tool's outline read off its
+/// edges, which may also run along the band's upper or lower boundary (a
+/// window open to the wall's end).
+pub(crate) fn split_cylindrical_face_by_outline(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    outline: &[Point3],
+) -> Option<SplitResult> {
+    split_by_patch(brep, face_id, outline, true)
+}
+
+/// Half of a loop that reaches the band's boundary only on its way: the half
+/// with the boundary's own nodes in that stretch, and where the stretch starts
+/// and ends in it.
+fn meet_rim(half: &Chain, rim: &Chain, wanted: bool) -> Option<(Chain, usize, usize)> {
+    let on = |p: &(f64, f64)| (p.1 - chain_interp(rim, p.0)).abs() < 1e-5;
+    if !wanted || half.len() < 4 {
+        return None;
+    }
+    let from = half.iter().position(on)?;
+    let to = half.iter().rposition(on)?;
+    if from == 0 || to + 1 == half.len() || to == from || !half[from..=to].iter().all(on) {
+        return None;
+    }
+    let (start, end) = (half[from], half[to]);
+    if end.0 - start.0 < 1e-6 {
+        return None;
+    }
+    let mut out = half[..=from].to_vec();
+    out.extend(
+        rim.iter()
+            .filter(|q| q.0 > start.0 + 1e-7 && q.0 < end.0 - 1e-7),
+    );
+    let last = out.len();
+    out.extend(&half[to..]);
+    Some((out, from, last))
+}
+
+/// The boundary's last node before `u`.
+fn rim_before(rim: &Chain, u: f64) -> usize {
+    rim.iter().rposition(|p| p.0 < u - 1e-7).unwrap_or(0)
+}
+
+/// The boundary's first node past `u`.
+fn rim_after(rim: &Chain, u: f64) -> usize {
+    rim.iter()
+        .position(|p| p.0 > u + 1e-7)
+        .unwrap_or(rim.len() - 1)
+}
+
+fn split_by_patch(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    points: &[Point3],
+    may_end_at_rim: bool,
+) -> Option<SplitResult> {
     let (cyl, band) = parse_band(brep, face_id)?;
     if points.len() < 8 {
-        return None;
+        {
+            return None;
+        }
     }
     // Loop points on the surface (a loop from another cylinder sits on this
     // one to SSI accuracy).
@@ -2577,7 +2777,9 @@ pub(crate) fn split_cylindrical_face_by_patch(
         let d = *p - cyl.center;
         let radial = d - d.dot(cyl.axis.as_ref()) * *cyl.axis.as_ref();
         if (radial.norm() - cyl.radius).abs() > tol_r {
-            return None;
+            {
+                return None;
+            }
         }
         uv.push(uv_of(p, &cyl));
     }
@@ -2605,7 +2807,9 @@ pub(crate) fn split_cylindrical_face_by_patch(
         us[us.len() - 1] + du - us[0]
     };
     if close.abs() > 1e-6 {
-        return None;
+        {
+            return None;
+        }
     }
     // Shift the loop's u-range into the band's interval.
     let (u_start, u_end) = (band.u_start(), band.u_end());
@@ -2668,6 +2872,34 @@ pub(crate) fn split_cylindrical_face_by_patch(
     } else {
         clip_loop_at_u(&clip_loop_at_u(&pts, u_start, 1.0), u_end, -1.0)
     };
+    // An outline that runs on over a neighbouring wall is cut off where this
+    // one ends, if it ends level there.
+    let pts = if may_end_at_rim {
+        let turned = |c: Chain| -> Chain { c.into_iter().map(|(u, v)| (v, u)).collect() };
+        let (from, to) = pts
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        let level = |rim: &Chain| -> Option<f64> {
+            let v = chain_interp(rim, from);
+            rim.iter()
+                .filter(|p| p.0 > from && p.0 < to)
+                .chain(std::iter::once(&(to, chain_interp(rim, to))))
+                .all(|p| (p.1 - v).abs() < 1e-9)
+                .then_some(v)
+        };
+        let mut out = turned(pts);
+        for (rim, side) in [(&lo_unrolled, 1.0), (&hi_unrolled, -1.0)] {
+            if let Some(v) = level(rim) {
+                out = clip_loop_at_u(&out, v, side);
+            }
+        }
+        turned(out)
+    } else {
+        pts
+    };
+    if pts.len() < 3 {
+        return None;
+    }
     let n = pts.len();
     let ia = (0..n).min_by(|&i, &j| pts[i].0.total_cmp(&pts[j].0))?;
     let ib = (0..n).max_by(|&i, &j| pts[i].0.total_cmp(&pts[j].0))?;
@@ -2675,14 +2907,19 @@ pub(crate) fn split_cylindrical_face_by_patch(
     // A strip left between two holes is exactly as wide as a third one in
     // line with them: its loop then touches the strip's sides, and nothing
     // is left beside it there.
+    // Another cylinder's loop never reaches past the middle; the outline of a
+    // whole tool can go nearly all the way round.
+    let widest = if may_end_at_rim { 2.0 * PI - 0.1 } else { PI };
     let touches_start = !band.full_wrap && (ua - u_start).abs() <= U_EPS;
     let touches_end = !band.full_wrap && (ub - u_top).abs() <= U_EPS;
     if (ua < u_start + margin && !touches_start)
         || (ub > u_top - margin && !touches_end)
         || ub - ua < 1e-6
-        || ub - ua > PI
+        || ub - ua > widest
     {
-        return None;
+        {
+            return None;
+        }
     }
     // The two halves, each from P_a to P_b.
     let walk = |step: isize| -> Chain {
@@ -2700,7 +2937,9 @@ pub(crate) fn split_cylindrical_face_by_patch(
     let (h1, h2) = (walk(1), walk(-1));
     let monotone = |c: &Chain| c.windows(2).all(|w| w[1].0 > w[0].0 - U_EPS);
     if !monotone(&h1) || !monotone(&h2) {
-        return None;
+        {
+            return None;
+        }
     }
     let mean = |c: &Chain| c.iter().map(|p| p.1).sum::<f64>() / c.len() as f64;
     let (lower, upper) = if mean(&h1) <= mean(&h2) {
@@ -2708,14 +2947,85 @@ pub(crate) fn split_cylindrical_face_by_patch(
     } else {
         (h2, h1)
     };
-    // Contained strictly between the band's chains.
-    for &(u, v) in lower.iter().chain(&upper) {
-        if v <= lo_at(u) + margin || v >= hi_at(u) - margin {
+    // Ends of the halves where the loop has an edge at its extreme: the
+    // outline reaches the band's boundary with the half between them.
+    let between = |c: &Chain| -> Chain {
+        let first = c.iter().take_while(|p| p.0 - ua <= U_EPS).count() - 1;
+        let last = c.iter().rev().take_while(|p| ub - p.0 <= U_EPS).count();
+        c[first..=(c.len() - last).max(first)].to_vec()
+    };
+    let along = |c: &Chain, rim: &dyn Fn(f64) -> f64| {
+        may_end_at_rim && between(c).iter().all(|&(u, v)| (v - rim(u)).abs() < 1e-5)
+    };
+    let (at_lo, at_hi) = (along(&lower, &lo_at), along(&upper, &hi_at));
+    if at_lo && at_hi && touches_start && touches_end {
+        {
+            return None;
+        }
+    }
+    // There it takes the boundary's own nodes, which the neighbour shares.
+    let on_rim = |c: Chain, rim: &Chain| -> Chain {
+        let ends = between(&c);
+        let (s, e) = (ends[0], ends[ends.len() - 1]);
+        let node = |p: (f64, f64)| {
+            let near = |q: &&(f64, f64)| (q.0 - p.0).abs() < 1e-7;
+            (p.0, rim.iter().find(near).map_or(p.1, |q| q.1))
+        };
+        let mut out = c[..c.iter().take_while(|p| p.0 - ua <= U_EPS).count() - 1].to_vec();
+        out.push(node(s));
+        out.extend(rim.iter().filter(|q| q.0 > s.0 + 1e-7 && q.0 < e.0 - 1e-7));
+        out.push(node(e));
+        let tail = c.iter().rev().take_while(|p| ub - p.0 <= U_EPS).count();
+        out.extend(&c[c.len() - tail + 1..]);
+        out
+    };
+    let lower = if at_lo {
+        on_rim(lower, &lo_unrolled)
+    } else {
+        lower
+    };
+    let upper = if at_hi {
+        on_rim(upper, &hi_unrolled)
+    } else {
+        upper
+    };
+    // An outline whose widest place is on the wall and that narrows again
+    // before the boundary runs along it only between the two.
+    let (lower, meets_lo) = match meet_rim(&lower, &lo_unrolled, may_end_at_rim && !at_lo) {
+        Some((chain, from, to)) => (chain, Some((from, to))),
+        None => (lower, None),
+    };
+    let (upper, meets_hi) = match meet_rim(&upper, &hi_unrolled, may_end_at_rim && !at_hi) {
+        Some((chain, from, to)) => (chain, Some((from, to))),
+        None => (upper, None),
+    };
+    let off_rim = |c: &Chain, meets: Option<(usize, usize)>| -> Chain {
+        let on = |i: &usize| meets.is_some_and(|(from, to)| (from..=to).contains(i));
+        let keep = c.iter().enumerate().filter(|(i, _)| !on(i));
+        keep.map(|(_, p)| *p).collect()
+    };
+    // Otherwise contained strictly between the band's chains.
+    let low = |&(u, v): &(f64, f64)| v <= lo_at(u) + margin;
+    let high = |&(u, v): &(f64, f64)| v >= hi_at(u) - margin;
+    let inner = |c: &Chain| {
+        if may_end_at_rim {
+            between(c)
+        } else {
+            c.clone()
+        }
+    };
+    let (free_lower, free_upper) = (off_rim(&lower, meets_lo), off_rim(&upper, meets_hi));
+    if (!at_lo && inner(&free_lower).iter().any(|p| low(p) || high(p)))
+        || (!at_hi && inner(&free_upper).iter().any(|p| low(p) || high(p)))
+    {
+        {
             return None;
         }
     }
     if lower.len() < 2 || upper.len() < 2 {
-        return None;
+        {
+            return None;
+        }
     }
     // A hole's widest place is often an EDGE of its loop, not a corner: two
     // samples straddle it at one and the same u. Which of the two then counts
@@ -2729,7 +3039,9 @@ pub(crate) fn split_cylindrical_face_by_patch(
     let (l0, l1) = (lead(&lower), lower.len() - 1 - tail(&lower));
     let (u0, u1) = (lead(&upper), upper.len() - 1 - tail(&upper));
     if l1 <= l0 || u1 <= u0 {
-        return None;
+        {
+            return None;
+        }
     }
     // The edges at the two extremes, from the lower half's end up to the
     // upper half's: one point each where the extreme is a corner.
@@ -2753,7 +3065,9 @@ pub(crate) fn split_cylindrical_face_by_patch(
         first_ge(lo_c, ub),
         first_ge(hi_c, ub),
     ) else {
-        return None;
+        {
+            return None;
+        }
     };
     let rev = |c: &[(f64, f64)]| c.iter().rev().copied().collect::<Chain>();
     let mut polys: Vec<Chain> = Vec::new();
@@ -2765,9 +3079,23 @@ pub(crate) fn split_cylindrical_face_by_patch(
     patch.pop(); // back at the first point
     polys.push(patch);
     // Below the patch.
-    polys.push([lo_c[la..=lb].to_vec(), rev(&lower)].concat());
+    if let Some((from, to)) = meets_lo {
+        let (p, q) = (lower[from - l0], lower[to - l0]);
+        let (a, b) = (rim_before(lo_c, p.0), rim_after(lo_c, q.0));
+        polys.push([lo_c[la..=a].to_vec(), rev(&lower[..=from - l0])].concat());
+        polys.push([lo_c[b..=lb].to_vec(), rev(&lower[to - l0..])].concat());
+    } else if !at_lo {
+        polys.push([lo_c[la..=lb].to_vec(), rev(&lower)].concat());
+    }
     // Above the patch.
-    polys.push([upper.clone(), rev(&hi_c[ha..=hb])].concat());
+    if let Some((from, to)) = meets_hi {
+        let (p, q) = (upper[from - u0], upper[to - u0]);
+        let (a, b) = (rim_before(hi_c, p.0), rim_after(hi_c, q.0));
+        polys.push([upper[..=from - u0].to_vec(), rev(&hi_c[ha..=a])].concat());
+        polys.push([upper[to - u0..].to_vec(), rev(&hi_c[b..=hb])].concat());
+    } else if !at_hi {
+        polys.push([upper.clone(), rev(&hi_c[ha..=hb])].concat());
+    }
     if band.full_wrap {
         // lo/hi nodes from L_b round to L_a one turn on.
         let wrap = |c: &Chain, from: usize, to_u: f64| -> Option<Chain> {
@@ -2778,7 +3106,9 @@ pub(crate) fn split_cylindrical_face_by_patch(
             wrap(lo_c, lb, lo_c[la].0 + 2.0 * PI),
             wrap(hi_c, hb, hi_c[ha].0 + 2.0 * PI),
         ) else {
-            return None;
+            {
+                return None;
+            }
         };
         let mut side = lo_side;
         side.extend(end_a.iter().map(|&(u, v)| (u + 2.0 * PI, v)));
@@ -2835,7 +3165,9 @@ pub(crate) fn split_cylindrical_face_by_patch(
     }
     band_dbg!("patch split {face_id:?} → {} faces", new_faces.len());
     if new_faces.len() < 2 {
-        return None;
+        {
+            return None;
+        }
     }
     if let Some(shell_id) = shell {
         for &f in &new_faces {
