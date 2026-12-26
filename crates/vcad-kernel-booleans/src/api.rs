@@ -1339,6 +1339,31 @@ fn closed_mesh_fallback(
     refined
 }
 
+/// The conforming boolean of two operands of which one isn't a closed
+/// manifold yet, for where the BSP boolean left `open` edges. An earlier
+/// fallback's result closes only once its seams are repaired, which every
+/// export does last; a cut into it before that has nothing closed to cut.
+/// Kept if it closes and holds the same volume as the open result.
+fn conformed_after_repair(
+    mesh_a: &TriangleMesh,
+    mesh_b: &TriangleMesh,
+    op: BooleanOp,
+    open: &TriangleMesh,
+) -> Option<TriangleMesh> {
+    if std::env::var_os("VCAD_NO_CONFORMING_BOOLEAN").is_some() {
+        return None;
+    }
+    let repaired = |mesh: &TriangleMesh| {
+        let mut mesh = mesh.clone();
+        vcad_kernel_tessellate::repair_watertightness(&mut mesh);
+        mesh
+    };
+    let out = crate::mesh::conform::conforming_csg(&repaired(mesh_a), &repaired(mesh_b), op)?;
+    let volume = crate::validate::mesh_signed_volume;
+    let (new, old) = (volume(&out), volume(open));
+    (validate_boolean_result(&out).is_ok() && (new - old).abs() <= 1e-3 * old.abs()).then_some(out)
+}
+
 /// Mesh-CSG fallback: combine the operand tessellations with the BSP
 /// boolean and wrap the result as a triangle-soup B-rep. The fallback is
 /// itself held to the validity oracle — if even the mesh boolean cannot
@@ -1392,6 +1417,11 @@ fn mesh_fallback_untimed(
             // normals, so it must be decided before any repair deletes or
             // moves anything.
             quadrics.project_mesh(&mut out);
+            if !refine && !out.boundary_edges().is_empty() {
+                if let Some(closed) = conformed_after_repair(mesh_a, mesh_b, op, &out) {
+                    out = closed;
+                }
+            }
             out
         }
     };
@@ -1906,6 +1936,38 @@ mod tests {
         let part = block([0.0; 3], [10.0; 3]);
         let tool = block([10.0, 0.0, 0.0], [20.0, 10.0, 10.0]);
         assert!(!difference_left_tool_material(&part, &part, &tool));
+    }
+
+    /// One triangle of a block, split at an edge its neighbour keeps whole,
+    /// the new corner 0.01 mm beside that edge: the kind of seam an earlier
+    /// cut leaves until the export repairs it. The next cut has to end closed.
+    #[test]
+    fn a_cut_into_triangles_with_an_unpaired_seam_is_closed() {
+        let mut part = block([0.0; 3], [20.0, 10.0, 10.0]);
+        let [a, b, c] = [part.indices[12], part.indices[13], part.indices[14]];
+        let at = |v: u32| part.vertices[3 * v as usize..][..3].to_vec();
+        let (pa, pb, pc) = (at(a), at(b), at(c));
+        let middle: Vec<f32> = (0..3).map(|k| 0.5 * (pa[k] + pb[k])).collect();
+        let to_c = (0..3)
+            .map(|k| (pc[k] - middle[k]).powi(2))
+            .sum::<f32>()
+            .sqrt();
+        let new = (part.vertices.len() / 3) as u32;
+        (part.vertices).extend((0..3).map(|k| middle[k] + 0.01 * (pc[k] - middle[k]) / to_c));
+        part.indices.splice(12..15, [a, new, c, new, b, c]);
+
+        let tool = block([5.0, 3.0, -1.0], [9.0, 7.0, 11.0]);
+        let quadrics = QuadricCtx {
+            spheres: vec![],
+            cylinders: vec![],
+            planes: vec![],
+        };
+        let cut = mesh_fallback(&part, &tool, BooleanOp::Difference, &quadrics, false)
+            .unwrap()
+            .to_mesh(32);
+        assert_eq!(crate::mesh_report(&cut).open_edges, 0);
+        let volume = crate::validate::mesh_signed_volume(&cut);
+        assert!((volume - 1840.0).abs() < 0.5, "volume {volume}");
     }
 
     /// Wall r 20 around Z. Corners are given as (radius, angle in degrees),
