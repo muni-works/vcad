@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-26-indexed-crossing-probes",
+  "version": "0.11.0",
+  "date": "2026-12-26",
+  "category": "perf",
+  "title": "Parts with many cuts are built faster",
+  "summary": "The check whether two parts cross in a way that can't be cut exactly looked at every triangle for every point. It now looks only at those near the point: about half the time on a part with 80 cuts.",
+  "features": ["booleans"]
+}
