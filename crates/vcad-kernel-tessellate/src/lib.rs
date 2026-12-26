@@ -988,32 +988,32 @@ fn defective_edge_count(mesh: &TriangleMesh) -> usize {
     // faces by coordinates, not by our vertex indices, so counting on
     // quantized positions measures what they will actually see.
     let q = |x: f32| (x as f64 * 1e4).round() as i64;
-    let vkey = |i: u32| {
-        let k = i as usize * 3;
-        (
-            q(mesh.vertices[k]),
-            q(mesh.vertices[k + 1]),
-            q(mesh.vertices[k + 2]),
-        )
-    };
-    type K = (i64, i64, i64);
-    let mut counts: vcad_kernel_math::hash::HashMap<(K, K), (u32, i32)> =
+    let mut places: vcad_kernel_math::hash::HashMap<[i64; 3], u64> =
         vcad_kernel_math::hash::HashMap::default();
-    for t in mesh.indices.chunks(3) {
+    let place: Vec<u64> = mesh
+        .vertices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|p| {
+            let next = places.len() as u64;
+            *places.entry([q(p[0]), q(p[1]), q(p[2])]).or_insert(next)
+        })
+        .collect();
+    // One number per use of an edge: its two ends, the lower one first, and the
+    // way it runs. Sorted, the uses of an edge lie side by side.
+    let mut uses = Vec::with_capacity(mesh.indices.len());
+    for t in mesh.indices.as_chunks::<3>().0 {
         for k in 0..3 {
-            let (a, b) = (vkey(t[k]), vkey(t[(k + 1) % 3]));
-            if a == b {
-                continue;
+            let (a, b) = (place[t[k] as usize], place[t[(k + 1) % 3] as usize]);
+            if a != b {
+                uses.push(a.min(b) << 33 | a.max(b) << 1 | u64::from(a > b));
             }
-            let (key, s) = if a < b { ((a, b), 1) } else { ((b, a), -1) };
-            let e = counts.entry(key).or_default();
-            e.0 += 1;
-            e.1 += s;
         }
     }
-    counts
-        .values()
-        .filter(|&&(n, net)| n != 2 || net != 0)
+    uses.sort_unstable();
+    uses.chunk_by(|x, y| x >> 1 == y >> 1)
+        .filter(|edge| edge.len() != 2 || edge[0] == edge[1])
         .count()
 }
 
@@ -5363,11 +5363,14 @@ fn tessellate_ruled_two_chain(
     // those smoother (height subdivision, adaptive n). But a DENSE
     // constant-v two-chain loop is a frozen boundary (canonical polyline
     // rings from the boolean pipeline); it must render verbatim or the
-    // shell can't conform with the neighboring caps.
-    if spread(&chain_a) < 1e-9
-        && spread(&chain_b) < 1e-9
-        && (chain_a.len() <= 4 || chain_b.len() <= 4)
-    {
+    // shell can't conform with the neighboring caps. A short rail opposite a
+    // dense one is frozen too as soon as it has a corner of its own: a wall
+    // cut just below its end keeps the few corners the end was drawn with.
+    let (short, long) = (
+        chain_a.len().min(chain_b.len()),
+        chain_a.len().max(chain_b.len()),
+    );
+    if spread(&chain_a) < 1e-9 && spread(&chain_b) < 1e-9 && (short <= 2 || long <= 4) {
         return None;
     }
 
@@ -7572,7 +7575,15 @@ fn tessellate_cone_sector_two_chain(
     if !(1e-9..=2.0 * PI + 1e-3).contains(&span) {
         return None;
     }
-    let tol = 1e-6_f64.max(span * 1e-9);
+    // What a cut from the rim leaves of a whole turn ends on lines that run
+    // from the cut to the rim point nearest to it, a step to the side. No
+    // other path takes such a face: it has two plain rims and no wide gap.
+    let step = |us: &[f64]| us.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+    let tol = if span > 1.5 * PI {
+        step(&bot_u).max(step(&top_u)).clamp(1e-6, 0.1)
+    } else {
+        1e-6_f64.max(span * 1e-9)
+    };
     if (bot_u[0] - top_u[0]).abs() > tol
         || (bot_u[bot_u.len() - 1] - top_u[top_u.len() - 1]).abs() > tol
     {
@@ -8340,6 +8351,74 @@ fn torus_seam_band_range(
     Some((ua, ua + 2.0 * PI, v_lo, v_hi))
 }
 
+/// Triangulate an outline without holes, one with many corners in pieces.
+///
+/// Ear cutting starts a long narrow strip as fans that reach from one end to
+/// the other, and turning those into short triangles takes a number of flips
+/// that grows with the square of the corners. Cut across at its narrow places
+/// first, the strip has no such fans.
+fn triangulate_long_outline(outline: &[(f64, f64)]) -> Option<Vec<[u32; 3]>> {
+    const FEW: usize = 64;
+    let mut tris = Vec::new();
+    let mut pieces: Vec<Vec<u32>> = vec![(0..outline.len() as u32).collect()];
+    while let Some(piece) = pieces.pop() {
+        let at: Vec<(f64, f64)> = piece.iter().map(|&i| outline[i as usize]).collect();
+        if let Some((i, j)) = (piece.len() > FEW).then(|| cut_across(&at)).flatten() {
+            pieces.push(piece[i..=j].to_vec());
+            pieces.push([&piece[j..], &piece[..=i]].concat());
+            continue;
+        }
+        let own = triangulate_polygon_2d(&at, &[])?;
+        tris.extend(own.iter().map(|t| t.map(|k| piece[k as usize])));
+    }
+    Some(tris)
+}
+
+/// Two corners, a fair share of the outline apart, that see each other across
+/// one of its narrowest places.
+fn cut_across(at: &[(f64, f64)]) -> Option<(usize, usize)> {
+    let n = at.len();
+    let apart = n / 4;
+    let dist2 = |i: usize, j: usize| (at[i].0 - at[j].0).powi(2) + (at[i].1 - at[j].1).powi(2);
+    let mut pairs: Vec<(f64, usize, usize)> = (0..n - apart)
+        .filter_map(|i| {
+            (i + apart..n.min(i + n - apart + 1))
+                .map(|j| (dist2(i, j), i, j))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+        })
+        .filter(|p| p.0 > 0.0)
+        .collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let sees = |&(d2, i, j): &(f64, usize, usize)| {
+        let (a, b) = (at[i], at[j]);
+        let along = (b.0 - a.0, b.1 - a.1);
+        // Side of the cut, as a distance times its length.
+        let side = |p: (f64, f64)| along.0 * (p.1 - a.1) - along.1 * (p.0 - a.0);
+        let part = |p: (f64, f64)| along.0 * (p.0 - a.0) + along.1 * (p.1 - a.1);
+        let clear = 1e-3 * d2;
+        let free = (0..n).all(|k| {
+            let l = (k + 1) % n;
+            let (sk, sl) = (side(at[k]), side(at[l]));
+            let ends = [i, j].contains(&k) || [i, j].contains(&l);
+            // No other corner on the cut or a hair beside it.
+            let on = ![i, j].contains(&k)
+                && sk.abs() < clear
+                && (-clear..=d2 + clear).contains(&part(at[k]));
+            if on || ends || (sk > 0.0) == (sl > 0.0) {
+                return !on;
+            }
+            let t = sk / (sk - sl);
+            let p = part((
+                at[k].0 + t * (at[l].0 - at[k].0),
+                at[k].1 + t * (at[l].1 - at[k].1),
+            ));
+            !(0.0..=d2).contains(&p)
+        });
+        free && point_in_polygon_2d((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0, at)
+    };
+    pairs.iter().take(32).find(|p| sees(p)).map(|p| (p.1, p.2))
+}
+
 /// Tessellate a trimmed face of any parametric surface inside its boundary
 /// loops (B-spline/NURBS faces, and analytic faces whose trim the analytic
 /// paths cannot represent). `domain` is the parameter box to search: the
@@ -8657,7 +8736,11 @@ fn tessellate_trimmed_region(
         }
     }
 
-    let mut tris: Vec<[u32; 3]> = triangulate_polygon_2d(&loops_2d[0], &loops_2d[1..])?;
+    let mut tris: Vec<[u32; 3]> = if loops_2d.len() == 1 {
+        triangulate_long_outline(&loops_2d[0])?
+    } else {
+        triangulate_polygon_2d(&loops_2d[0], &loops_2d[1..])?
+    };
     let orient = |uv: &[(f64, f64)], t: &[u32; 3]| -> f64 {
         let (a, b, c) = (uv[t[0] as usize], uv[t[1] as usize], uv[t[2] as usize]);
         (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
@@ -9019,11 +9102,25 @@ fn tessellate_revolved_trimmed(
     let pad = 0.05 * span.abs().max(1e-6);
     let (v0, v1) = ((h_lo - pad) * v_scale, (h_hi + pad) * v_scale);
     let (v0, v1) = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
+    // As round as the rims the kernel samples for a cut: where they are finer
+    // than what was asked for, long triangles from one to the other would
+    // bridge the wall below them.
+    const RIM_SAG: f64 = 1e-2;
+    let widest = all
+        .iter()
+        .map(|p| {
+            let d = *p - origin;
+            (d - axis * d.dot(axis)).norm()
+        })
+        .fold(1e-6f64, f64::max);
+    let mut params = *params;
+    params.chord_tolerance = Some(params.chord_tolerance.unwrap_or(RIM_SAG).min(RIM_SAG));
+    params.circle_segments = params.circle_segments_for_radius(widest);
     let mesh = tessellate_trimmed_region(
         surface.as_ref(),
         ((0.0, 2.0 * PI), (v0, v1)),
         &loops,
-        params,
+        &params,
         reversed,
     )?;
     // A cylinder does have a partial-face grid path; it only goes wrong
@@ -10991,6 +11088,34 @@ mod tests {
         }
     }
 
+    /// A wall cut 0.1 below its end: the cut has many points, the end only the
+    /// four it shares with the wall above. Neither rim may get another.
+    #[test]
+    fn a_strip_keeps_the_few_points_of_its_other_rim() {
+        let cyl = vcad_kernel_geom::CylinderSurface::new(37.2);
+        let at = |deg: f64, z: f64| {
+            let u = deg.to_radians();
+            Point3::new(37.2 * u.cos(), 37.2 * u.sin(), z)
+        };
+        let end = [75.06, 70.53, 64.96, 59.94];
+        let mut verts: Vec<Point3> = (0..=24)
+            .map(|k| at(end[3] + (end[0] - end[3]) * k as f64 / 24.0, 0.0))
+            .collect();
+        verts.extend(end.map(|u| at(u, 0.1)));
+        let segments = TessellationParams::default().circle_segments_for_radius(37.2);
+        let mesh = tessellate_ruled_two_chain(&cyl, &verts, false, segments, 1)
+            .expect("the grid adds points of its own");
+        assert_eq!(mesh.vertices.len(), verts.len() * 3);
+        assert_eq!(mesh.indices.len() / 3, verts.len() - 2);
+        // Two plain rims with a corner or two each are still the grid's.
+        let plain: Vec<Point3> = [(60.0, 0.0), (67.0, 0.0), (75.0, 0.0)]
+            .into_iter()
+            .chain([(75.0, 9.0), (67.0, 9.0), (60.0, 9.0)])
+            .map(|(u, z)| at(u, z))
+            .collect();
+        assert!(tessellate_ruled_two_chain(&cyl, &plain, false, segments, 1).is_none());
+    }
+
     /// Both ways of cutting this strip up cover it; one of them bridges the
     /// round wall, the other runs along it.
     #[test]
@@ -11004,6 +11129,30 @@ mod tests {
         let before = tris;
         shorten_across(&mut tris, &uv);
         assert_eq!(tris, before);
+    }
+
+    /// A strip 400 long and 1.4 wide with corners close together: each triangle
+    /// spans its width, not its length, and all of it is covered once.
+    #[test]
+    fn a_long_strip_starts_without_long_triangles() {
+        for bend in [0.0, 0.004] {
+            let place = |x: f64, y: f64| (x, y + bend * x * x);
+            let low = (0..=700).map(|k| place(f64::from(k) * 400.0 / 700.0, 0.0));
+            let high = (0..=550)
+                .rev()
+                .map(|k| place(f64::from(k) * 400.0 / 550.0, 1.4));
+            let outline: Vec<(f64, f64)> = low.chain(high).collect();
+            let tris = triangulate_long_outline(&outline).expect("a plain strip");
+            assert_eq!(tris.len(), outline.len() - 2);
+            let mut area = 0.0;
+            for t in &tris {
+                let [a, b, c] = t.map(|k| outline[k as usize]);
+                area += ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)) / 2.0;
+                let reach = a.0.max(b.0).max(c.0) - a.0.min(b.0).min(c.0);
+                assert!(reach < 40.0, "a triangle {reach} long");
+            }
+            assert!((area - 560.0).abs() < 0.1, "{area}");
+        }
     }
 
     #[test]
@@ -12184,5 +12333,136 @@ mod delaunay_flip_tests {
         assert_eq!(mesh.boundary_edges().len(), 0);
         assert_eq!(mesh.vertices, corners);
         assert_eq!(mesh.indices.len(), 3 * 14);
+    }
+
+    /// An edge counts as broken unless two triangles run along it, one each way.
+    #[test]
+    fn broken_edges_are_counted_by_where_they_are() {
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            // The first corner once more: other numbers, same place.
+            [0.0, 0.0, 0.0],
+        ];
+        let count = |tris: &[[u32; 3]]| {
+            defective_edge_count(&TriangleMesh {
+                vertices: corners.concat(),
+                indices: tris.concat(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(count(&[[0, 2, 1], [4, 1, 3], [1, 2, 3], [4, 3, 2]]), 0);
+        assert_eq!(count(&[[0, 2, 1], [0, 1, 3], [1, 2, 3]]), 3);
+        // One the wrong way round.
+        assert_eq!(count(&[[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 3, 2]]), 3);
+        // One twice.
+        let twice = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2], [0, 3, 2]];
+        assert_eq!(count(&twice), 3);
+        // A triangle without area has two edges in one place, one each way.
+        assert_eq!(count(&[[0, 4, 1]]), 0);
+    }
+
+    /// A solid with a single face, `outline` on `surface`.
+    fn one_face(
+        surface: Box<dyn vcad_kernel_geom::Surface>,
+        outline: &[Point3],
+    ) -> (BRepSolid, FaceId) {
+        let mut topo = Topology::new();
+        let half_edges: Vec<_> = outline
+            .iter()
+            .map(|p| {
+                let v = topo.add_vertex(*p);
+                topo.add_half_edge(v)
+            })
+            .collect();
+        let outer = topo.add_loop(&half_edges);
+        let mut geometry = GeometryStore::new();
+        let index = geometry.add_surface(surface);
+        let face = topo.add_face(outer, index, Orientation::Forward);
+        let shell = topo.add_shell(vec![face], vcad_kernel_topo::ShellType::Outer);
+        let solid_id = topo.add_solid(shell);
+        let solid = BRepSolid {
+            topology: topo,
+            geometry,
+            solid_id,
+        };
+        (solid, face)
+    }
+
+    /// The furthest a triangle's middle or side is off a round wall.
+    fn off_wall(mesh: &TriangleMesh, radius: impl Fn(f64) -> f64) -> f64 {
+        let at = |i: u32| [0, 1, 2].map(|k| f64::from(mesh.vertices[i as usize * 3 + k]));
+        let mut off = 0.0_f64;
+        for t in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = [at(t[0]), at(t[1]), at(t[2])];
+            for (s, u, v) in [
+                (0.5, 0.5, 0.0),
+                (0.0, 0.5, 0.5),
+                (0.5, 0.0, 0.5),
+                (0.4, 0.3, 0.3),
+            ] {
+                let p = [0, 1, 2].map(|k| s * a[k] + u * b[k] + v * c[k]);
+                off = off.max((p[0].hypot(p[1]) - radius(p[2])).abs());
+            }
+        }
+        off
+    }
+
+    /// A wall whose top was cut by a slanted plane, its rims sampled finely:
+    /// the wall between them is as round as they are.
+    #[test]
+    fn a_trimmed_wall_is_as_round_as_its_rims() {
+        let at = |deg: f64, z: f64| {
+            let u = deg.to_radians();
+            Point3::new(40.0 * u.cos(), 40.0 * u.sin(), z)
+        };
+        let turn = |k: i32| 150.0 * f64::from(k) / 100.0;
+        let low = (0..=100).map(|k| at(turn(k), 0.0));
+        let high = (0..=100)
+            .rev()
+            .map(|k| at(turn(k), 25.0 + 8.0 * turn(k).to_radians().cos()));
+        let outline: Vec<Point3> = low.chain(high).collect();
+        let wall = vcad_kernel_geom::CylinderSurface::new(40.0);
+        let (solid, face) = one_face(Box::new(wall), &outline);
+        let params = TessellationParams::from_segments(16);
+        let (topo, geom) = (&solid.topology, &solid.geometry);
+        let mesh = tessellate_revolved_trimmed(topo, geom, face, &params, false).expect("a mesh");
+        let off = off_wall(&mesh, |_| 40.0);
+        assert!(off < 0.06, "{off} mm off the wall");
+    }
+
+    /// A chamfer all but once round, both of its ends a step to the side: what
+    /// a cut from the rim leaves.
+    #[test]
+    fn a_chamfer_with_a_cut_out_of_it_keeps_its_gap() {
+        let cone = vcad_kernel_geom::ConeSurface {
+            apex: Point3::new(0.0, 0.0, 0.0),
+            axis: vcad_kernel_math::Dir3::new_normalize(vcad_kernel_math::Vec3::new(0.0, 0.0, 1.0)),
+            ref_dir: vcad_kernel_math::Dir3::new_normalize(vcad_kernel_math::Vec3::new(
+                1.0, 0.0, 0.0,
+            )),
+            half_angle: PI / 4.0,
+        };
+        let at = |u: f64, z: f64| Point3::new(z * u.cos(), z * u.sin(), z);
+        let (from, to) = (0.10, 2.0 * PI - 0.10);
+        let turn = |a: f64, b: f64, k: i32| a + (b - a) * f64::from(k) / 120.0;
+        let low = (0..=120).map(|k| at(turn(from, to, k), 20.0));
+        let high = (0..=120)
+            .rev()
+            .map(|k| at(turn(from + 0.02, to - 0.02, k), 21.0));
+        let outline: Vec<Point3> = low.chain(high).collect();
+        let mesh = tessellate_cone_sector_two_chain(&cone, &outline, false).expect("a mesh");
+        assert_eq!(mesh.vertices.len(), outline.len() * 3);
+        assert_eq!(mesh.indices.len() / 3, outline.len() - 2);
+        assert!(off_wall(&mesh, |z| z) < 0.03);
+        // A step that wide on a short piece is some other shape.
+        let short: Vec<Point3> = [(0.0, 20.0), (0.5, 20.0), (1.0, 20.0)]
+            .into_iter()
+            .chain([(0.9, 21.0), (0.5, 21.0), (0.1, 21.0)])
+            .map(|(u, z)| at(u, z))
+            .collect();
+        assert!(tessellate_cone_sector_two_chain(&cone, &short, false).is_none());
     }
 }

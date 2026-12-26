@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-26-thin-strips",
+  "version": "0.11.0",
+  "date": "2026-12-26",
+  "category": "fix",
+  "title": "Thin strips and cut chamfers export closed",
+  "summary": "A narrow strip of a round wall got extra points on one edge and left gaps, and so did a chamfer with a cut out of its rim. Walls trimmed at a slant are now as round as their edges.",
+  "features": ["kernel", "export"]
+}
