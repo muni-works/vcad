@@ -622,11 +622,14 @@ fn recut_beside_holes(
 /// A swept tool cutting a corner off a machined part is such a case, and so is
 /// joining it with the next tool: once either is triangles, so is the part.
 /// The time goes with the pairs of faces, and each pair costs more in a larger
-/// part, so the limit is on both together.
+/// part, so the limit is on both together. And where hundreds of lines cross one
+/// flat face, as with two outlines of hundreds of corners on one plane, they cut
+/// it into thousands of pieces, which takes minutes and comes to nothing.
 fn facets_meet_few_faces(a: &BRepSolid, b: &BRepSolid, segments: u32) -> bool {
     const MOST_FACES: usize = 4000;
     const MOST_PAIRS: usize = 2000;
     const MOST_WORK: usize = 2_500_000;
+    const MOST_ON_ONE: usize = 300;
     let faces = a.topology.faces.len().max(b.topology.faces.len());
     if faces > MOST_FACES {
         return false;
@@ -636,8 +639,17 @@ fn facets_meet_few_faces(a: &BRepSolid, b: &BRepSolid, segments: u32) -> bool {
     let (mut a, mut b) = (a.clone(), b.clone());
     crate::freeze::freeze_circle_loops(&mut a, segments);
     crate::freeze::freeze_circle_loops(&mut b, segments);
-    let pairs = bbox::find_candidate_face_pairs(&a, &b).len();
-    pairs <= MOST_PAIRS && pairs * faces <= MOST_WORK
+    let pairs = bbox::find_candidate_face_pairs(&a, &b);
+    if pairs.len() > MOST_PAIRS || pairs.len() * faces > MOST_WORK {
+        return false;
+    }
+    let mut on_one = vcad_kernel_math::hash::HashMap::default();
+    for (fa, fb) in pairs {
+        for face in [(true, fa), (false, fb)] {
+            *on_one.entry(face).or_insert(0) += 1;
+        }
+    }
+    on_one.values().all(|&n| n <= MOST_ON_ONE)
 }
 
 fn boolean_op_reported_untimed(
@@ -2024,6 +2036,23 @@ mod tests {
         assert_eq!(crate::mesh_report(&cut).open_edges, 0);
         let volume = crate::validate::mesh_signed_volume(&cut);
         assert!((volume - 1840.0).abs() < 0.5, "volume {volume}");
+    }
+
+    /// Two outlines on one plane: with 400 corners each, their lines would cut
+    /// each other's flat face into thousands of pieces.
+    #[test]
+    fn hundreds_of_lines_on_one_face_are_not_cut_exactly() {
+        let prism = vcad_kernel_primitives::make_prism;
+        assert!(facets_meet_few_faces(
+            &prism(90, 20.0, 5.0),
+            &prism(80, 21.0, 5.0),
+            32
+        ));
+        assert!(!facets_meet_few_faces(
+            &prism(400, 20.0, 5.0),
+            &prism(390, 21.0, 5.0),
+            32
+        ));
     }
 
     /// Wall r 20 around Z. Corners are given as (radius, angle in degrees),
