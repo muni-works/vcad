@@ -441,6 +441,52 @@ pub fn same_shape(a: &TriangleMesh, b: &TriangleMesh) -> bool {
         && mesh_surface_deviation(a, b).is_some_and(|apart| apart <= SAME_SURFACE)
 }
 
+/// Whether some edge of a result has only one face. The mesh made of it can
+/// still be closed, its own repair joins hairline seams.
+fn has_loose_seams(result: &BooleanResult) -> bool {
+    let BooleanResult::BRep(solid) = result;
+    let topo = &solid.topology;
+    let mut uses = vcad_kernel_math::hash::HashMap::default();
+    for face in topo.faces.values() {
+        for lp in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+            for he in topo.loop_half_edges(lp) {
+                let (p, q) = (topo.half_edges[he].origin, topo.half_edge_dest(he));
+                if p != q {
+                    *uses.entry((p.min(q), p.max(q))).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    uses.values().any(|n| n % 2 == 1)
+}
+
+/// A second try at a boolean whose round walls were cut facet by facet and whose
+/// seams don't match: with the walls cut along the outline of the facets. Only
+/// taken if it is closed without a loose seam and the same solid otherwise.
+fn recut_along_outlines(
+    solid_a: &BRepSolid,
+    solid_b: &BRepSolid,
+    op: BooleanOp,
+    segments: u32,
+    first_mesh: &TriangleMesh,
+) -> Option<(BooleanResult, TriangleMesh)> {
+    let mut refused = Refused::default();
+    let again = crate::pipeline::along_outlines(|| {
+        brep_boolean(solid_a, solid_b, op, segments, &mut refused)
+    })
+    .ok()?;
+    crate::split::take_refused_beside_hole();
+    if refused.sphere || refused.facets || has_loose_seams(&again) {
+        return None;
+    }
+    let mesh = again.to_mesh(segments);
+    let volume = closed_volume(&mesh)?;
+    let before = crate::validate::mesh_signed_volume(first_mesh);
+    let same = (volume - before).abs() <= SAME_VOLUME * before.abs()
+        && mesh_surface_deviation(first_mesh, &mesh).is_some_and(|apart| apart <= SAME_SURFACE);
+    same.then_some((again, mesh))
+}
+
 /// What [`recut_beside_holes`] found out about the first result.
 enum Recut {
     /// It stands.
@@ -575,11 +621,14 @@ fn recut_beside_holes(
 ///
 /// A swept tool cutting a corner off a machined part is such a case, and so is
 /// joining it with the next tool: once either is triangles, so is the part.
-/// The time goes with the pairs of faces, so the limit is on those.
+/// The time goes with the pairs of faces, and each pair costs more in a larger
+/// part, so the limit is on both together.
 fn facets_meet_few_faces(a: &BRepSolid, b: &BRepSolid, segments: u32) -> bool {
-    const MOST_FACES: usize = 2000;
-    const MOST_PAIRS: usize = 1000;
-    if a.topology.faces.len().max(b.topology.faces.len()) > MOST_FACES {
+    const MOST_FACES: usize = 4000;
+    const MOST_PAIRS: usize = 2000;
+    const MOST_WORK: usize = 2_500_000;
+    let faces = a.topology.faces.len().max(b.topology.faces.len());
+    if faces > MOST_FACES {
         return false;
     }
     // Counted the way the pipeline does, with full circles as polylines: the
@@ -587,7 +636,8 @@ fn facets_meet_few_faces(a: &BRepSolid, b: &BRepSolid, segments: u32) -> bool {
     let (mut a, mut b) = (a.clone(), b.clone());
     crate::freeze::freeze_circle_loops(&mut a, segments);
     crate::freeze::freeze_circle_loops(&mut b, segments);
-    bbox::find_candidate_face_pairs(&a, &b).len() <= MOST_PAIRS
+    let pairs = bbox::find_candidate_face_pairs(&a, &b).len();
+    pairs <= MOST_PAIRS && pairs * faces <= MOST_WORK
 }
 
 fn boolean_op_reported_untimed(
@@ -680,6 +730,12 @@ fn boolean_op_reported_untimed(
                     .with_result(&result);
                 return Ok((result, report));
             }
+        }
+    }
+
+    if refused.few_facets && has_loose_seams(&result) {
+        if let Some(again) = recut_along_outlines(solid_a, solid_b, op, segments, &result_mesh) {
+            (result, result_mesh) = again;
         }
     }
 

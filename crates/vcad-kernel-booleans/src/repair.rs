@@ -285,6 +285,48 @@ fn split_edges_at_interior_vertices_impl(topo: &mut Topology, tolerance: f64, bo
     }
 }
 
+/// Give the edge from `p` to `q` a corner between them, on both its sides.
+pub(crate) fn add_corner(topo: &mut Topology, p: &Point3, q: &Point3, corner: Point3) {
+    let sides: Vec<HalfEdgeId> = topo
+        .half_edges
+        .keys()
+        .filter(|&he| {
+            let half = &topo.half_edges[he];
+            let (Some(next), Some(_)) = (half.next, half.loop_id) else {
+                return false;
+            };
+            let from = &topo.vertices[half.origin].point;
+            let to = &topo.vertices[topo.half_edges[next].origin].point;
+            are_close(from, p, 1e-6) && are_close(to, q, 1e-6)
+                || are_close(from, q, 1e-6) && are_close(to, p, 1e-6)
+        })
+        .collect();
+    if sides.is_empty() {
+        return;
+    }
+    let corner = topo.add_vertex(corner);
+    for he in sides {
+        if let Some(twin) = topo.half_edges[he].twin.take() {
+            topo.half_edges[twin].twin = None;
+            topo.half_edges[twin].edge = None;
+        }
+        if let Some(edge) = topo.half_edges[he].edge.take() {
+            topo.edges.remove(edge);
+        }
+        let (next, loop_id) = (topo.half_edges[he].next, topo.half_edges[he].loop_id);
+        let new = topo.add_half_edge(corner);
+        topo.half_edges[new].loop_id = loop_id;
+        topo.half_edges[new].prev = Some(he);
+        topo.half_edges[new].next = next;
+        topo.half_edges[he].next = Some(new);
+        if let Some(next) = next {
+            topo.half_edges[next].prev = Some(new);
+        }
+        topo.vertices[corner].half_edge = Some(new);
+    }
+    pair_half_edges(topo, 1e-6);
+}
+
 /// Give a chord of an arc the corners the face next to it has on that arc.
 ///
 /// A cut that ends on a section plane gives the wall on one side of the plane
@@ -452,31 +494,89 @@ pub(crate) fn drop_vanished_faces(topo: &mut Topology, polygons: &[FaceId]) {
             continue;
         }
         gone = true;
-        let vanished = topo.faces[id].outer_loop;
-        topo.faces.remove(id);
-        topo.loops.remove(vanished);
-        for he in outline {
-            if let Some(twin) = topo.half_edges[he].twin.take() {
-                topo.half_edges[twin].twin = None;
-                topo.half_edges[twin].edge = None;
-            }
-            if let Some(edge) = topo.half_edges[he].edge.take() {
-                topo.edges.remove(edge);
-            }
-            topo.half_edges.remove(he);
-        }
-        topo.vertices[first].half_edge = None;
+        remove_face(topo, id, outline);
     }
     if gone {
         collapse_degenerate_half_edges(topo, 1e-9);
-        let starts: Vec<_> = topo
-            .half_edges
-            .iter()
-            .map(|(he, h)| (h.origin, he))
-            .collect();
-        for (v, he) in starts {
-            topo.vertices[v].half_edge.get_or_insert(he);
+        find_starts(topo);
+    }
+}
+
+/// Remove those of `faces` whose outline runs out along some edges and back
+/// along the same ones: the strip between two cuts that have become one.
+///
+/// Only for faces on a surface where such an outline has nothing inside. A whole
+/// sphere is drawn with one too.
+pub(crate) fn drop_folded_faces(topo: &mut Topology, faces: &[FaceId]) {
+    let mut gone = false;
+    for &id in faces {
+        let Some(face) = topo.faces.get(id) else {
+            continue;
+        };
+        if !face.inner_loops.is_empty() {
+            continue;
         }
+        let outline: Vec<HalfEdgeId> = topo.loop_half_edges(face.outer_loop).collect();
+        let mut left = HashMap::default();
+        for &he in &outline {
+            let (p, q) = (topo.half_edges[he].origin, topo.half_edge_dest(he));
+            let way = (p < q) as i32 - (q < p) as i32;
+            *left.entry((p.min(q), p.max(q))).or_insert(0) += way;
+        }
+        if left.values().any(|&n| n != 0) {
+            continue;
+        }
+        // A whole round wall: from one full circle, an edge from a corner to
+        // itself, straight up to the other and back.
+        let corner = |he: &HalfEdgeId| topo.vertices[topo.half_edges[*he].origin].point;
+        let first = corner(&outline[0]);
+        let way = outline.iter().map(|he| corner(he) - first);
+        let far = way.clone().max_by(|a, b| a.norm().total_cmp(&b.norm()));
+        let straight = far.is_none_or(|far| {
+            way.clone()
+                .all(|w| w.cross(far).norm() <= 1e-6 * far.norm())
+        });
+        if straight && left.keys().any(|(p, q)| p == q) {
+            continue;
+        }
+        gone = true;
+        remove_face(topo, id, outline);
+    }
+    if gone {
+        collapse_degenerate_half_edges(topo, 1e-9);
+        find_starts(topo);
+        pair_half_edges(topo, 1e-6);
+    }
+}
+
+/// Remove a face with only an outer loop, `outline`.
+fn remove_face(topo: &mut Topology, id: FaceId, outline: Vec<HalfEdgeId>) {
+    let vanished = topo.faces[id].outer_loop;
+    topo.faces.remove(id);
+    topo.loops.remove(vanished);
+    for he in outline {
+        if let Some(twin) = topo.half_edges[he].twin.take() {
+            topo.half_edges[twin].twin = None;
+            topo.half_edges[twin].edge = None;
+        }
+        if let Some(edge) = topo.half_edges[he].edge.take() {
+            topo.edges.remove(edge);
+        }
+        let from = topo.half_edges[he].origin;
+        topo.half_edges.remove(he);
+        topo.vertices[from].half_edge = None;
+    }
+}
+
+/// Give every corner without a half-edge one that starts there.
+fn find_starts(topo: &mut Topology) {
+    let starts: Vec<_> = topo
+        .half_edges
+        .iter()
+        .map(|(he, h)| (h.origin, he))
+        .collect();
+    for (v, he) in starts {
+        topo.vertices[v].half_edge.get_or_insert(he);
     }
 }
 
