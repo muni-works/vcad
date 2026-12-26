@@ -1445,23 +1445,31 @@ fn evaluate_op_timed(
             if tool_ids.len() > 1 {
                 let base = eval_child(base_id, cache)?;
                 let mut tools = Vec::with_capacity(tool_ids.len());
-                for id in &tool_ids {
-                    if let Some(t) = eval_child(*id, cache)? {
+                let mut ids = Vec::with_capacity(tool_ids.len());
+                for id in tool_ids {
+                    if let Some(t) = eval_child(id, cache)? {
                         tools.push(t);
+                        ids.push(id);
                     }
                 }
                 if let Some(base) = base {
                     if tools.is_empty() {
                         return Ok(Some(base));
                     }
-                    return cut_chain(base, &tools).map(Some);
+                    let pieces = tool_pieces(&base, &tools, &ids, nodes, cache, &mut eval_child)?;
+                    let cut = cut_chain(base.clone(), &tools)?;
+                    return Ok(Some(cut_by_pieces(&base, pieces, &tools, cut)));
                 }
                 return Ok(None);
             }
             let l = eval_child(*left, cache)?;
             let r = eval_child(*right, cache)?;
             match (l, r) {
-                (Some(l), Some(r)) => Ok(Some(l.difference(&r))),
+                (Some(l), Some(r)) => {
+                    let tools = std::slice::from_ref(&r);
+                    let pieces = tool_pieces(&l, tools, &[*right], nodes, cache, &mut eval_child)?;
+                    Ok(Some(cut_by_pieces(&l, pieces, tools, l.difference(&r))))
+                }
                 (Some(l), None) => Ok(Some(l)),
                 _ => Ok(None),
             }
@@ -3317,6 +3325,83 @@ fn cut_chain(base: Solid, tools: &[Solid]) -> Result<Solid, EvalError> {
         return closed_or_error(acc, gap);
     }
     Ok(acc)
+}
+
+/// What the tools that aren't exact are joined from, if joining is all that cost
+/// them their exact form: `base - (a ∪ b)` is `(base - a) - b`, whether or
+/// not `a` and `b` can be joined. `None` if there is nothing to gain, or such a
+/// tool is made of anything but joined and moved exact solids.
+fn tool_pieces<F>(
+    base: &Solid,
+    tools: &[Solid],
+    ids: &[NodeId],
+    nodes: &HashMap<NodeId, vcad_ir::Node>,
+    cache: &mut HashMap<NodeId, Option<Solid>>,
+    eval_child: &mut F,
+) -> Result<Option<Vec<Solid>>, EvalError>
+where
+    F: FnMut(NodeId, &mut HashMap<NodeId, Option<Solid>>) -> Result<Option<Solid>, EvalError>,
+{
+    let exact = |s: &Solid| s.fidelity() == SolidFidelity::Analytic;
+    if !exact(base) || tools.iter().all(exact) {
+        return Ok(None);
+    }
+    let mut pieces = Vec::new();
+    // Last in, first out, so that the pieces come in the order they are drawn.
+    let mut left: Vec<_> = (ids.iter().zip(tools).rev())
+        .filter(|(_, tool)| !exact(tool))
+        .map(|(id, _)| (*id, Transform::identity()))
+        .collect();
+    while let Some((id, moved)) = left.pop() {
+        let Some(solid) = eval_child(id, cache)? else {
+            continue;
+        };
+        if exact(&solid) {
+            pieces.push(solid.apply_transform(&moved));
+            continue;
+        }
+        match nodes.get(&id).map(|n| &n.op) {
+            Some(CsgOp::Union { left: a, right: b }) => {
+                left.extend([(*b, moved.clone()), (*a, moved)]);
+            }
+            Some(op) if is_transform_op(op) => {
+                let (own, child) = collect_transform_chain(op, nodes);
+                left.push((child, moved.then(&own)));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(pieces))
+}
+
+/// `base` cut with the `pieces` of the tools that aren't exact and with the
+/// other tools, if that is exact and the same solid as `cut`, which the tools
+/// made as they are.
+///
+/// Every other tool goes into the first piece it can be joined to exactly. One
+/// that shares a wall with a piece would else have to cut along a wall that is
+/// already there.
+fn cut_by_pieces(base: &Solid, pieces: Option<Vec<Solid>>, tools: &[Solid], cut: Solid) -> Solid {
+    let is_exact = |s: &Solid| s.fidelity() == SolidFidelity::Analytic;
+    let exact = pieces.and_then(|mut groups| {
+        for tool in tools.iter().filter(|t| is_exact(t)) {
+            let mut joined = (groups.iter().enumerate()).map(|(i, g)| (i, g.union(tool)));
+            match joined.find(|(_, g)| is_exact(g)) {
+                Some((i, group)) => groups[i] = group,
+                None => groups.push(tool.clone()),
+            }
+        }
+        let mut groups = groups.iter();
+        groups.try_fold(base.clone(), |acc, group| acc.exact_difference(group))
+    });
+    match exact {
+        Some(exact)
+            if is_exact(&exact) && loose_edges(&exact) == 0 && exact.same_shape_as_mesh(&cut) =>
+        {
+            exact
+        }
+        _ => cut,
+    }
 }
 
 /// Edges of a true B-rep that don't join two faces, by where they end. 0 for

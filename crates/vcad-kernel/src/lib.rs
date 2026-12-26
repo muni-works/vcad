@@ -2678,6 +2678,14 @@ impl Solid {
         vcad_kernel_booleans::same_shape(&a, &b)
     }
 
+    /// [`Solid::same_shape`] for an `other` made of triangles. Its round faces
+    /// are as coarse as they were when it was cut, so here
+    /// the volumes may be 0.1 % apart and the surfaces 0.1 mm.
+    pub fn same_shape_as_mesh(&self, other: &Solid) -> bool {
+        let (a, b) = (self.to_mesh(self.segments), other.to_mesh(other.segments));
+        vcad_kernel_booleans::same_shape_as_mesh(&a, &b)
+    }
+
     /// Every representation loss in this solid's construction history,
     /// oldest first.
     ///

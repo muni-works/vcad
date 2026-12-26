@@ -25,6 +25,7 @@ use vcad_kernel_tessellate::TriangleMesh;
 
 use crate::api::BooleanOp;
 use crate::mesh::MeshRayIndex;
+use crate::near::{triangles, NearTriangles};
 
 /// Signed volume of a triangle mesh via the divergence theorem.
 pub fn mesh_signed_volume(mesh: &TriangleMesh) -> f64 {
@@ -413,10 +414,9 @@ pub(crate) fn difference_lost_the_cut(
     };
     let skin = mesh_skin((min_a, max_a), (min_b, max_b), segments);
     if empty {
-        return surface_runs(mesh_a, mesh_b, skin, false, Depth::Sampled);
+        return surface_runs(mesh_a, mesh_b, skin, false, None);
     }
-    surface_runs(mesh_b, mesh_a, skin, true, Depth::Sampled)
-        || surface_runs(mesh_a, mesh_b, skin, true, Depth::Sampled)
+    surface_runs(mesh_b, mesh_a, skin, true, None) || surface_runs(mesh_a, mesh_b, skin, true, None)
 }
 
 /// How far two meshes may lie from the true shapes together: stretches of one
@@ -461,17 +461,19 @@ pub(crate) fn operands_left_uncut(
     let slack = 0.05 * vol_a.abs().min(vol_b.abs());
     let near = |other: f64| (volume - other).abs() <= slack;
     let skin = mesh_skin(box_a, box_b, segments);
-    let runs = |mesh, other, inside| surface_runs(mesh, other, skin, inside, Depth::Measured);
+    let runs = |mesh, other, inside| surface_runs(mesh, other, skin, inside, Some(0.99 * skin));
     // The result has triangles of its own along the round faces of both.
     let wide = mesh_skin(box_a, box_a, segments).max(mesh_skin(box_b, box_b, segments));
-    let strays = |mesh, other, inside| surface_runs(mesh, other, wide, inside, Depth::Measured);
+    let strays = |mesh, other, inside| surface_runs(mesh, other, wide, inside, Some(0.99 * wide));
     // Where two faces meet at a flat angle, the straight steps along their
-    // curve cut its corners, and by more than `wide`. What such a step leaves
-    // in the other body is little next to how deep the bodies overlap.
+    // curve cut its corners, and by more than `wide`. What that leaves in the
+    // other body is little next to how deep the bodies overlap. A piece that
+    // was left in goes deeper: some edge across it passes within half the
+    // piece's radius of its middle.
     let leftover = |mesh, other| {
         strays(result, other, true) && {
-            let steps = 0.4 * overlap_depth(mesh, other);
-            surface_runs(result, other, wide, true, Depth::Curve { steps })
+            let corner = 0.4 * overlap_depth(mesh, other);
+            surface_runs(result, other, wide, true, Some(corner.max(0.99 * wide)))
         }
     };
     match op {
@@ -507,55 +509,22 @@ pub(crate) fn operands_left_uncut(
     }
 }
 
-/// How [`surface_runs`] makes sure of a stretch.
-#[derive(Clone, Copy)]
-enum Depth {
-    /// By sample points around its middle.
-    Sampled,
-    /// By the true distance as well. A stretch that lies in the surface of the
-    /// other body, down in a narrow notch, has all sample points around it on
-    /// one side. A result shares stretches with its operands all the time.
-    Measured,
-    /// Like `Measured`, and an edge with both ends on the other body's surface,
-    /// as near as the two meshes can tell, has to run deeper than `steps`: it
-    /// can be a step along the curve where the bodies meet. Edges across a piece
-    /// that was left in go deeper: one of them passes within half the piece's
-    /// radius of its middle.
-    Curve { steps: f64 },
-}
-
-/// The distance from `p` to the nearest of the triangles.
-fn distance_to(p: &Point3, tris: &[[Point3; 3]]) -> f64 {
-    tris.iter()
-        .map(|[a, b, c]| crate::classify::point_triangle_dist(p, a, b, c))
-        .fold(f64::INFINITY, f64::min)
-}
-
-fn triangles(mesh: &TriangleMesh) -> Vec<[Point3; 3]> {
-    let point = |i: u32| {
-        let v = &mesh.vertices[i as usize * 3..i as usize * 3 + 3];
-        Point3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]))
-    };
-    let tris = mesh.indices.as_chunks::<3>().0;
-    tris.iter().map(|t| t.map(point)).collect()
-}
-
 /// How deep the surface of `mesh` goes into the solid bounded by `other`, from
 /// the ends of its triangle edges and the middles of their pieces inside.
 fn overlap_depth(mesh: &TriangleMesh, other: &TriangleMesh) -> f64 {
-    let tris = triangles(other);
+    let near = NearTriangles::new(other);
     let index = MeshRayIndex::new(other);
     let mut deepest = 0.0f64;
     for [a, b, c] in triangles(mesh) {
         for (p, q) in [(a, b), (b, c), (c, a)] {
             let d = q - p;
             let mut cuts = vec![0.0, 0.0, 1.0];
-            cuts.extend(tris.iter().filter_map(|t| crossing(&p, &d, t)));
+            near.crossings(&p, &d, &mut cuts);
             cuts.sort_by(f64::total_cmp);
             for w in cuts.windows(2) {
                 let m = p + d * (0.5 * (w[0] + w[1]));
                 if index.contains(&m) {
-                    deepest = deepest.max(distance_to(&m, &tris));
+                    deepest = deepest.max(near.distance(&m));
                 }
             }
         }
@@ -569,12 +538,17 @@ fn overlap_depth(mesh: &TriangleMesh, other: &TriangleMesh) -> f64 {
 /// The edges are taken apart where they pass through `other`, and the middle
 /// of each piece is tested. So a thin wall in the middle of a long edge is
 /// found, which looking at end points and mid points misses.
+///
+/// The middle has to have sample points around it on the same side. With
+/// `depth`, its true distance has to be at least that as well: a stretch that
+/// lies in the surface of `other`, down in a narrow notch, has all sample points
+/// on one side. A result shares stretches with its operands all the time.
 fn surface_runs(
     mesh: &TriangleMesh,
     other: &TriangleMesh,
     skin: f64,
     inside: bool,
-    depth: Depth,
+    depth: Option<f64>,
 ) -> bool {
     let Some((lo, hi)) = mesh_aabb(other) else {
         return false;
@@ -583,7 +557,7 @@ fn surface_runs(
         let v = &m.vertices[i as usize * 3..i as usize * 3 + 3];
         Point3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]))
     };
-    let tris = triangles(other);
+    let near = NearTriangles::new(other);
     let index = MeshRayIndex::new(other);
     // Along the axes and the diagonals: where faces of the two solids lie in
     // one plane, a step along an axis can stay in that plane, where inside and
@@ -599,17 +573,10 @@ fn surface_runs(
             })
         })
     };
-    let apart = |m: Point3, p: &Point3, q: &Point3| match depth {
-        Depth::Sampled => true,
-        Depth::Measured => distance_to(&m, &tris) >= 0.99 * skin,
-        Depth::Curve { steps } => {
-            let deep = distance_to(&m, &tris);
-            deep >= 0.99 * skin
-                && (deep >= steps || [p, q].iter().any(|e| distance_to(e, &tris) >= 2.0 * skin))
-        }
-    };
-    let clear = |m: Point3, p: &Point3, q: &Point3| {
-        around(m).all(|s| index.contains(&s) == inside) && apart(m, p, q)
+    // The distance first, it costs less than the sample points.
+    let clear = |m: Point3| {
+        depth.is_none_or(|least| near.distance(&m) >= least)
+            && around(m).all(|s| index.contains(&s) == inside)
     };
     let mut seen = vcad_kernel_math::hash::HashSet::default();
     for t in mesh.indices.as_chunks::<3>().0 {
@@ -621,51 +588,27 @@ fn surface_runs(
                 continue;
             }
             let d = q - p;
-            let meets = (0..3).all(|k| {
-                let (a, b) = (coordinate(&p, k), coordinate(&q, k));
-                a.min(b) <= hi[k] && a.max(b) >= lo[k]
-            });
+            let meets = [(p.x, q.x), (p.y, q.y), (p.z, q.z)]
+                .iter()
+                .enumerate()
+                .all(|(k, (a, b))| a.min(*b) <= hi[k] && a.max(*b) >= lo[k]);
+            if !meets && inside {
+                continue;
+            }
             let mut cuts = vec![0.0, 1.0];
             if meets {
-                cuts.extend(tris.iter().filter_map(|t| crossing(&p, &d, t)));
+                near.crossings(&p, &d, &mut cuts);
             }
             cuts.sort_by(f64::total_cmp);
             let length = d.norm();
             for w in cuts.windows(2) {
-                if (w[1] - w[0]) * length > skin && clear(p + d * (0.5 * (w[0] + w[1])), &p, &q) {
+                if (w[1] - w[0]) * length > skin && clear(p + d * (0.5 * (w[0] + w[1]))) {
                     return true;
                 }
             }
         }
     }
     false
-}
-
-fn coordinate(p: &Point3, k: usize) -> f64 {
-    [p.x, p.y, p.z][k]
-}
-
-/// Where along `p + t d`, `0 < t < 1`, the triangle is met.
-fn crossing(p: &Point3, d: &Vec3, [a, b, c]: &[Point3; 3]) -> Option<f64> {
-    for k in 0..3 {
-        let (s, e) = (coordinate(p, k), coordinate(&(*p + *d), k));
-        let v = [a, b, c].map(|v| coordinate(v, k));
-        if s.max(e) < v[0].min(v[1]).min(v[2]) || s.min(e) > v[0].max(v[1]).max(v[2]) {
-            return None;
-        }
-    }
-    let (u, v) = (*b - *a, *c - *a);
-    let h = d.cross(v);
-    let det = u.dot(h);
-    if det.abs() < 1e-14 {
-        return None;
-    }
-    let s = *p - *a;
-    let x = s.dot(h) / det;
-    let g = s.cross(u);
-    let y = d.dot(g) / det;
-    let t = v.dot(g) / det;
-    (x >= 0.0 && y >= 0.0 && x + y <= 1.0 && t > 0.0 && t < 1.0).then_some(t)
 }
 
 /// Slack on the union volume bound, as a fraction of `vol(A) + vol(B)`.

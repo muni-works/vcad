@@ -446,11 +446,22 @@ fn closed_volume(mesh: &TriangleMesh) -> Option<f64> {
 /// Whether two meshes are the same solid made in two ways: both closed, volumes
 /// within 0.01 %, and surfaces nowhere more than 0.05 mm apart.
 pub fn same_shape(a: &TriangleMesh, b: &TriangleMesh) -> bool {
+    same_within(a, b, SAME_VOLUME, SAME_SURFACE)
+}
+
+/// [`same_shape`] where one mesh was cut out of coarser round faces than the
+/// other was made from: volumes within 0.1 %, and surfaces nowhere more than
+/// 0.1 mm apart. The facets of a 30 mm bar alone make up 0.07 mm.
+pub fn same_shape_as_mesh(a: &TriangleMesh, b: &TriangleMesh) -> bool {
+    same_within(a, b, 10.0 * SAME_VOLUME, 2.0 * SAME_SURFACE)
+}
+
+fn same_within(a: &TriangleMesh, b: &TriangleMesh, share: f64, gap: f64) -> bool {
     let (Some(volume), Some(other)) = (closed_volume(a), closed_volume(b)) else {
         return false;
     };
-    (volume - other).abs() <= SAME_VOLUME * other.abs()
-        && mesh_surface_deviation(a, b).is_some_and(|apart| apart <= SAME_SURFACE)
+    (volume - other).abs() <= share * other.abs()
+        && mesh_surface_deviation(a, b).is_some_and(|apart| apart <= gap)
 }
 
 /// Whether some edge of a result has only one face. The mesh made of it can

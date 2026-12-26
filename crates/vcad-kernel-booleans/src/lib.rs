@@ -24,6 +24,7 @@ mod freeze;
 mod meet;
 pub mod merge;
 pub mod mesh;
+mod near;
 mod no_crossing;
 mod pipeline;
 pub mod recut_log;
@@ -39,8 +40,9 @@ mod validate;
 
 // Re-export public API
 pub use api::{
-    boolean_op, boolean_op_reported, exact_only, repair_export_mesh, same_shape, wide_crack,
-    BooleanError, BooleanOp, BooleanReport, BooleanResult, DegradeReason, Fidelity,
+    boolean_op, boolean_op_reported, exact_only, repair_export_mesh, same_shape,
+    same_shape_as_mesh, wide_crack, BooleanError, BooleanOp, BooleanReport, BooleanResult,
+    DegradeReason, Fidelity,
 };
 pub use merge::{merge_coplanar_faces, merged_if_no_worse, MergeReport};
 pub use mesh::csg::{manifold_csg, mesh_union_all};
