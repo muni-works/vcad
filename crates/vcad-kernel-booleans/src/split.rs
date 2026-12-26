@@ -7293,6 +7293,9 @@ pub fn split_cylindrical_face(
                 // A hole reaching over the wall's end by less than half.
                 .or_else(|| {
                     crate::cyl_band::split_cylindrical_face_by_outline(brep, face_id, points)
+                })
+                .or_else(|| {
+                    crate::cyl_band::split_cylindrical_face_by_turning_loop(brep, face_id, points)
                 }) {
                 Some(result) => result,
                 None => {

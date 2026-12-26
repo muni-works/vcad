@@ -213,7 +213,9 @@ fn a_lofted_pocket_runs_out_through_a_round_wall() {
          [translate -45 0 0 [cube 90 19 45]]]]",
         outlines.join(" ")
     );
-    closed(&made(&part), &part, 54787.2, 0.5);
+    // The drawing's own volume, counted in slices: 54786.4. The mesh of the
+    // round wall holds 2.7 more, between its chords.
+    closed(&made(&part), &part, 54786.4, 3.0);
 }
 
 /// A bore and the keyway block that touches it along one line, joined and cut
@@ -226,5 +228,53 @@ fn a_keyway_block_touches_its_bore() {
         &format!("[difference {tool} [cylinder 50 20]]"),
         volume,
         10.0,
+    );
+}
+
+/// A block or pocket with `n` flat sides that lean: an `n`-sided outline at
+/// `x`, `z`, corners `low` from its centre, lofted to one `high` at `z + h`.
+fn leaning_sides(n: usize, [x, z]: [f64; 2], [low, high]: [f64; 2], h: f64) -> String {
+    let outline = |z: f64, r: f64| {
+        let corner = |i: usize| {
+            let a = std::f64::consts::TAU * i as f64 / n as f64 + 0.1;
+            format!("{:.4} {:.4}", r * a.cos(), r * a.sin())
+        };
+        let corners = (0..n).map(corner).collect::<Vec<_>>().join("  ");
+        format!("[sketch {x} 0 {z} 1 0 0 0 1 0 #[[polygon #[{corners}]]]]")
+    };
+    format!("[loft #[{} {}]]", outline(z, low), outline(z + h, high))
+}
+
+// The volumes below are counted in slices from the drawing, not by vcad.
+
+/// The hole's wall meets leaning flat sides, two or more of them at each end.
+#[test]
+fn a_round_hole_across_leaning_flat_sides() {
+    for (n, volume) in [(6, 3421.79), (12, 3973.90)] {
+        let block = leaning_sides(n, [0.0, 0.0], [12.0, 9.5], 12.0);
+        let hole = "[translate 0 0 6 [rotate 0 90 0 [cylinder 2.5 40]]]";
+        exact(&format!("[difference {hole} {block}]"), volume, 0.3);
+    }
+}
+
+/// A round recess from above, half beside the block: its wall is cut along
+/// the outline of the leaning sides, and by the block's top.
+#[test]
+fn a_round_recess_over_the_edge_of_leaning_flat_sides() {
+    for (n, x, volume) in [(6, 11, 3553.11), (24, 11, 4230.70), (6, 9, 3469.16)] {
+        let block = leaning_sides(n, [0.0, 0.0], [12.0, 9.5], 12.0);
+        let recess = format!("[translate {x} 0 6 [cylinder 4 20]]");
+        exact(&format!("[difference {recess} {block}]"), volume, 0.3);
+    }
+}
+
+/// A pocket with 24 leaning sides runs out through a round wall and its rim.
+#[test]
+fn a_pocket_with_leaning_sides_runs_out_over_a_rim() {
+    let pocket = leaning_sides(24, [6.0, 5.0], [6.0, 8.0], 10.0);
+    exact(
+        &format!("[difference {pocket} [cylinder 10 12]]"),
+        2984.22,
+        0.8,
     );
 }

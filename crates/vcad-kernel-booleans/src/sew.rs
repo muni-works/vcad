@@ -118,6 +118,20 @@ pub fn sew_faces(
         .filter(|(_, face)| is_flat(face))
         .map(|(id, _)| id)
         .collect();
+    // Not the closed surfaces: a whole sphere's outline runs back along itself.
+    let open: Vec<FaceId> = topo
+        .faces
+        .iter()
+        .filter(|(_, face)| {
+            use vcad_kernel_geom::SurfaceKind::{Cone, Cylinder, Plane};
+            matches!(
+                geom.surfaces[face.surface_index].surface_type(),
+                Plane | Cylinder | Cone
+            )
+        })
+        .map(|(id, _)| id)
+        .collect();
+    repair::drop_folded_faces(&mut topo, &open);
     let round: Vec<(FaceId, Point3, Vec3)> = topo
         .faces
         .iter()

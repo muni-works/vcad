@@ -2107,19 +2107,27 @@ fn imprint_section_outline(
 /// one they would shatter the wall.
 fn is_faceted_section(cuts: &FaceSplits) -> bool {
     const FACETS: usize = 24;
-    let sampled = |c: &&(ssi::IntersectionCurve, Point3, Point3)| {
-        matches!(c.0, ssi::IntersectionCurve::Sampled(_))
+    let facets = if ALONG_OUTLINES.with(std::cell::Cell::get) {
+        FEW_FACETS
+    } else {
+        FACETS + 1
     };
-    cuts.iter().filter(sampled).nth(FACETS).is_some()
+    sampled_cuts(cuts) >= facets
+}
+
+/// The fewest facets whose outline is looked for on a second try.
+const FEW_FACETS: usize = 3;
+
+fn sampled_cuts(cuts: &FaceSplits) -> usize {
+    cuts.iter()
+        .filter(|(curve, _, _)| matches!(curve, ssi::IntersectionCurve::Sampled(_)))
+        .count()
 }
 
 /// More facets than the 32 sides of an ordinary round tool. Cutting the wall one
 /// facet after the other then runs away.
 fn is_finely_faceted_section(cuts: &FaceSplits) -> bool {
-    cuts.iter()
-        .filter(|(curve, _, _)| matches!(curve, ssi::IntersectionCurve::Sampled(_)))
-        .count()
-        > 32
+    sampled_cuts(cuts) > 32
 }
 
 /// Whether one of the cuts on a round wall is a stretch of a cone's section that
@@ -2176,6 +2184,16 @@ fn take_crossing_ovals(
         .collect()
 }
 
+/// Whether a round wall is crossed by several facets that are cut into it one
+/// by one.
+fn meets_few_facets(solid: &BRepSolid, splits: &HashMap<FaceId, FaceSplits>) -> bool {
+    splits.iter().any(|(&fid, cuts)| {
+        split::is_cylindrical_face(solid, fid)
+            && sampled_cuts(cuts) >= FEW_FACETS
+            && !is_faceted_section(cuts)
+    })
+}
+
 /// Move the corners a tool's flat facets have on a round wall onto it.
 ///
 /// A facet's cut is stored as short chords, and its corner is where the edge to
@@ -2193,6 +2211,7 @@ fn settle_facet_corners(tool: &mut BRepSolid, wall: &dyn vcad_kernel_geom::Surfa
         .filter(|&v| (1e-6..RISE).contains(&off(v)))
         .collect();
     if near.is_empty() {
+        gather_twins(tool, wall);
         return;
     }
     // The ends of the edges leaving the wall there, and the corners with a
@@ -2225,6 +2244,25 @@ fn settle_facet_corners(tool: &mut BRepSolid, wall: &dyn vcad_kernel_geom::Surfa
         }
     }
     let mut moves: Vec<(VertexId, Point3)> = Vec::new();
+    // A corner that can't slide belongs to the exact one right next to it, if
+    // there is one, though no edge joins the two.
+    let on_wall: Vec<Point3> = topo
+        .vertices
+        .iter()
+        .filter(|(_, v)| off_round_wall(wall, &v.point) < 1e-6)
+        .map(|(_, v)| v.point)
+        .collect();
+    let next_to = |p: &Point3| {
+        on_wall
+            .iter()
+            .map(|q| ((*q - *p).norm(), *q))
+            .filter(|(d, _)| *d < 1.5 * RISE)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, q)| q)
+    };
+    for &v in near.iter().filter(|v| !away.contains_key(v)) {
+        moves.extend(next_to(&topo.vertices[v].point).map(|q| (v, q)));
+    }
     for (v, ends) in away {
         if beside.contains_key(&v) {
             continue;
@@ -2236,12 +2274,14 @@ fn settle_facet_corners(tool: &mut BRepSolid, wall: &dyn vcad_kernel_geom::Surfa
             .all(|e| (e - start).normalize().cross(along).norm() < 1e-4);
 
         if curved.contains(&v) || !one_edge {
+            moves.extend(next_to(&start).map(|q| (v, q)));
             continue;
         }
         let miss = |t: f64| outside_round_wall(wall, &(start + along * t));
         // Along the edge the distance is all but straight this close by.
         let slope = (miss(1e-4) - miss(-1e-4)) / 2e-4;
         if slope.abs() < 0.05 {
+            moves.extend(next_to(&start).map(|q| (v, q)));
             continue;
         }
         let mut t = 0.0;
@@ -2255,6 +2295,304 @@ fn settle_facet_corners(tool: &mut BRepSolid, wall: &dyn vcad_kernel_geom::Surfa
     for (v, p) in moves.into_iter().chain(beside) {
         tool.topology.vertices[v].point = p;
     }
+    gather_twins(tool, wall);
+}
+
+/// Move a tool's corners that sit on a round wall a hair off one of its ends
+/// onto that end. A cut that runs out right beside a corner ends in the corner,
+/// so the outline would reach past the wall by that much.
+fn settle_on_rims(tool: &mut BRepSolid, solid: &BRepSolid, face_id: FaceId) {
+    const HAIR: f64 = 1e-3;
+    let surface = &solid.geometry.surfaces[solid.topology.faces[face_id].surface_index];
+    let Some(wall) = surface
+        .as_any()
+        .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
+    else {
+        return;
+    };
+    let axis = *wall.axis.as_ref();
+    let height = |p: &Point3| (*p - wall.center).dot(axis);
+    let (low, high) = face_boundary(solid, face_id)
+        .iter()
+        .map(|(p, _)| height(p))
+        .fold((f64::MAX, f64::MIN), |(lo, hi), h| (lo.min(h), hi.max(h)));
+    for (_, v) in &mut tool.topology.vertices {
+        if off_round_wall(surface.as_ref(), &v.point) > 1e-6 {
+            continue;
+        }
+        for end in [low, high] {
+            let off = end - height(&v.point);
+            // Rounding apart is there already: its neighbours have it like this.
+            if (1e-9..HAIR).contains(&off.abs()) {
+                v.point += axis * off;
+            }
+        }
+    }
+}
+
+/// Give a tool a corner where an edge of its on a round wall crosses a seam: the
+/// line between two pieces of that same wall.
+///
+/// No face of the solid runs along a seam, so nothing has cut the tool there. The
+/// two pieces are cut one by one, and each cut ends at the seam.
+fn corners_on_seams(tool: &mut BRepSolid, solid: &BRepSolid, face_id: FaceId) {
+    let surface = &solid.geometry.surfaces[solid.topology.faces[face_id].surface_index];
+    let Some(wall) = surface
+        .as_any()
+        .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
+    else {
+        return;
+    };
+    let on_wall = |p: &Point3| off_round_wall(wall, p) < 1e-6;
+    let next_pieces: Segments = solid
+        .topology
+        .faces
+        .keys()
+        .filter(|&f| f != face_id && split::is_cylindrical_face(solid, f))
+        .map(|f| face_boundary(solid, f))
+        .filter(|edges| edges.iter().all(|(p, _)| on_wall(p)))
+        .flatten()
+        .collect();
+    let same = |p: &Point3, q: &Point3| (*p - *q).norm() < 1e-6;
+    // One side can have corners the other lacks, off its chord by the rise.
+    let seams: Segments = face_boundary(solid, face_id)
+        .into_iter()
+        .filter(|(p, q)| {
+            next_pieces.iter().any(|(r, s)| {
+                [*p, *p + 0.5 * (*q - *p), *q]
+                    .iter()
+                    .all(|p| point_to_segment(p, r, s) < 2e-3)
+                    || [*r, *r + 0.5 * (*s - *r), *s]
+                        .iter()
+                        .all(|r| point_to_segment(r, p, q) < 2e-3)
+            })
+        })
+        .collect();
+    if seams.is_empty() {
+        return;
+    }
+    let (axis, x) = (*wall.axis.as_ref(), *wall.ref_dir.as_ref());
+    let y = axis.cross(x);
+    // Unrolled, going round from `from` the short way.
+    let unrolled = |p: &Point3, from: f64| {
+        use std::f64::consts::{PI, TAU};
+        let d = *p - wall.center;
+        let angle = d.dot(y).atan2(d.dot(x));
+        let turn = (angle - from + PI).rem_euclid(TAU) - PI;
+        (turn * wall.radius, d.dot(axis))
+    };
+    let crossing = |p: &Point3, q: &Point3, normal: &vcad_kernel_math::Vec3| {
+        let d = *p - wall.center;
+        let from = d.dot(y).atan2(d.dot(x));
+        let (a, b) = (unrolled(p, from), unrolled(q, from));
+        let along = (b.0 - a.0, b.1 - a.1);
+        let length = along.0.hypot(along.1);
+        seams.iter().find_map(|(r, s)| {
+            let (r, s) = (unrolled(r, from), unrolled(s, from));
+            let seam = (s.0 - r.0, s.1 - r.1);
+            let across = along.0 * seam.1 - along.1 * seam.0;
+            if across.abs() < 1e-9 * length * seam.0.hypot(seam.1) {
+                return None;
+            }
+            let to = (r.0 - a.0, r.1 - a.1);
+            let t = (to.0 * seam.1 - to.1 * seam.0) / across;
+            let u = (to.0 * along.1 - to.1 * along.0) / across;
+            let margin = 1e-5 / length;
+            if !(margin..=1.0 - margin).contains(&t) || !(0.0..=1.0).contains(&u) {
+                return None;
+            }
+            // Onto the wall and the plane of the facet.
+            let mut at = *p + t * (*q - *p);
+            for _ in 0..8 {
+                at = at - (at - *p).dot(*normal) * *normal;
+                let d = at - wall.center;
+                let height = d.dot(axis);
+                let out = d - height * axis;
+                at = wall.center + height * axis + (wall.radius / out.norm()) * out;
+            }
+            Some(at)
+        })
+    };
+    let mut corners: Vec<(Point3, Point3, Point3)> = Vec::new();
+    for (fid, _) in &tool.topology.faces {
+        let Some((_, normal)) = face_plane(tool, fid) else {
+            continue;
+        };
+        for (p, q) in face_boundary(tool, fid) {
+            let known = |c: &(Point3, Point3, Point3)| {
+                same(&c.0, &p) && same(&c.1, &q) || same(&c.0, &q) && same(&c.1, &p)
+            };
+            if on_wall(&p) && on_wall(&q) && !same(&p, &q) && !corners.iter().any(known) {
+                let middle = p + 0.5 * (q - p);
+                if off_round_wall(wall, &middle) < 5e-3 {
+                    corners.extend(crossing(&p, &q, &normal).map(|at| (p, q, at)));
+                }
+            }
+        }
+    }
+    for (p, q, at) in corners {
+        crate::repair::add_corner(&mut tool.topology, &p, &q, at);
+    }
+}
+
+/// Put corners on a round wall that are a rounding error apart in one place,
+/// and corners one above the other on one upright line. An outline through them
+/// would double back otherwise.
+fn gather_twins(tool: &mut BRepSolid, wall: &dyn vcad_kernel_geom::Surface) {
+    const TWINS: f64 = 5e-6;
+    let mut on_wall: Vec<_> = tool
+        .topology
+        .vertices
+        .iter()
+        .filter(|(_, v)| off_round_wall(wall, &v.point) < 1e-6)
+        .map(|(id, v)| (id, v.point))
+        .collect();
+    let mut gather = |along: vcad_kernel_math::Vec3| {
+        let flat = |p: &Point3| {
+            let d = *p - Point3::origin();
+            d - along * d.dot(along)
+        };
+        on_wall.sort_by(|a, b| flat(&a.1).x.total_cmp(&flat(&b.1).x));
+        for i in 0..on_wall.len() {
+            let p = on_wall[i].1;
+            let near = on_wall[..i]
+                .iter()
+                .rev()
+                .take_while(|(_, q)| flat(&p).x - flat(q).x < TWINS)
+                .find(|(_, q)| (flat(&p) - flat(q)).norm() < TWINS);
+            if let Some((_, q)) = near {
+                on_wall[i].1 = p + (flat(q) - flat(&p));
+            }
+        }
+    };
+    if let Some(c) = wall
+        .as_any()
+        .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
+    {
+        gather(*c.axis.as_ref());
+    }
+    gather(vcad_kernel_math::Vec3::new(0.0, 0.0, 0.0));
+    for (v, p) in on_wall {
+        tool.topology.vertices[v].point = p;
+    }
+}
+
+/// The outlines of a tool on a round wall that run out over the wall's ends,
+/// closed along those ends.
+///
+/// Every open end has to lie on one of the wall's two ends. Going round such an
+/// end, the tool covers every other stretch between them. Which stretches is
+/// free as long as both ends of the wall agree: the outlines of what is left cut
+/// the wall in the same places. All choices are returned, shortest first.
+fn outlines_over_rims(
+    solid: &BRepSolid,
+    face_id: FaceId,
+    edges: &[(Point3, Point3)],
+) -> Option<Vec<Vec<Vec<Point3>>>> {
+    use std::f64::consts::TAU;
+    let surface = &solid.geometry.surfaces[solid.topology.faces[face_id].surface_index];
+    let wall = surface
+        .as_any()
+        .downcast_ref::<vcad_kernel_geom::CylinderSurface>()?;
+    let axis = *wall.axis.as_ref();
+    let x = *wall.ref_dir.as_ref();
+    let y = axis.cross(x);
+    let place = |p: &Point3| {
+        let d = *p - wall.center;
+        (d.dot(axis), d.dot(y).atan2(d.dot(x)))
+    };
+    let (position, neighbors) = vertex_graph(edges);
+    if neighbors.values().any(|n| n.len() > 2) {
+        return None;
+    }
+    let boundary = face_boundary(solid, face_id);
+    let heights = || boundary.iter().map(|(p, _)| place(p).0);
+    let ends = [
+        heights().fold(f64::INFINITY, f64::min),
+        heights().fold(f64::NEG_INFINITY, f64::max),
+    ];
+    // Where the outlines run out, going round each end of the wall.
+    let mut out: [Vec<([i64; 3], f64)>; 2] = Default::default();
+    for (k, _) in neighbors.iter().filter(|(_, n)| n.len() == 1) {
+        let (height, angle) = place(&position[k]);
+        let end = ends.iter().position(|e| (height - e).abs() < 1e-6)?;
+        out[end].push((*k, angle));
+    }
+    if out.iter().all(Vec::is_empty) || out.iter().any(|o| o.len() % 2 == 1) {
+        return None;
+    }
+    for o in &mut out {
+        o.sort_by(|a, b| a.1.total_cmp(&b.1));
+    }
+    let across = |start: [i64; 3]| {
+        let (mut before, mut at) = (start, start);
+        while let Some(next) = neighbors[&at].iter().find(|n| **n != before) {
+            (before, at) = (at, *next);
+        }
+        at
+    };
+    // An outline from one end of the wall to the other has the tool on the same
+    // side at both.
+    let linked = out[0].iter().enumerate().find_map(|(i, (k, _))| {
+        let far = across(*k);
+        Some((i + out[1].iter().position(|(q, _)| *q == far)?) % 2)
+    });
+    let rims = ends.map(|end| {
+        let mut rim: Vec<(f64, Point3)> = boundary
+            .iter()
+            .map(|(p, _)| (place(p), *p))
+            .filter(|((height, _), _)| (height - end).abs() < 1e-6)
+            .map(|((_, angle), p)| (angle, p))
+            .collect();
+        rim.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rim
+    });
+    // The stretches from every other open end to the next, and their length.
+    let stretches = |end: usize, first: usize| -> Option<(f64, Segments)> {
+        let (o, rim) = (&out[end], &rims[end]);
+        let widest = TAU / rim.len().max(3) as f64 * 1.5;
+        let mut total = 0.0;
+        let mut path = Segments::new();
+        for i in (first..o.len()).step_by(2) {
+            let ((from, a), (to, b)) = (o[i], o[(i + 1) % o.len()]);
+            let length = (b - a).rem_euclid(TAU);
+            total += length;
+            let mut points: Vec<(f64, Point3)> = rim
+                .iter()
+                .map(|(angle, p)| ((angle - a).rem_euclid(TAU), *p))
+                .filter(|(t, _)| *t > 1e-7 && *t < length - 1e-7)
+                .collect();
+            points.push((0.0, position[&from]));
+            points.push((length, position[&to]));
+            points.sort_by(|p, q| p.0.total_cmp(&q.0));
+            // The wall may not go all the way round.
+            if points.windows(2).any(|w| w[1].0 - w[0].0 > widest) {
+                return None;
+            }
+            path.extend(points.windows(2).map(|w| (w[0].1, w[1].1)));
+        }
+        Some((total, path))
+    };
+    let choices: Vec<(usize, usize)> = match linked {
+        Some(shift) => vec![(0, shift), (1, 1 - shift)],
+        None => vec![(0, 0), (0, 1), (1, 0), (1, 1)],
+    };
+    let mut paths: Vec<(f64, Segments)> = choices
+        .into_iter()
+        .filter_map(|(low, high)| {
+            let (a, mut path) = stretches(0, low)?;
+            let (b, more) = stretches(1, high)?;
+            path.extend(more);
+            Some((a + b, path))
+        })
+        .collect();
+    paths.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let closed = |path: Segments| {
+        let all: Segments = edges.iter().copied().chain(path).collect();
+        chain_into_loops(&all)
+    };
+    let all = paths.into_iter().map(|(_, path)| closed(path));
+    Some(all.filter(|loops| !loops.is_empty()).collect())
 }
 
 /// Cut the tool's real outline out of a round wall, using the tool's own
@@ -2269,15 +2607,128 @@ fn imprint_on_round_wall(
 ) -> bool {
     let edges = edges_on_round_wall(solid, face_id, other);
     let loops = chain_into_loops(&edges);
-    if loops.is_empty() || !cuts_have_edges(solid, face_id, cuts, &edges, other) {
+    let choices = if !loops.is_empty() {
+        vec![loops]
+    } else if is_faceted_section(cuts) {
+        outlines_over_rims(solid, face_id, &edges).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let before = solid.clone();
+    if choices.is_empty() {
+        let done = is_faceted_section(cuts) && cut_patch_along_outlines(solid, face_id, &edges);
+        if !done {
+            *solid = before;
+        }
+        return done;
+    }
+    if !cuts_have_edges(solid, face_id, cuts, &edges, other) {
         return false;
     }
-    let before = solid.clone();
-    let done = cut_outlines_out_of_wall(solid, vec![face_id], &loops);
-    if !done {
-        *solid = before;
+    choices.iter().any(|loops| {
+        let done = cut_outlines_out_of_wall(solid, vec![face_id], loops);
+        if !done {
+            *solid = before.clone();
+        }
+        done
+    })
+}
+
+/// Cut a piece of a round wall along the outlines of a tool that run across it,
+/// from one point of its edge to another, and along the closed ones within it.
+/// False, with the solid half cut, if an outline ends anywhere else.
+fn cut_patch_along_outlines(
+    solid: &mut BRepSolid,
+    face_id: FaceId,
+    edges: &[(Point3, Point3)],
+) -> bool {
+    /// How far a corner on the wall can be from the chords its edge is stored
+    /// as.
+    const RISE: f64 = 2e-3;
+    let surface = solid.topology.faces[face_id].surface_index;
+    let wall = solid.geometry.surfaces[surface].clone_box();
+    let middle = |p: &Point3, q: &Point3| {
+        let between = *p + 0.5 * (*q - *p);
+        wall.evaluate(trim::project_point_to_uv(wall.as_ref(), &between))
+    };
+    let boundary = face_boundary(solid, face_id);
+    let on_edge = |p: &Point3| {
+        boundary
+            .iter()
+            .any(|(r, s)| point_to_segment(p, r, s) < RISE)
+    };
+    let inside: Segments = edges
+        .iter()
+        .filter(|(p, q)| {
+            let m = middle(p, q);
+            trim::point_in_face(solid, face_id, &m) && ![*p, *q, m].iter().all(on_edge)
+        })
+        .copied()
+        .collect();
+    if inside.is_empty() {
+        // The tool passes this piece by, unless one of its corners is in it.
+        return !edges.iter().any(|(p, q)| {
+            let within = |p: &Point3| !on_edge(p) && trim::point_in_face(solid, face_id, p);
+            within(p) || within(q)
+        });
     }
-    done
+    let (position, neighbors) = vertex_graph(&inside);
+    if neighbors.values().any(|n| n.len() > 2) {
+        return false;
+    }
+    let mut ends: Vec<[i64; 3]> = neighbors
+        .iter()
+        .filter(|(_, n)| n.len() == 1)
+        .map(|(k, _)| *k)
+        .collect();
+    ends.sort();
+    let mut pieces = vec![face_id];
+    let mut reached = vcad_kernel_math::hash::HashSet::default();
+    for start in ends {
+        if reached.contains(&start) {
+            continue;
+        }
+        let mut chain = vec![start];
+        while let Some(&next) = neighbors[&chain[chain.len() - 1]]
+            .iter()
+            .find(|n| chain.len() < 2 || **n != chain[chain.len() - 2])
+        {
+            chain.push(next);
+        }
+        reached.insert(chain[chain.len() - 1]);
+        let chain: Vec<Point3> = chain.iter().map(|k| position[k]).collect();
+        let (from, to) = (chain[0], chain[chain.len() - 1]);
+        if !on_edge(&from) || !on_edge(&to) {
+            return false;
+        }
+        let m = chain.len() / 2;
+        let m = middle(&chain[m - 1], &chain[m]);
+        let Some(at) = pieces
+            .iter()
+            .position(|&piece| trim::point_in_face(solid, piece, &m))
+        else {
+            return false;
+        };
+        let curve = ssi::IntersectionCurve::Sampled(chain);
+        let cut = split::split_face_by_curve(solid, pieces[at], &curve, &from, &to);
+        if cut.sub_faces.len() < 2 {
+            return false;
+        }
+        pieces.splice(at..=at, cut.sub_faces);
+    }
+    let mut closed: Vec<Vec<Vec<Point3>>> = vec![Vec::new(); pieces.len()];
+    for outline in simple_loops(&inside).0 {
+        let m = middle(&outline[0], &outline[1]);
+        let at = |&piece: &FaceId| trim::point_in_face(solid, piece, &m);
+        match pieces.iter().position(at) {
+            Some(at) => closed[at].push(outline),
+            None => return false,
+        }
+    }
+    pieces
+        .into_iter()
+        .zip(closed)
+        .all(|(piece, outlines)| cut_outlines_out_of_wall(solid, vec![piece], &outlines))
 }
 
 /// Whether the tool has edges wherever its faces cross a round wall. It has
@@ -2454,6 +2905,10 @@ fn cut_outlines_out_of_wall(
             let cut =
                 crate::cyl_band::split_cylindrical_face_by_stepped_ring(solid, piece, &around)
                     .or_else(|| {
+                        // A height for every angle: an upright edge has two.
+                        if crate::cyl_band::has_upright_edge(solid, piece, &around) {
+                            return None;
+                        }
                         crate::cyl_band::split_cylindrical_face_by_sampled(solid, piece, &around)
                     })
                     .or_else(|| {
@@ -3131,6 +3586,28 @@ pub(crate) struct Refused {
     /// A round wall crossed by the many facets of a tool whose outline does not
     /// part it. Cutting it once per facet instead takes minutes and leaves tears.
     pub facets: bool,
+    /// Not refused, but worth a second try with [`along_outlines`] if the result
+    /// has seams that don't match: a round wall crossed by a few facets.
+    pub few_facets: bool,
+}
+
+thread_local! {
+    /// Whether a few facets are enough to cut a round wall along their outline.
+    static ALONG_OUTLINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with round walls cut along the outline of a tool's facets even
+/// where only a few of them cross the wall.
+pub(crate) fn along_outlines<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the setting back, also when `f` panics.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ALONG_OUTLINES.with(|on| on.set(self.0));
+        }
+    }
+    let _restore = Restore(ALONG_OUTLINES.with(|on| on.replace(true)));
+    f()
 }
 
 /// B-rep boolean pipeline for overlapping solids.
@@ -4189,6 +4666,7 @@ pub(crate) fn brep_boolean(
     let outlines_b = take_section_outlines(&b, &a, &mut splits_b);
     let tangles_a = take_tangles(&a, &b, &mut splits_a);
     let tangles_b = take_tangles(&b, &a, &mut splits_b);
+    refused.few_facets = meets_few_facets(&a, &splits_a) || meets_few_facets(&b, &splits_b);
     let ovals_a = take_crossing_ovals(&a, &b, &mut splits_a);
     let ovals_b = take_crossing_ovals(&b, &a, &mut splits_b);
     let holes_a = take_partial_sections(&a, &b, &mut splits_a);
@@ -4273,6 +4751,8 @@ pub(crate) fn brep_boolean(
         if is_faceted_section(&cuts) {
             let wall = a.topology.faces[fid].surface_index;
             settle_facet_corners(&mut b, a.geometry.surfaces[wall].as_ref());
+            settle_on_rims(&mut b, &a, fid);
+            corners_on_seams(&mut b, &a, fid);
             // Planes of facets that end short of the wall: nothing cuts it.
             if edges_on_round_wall(&a, fid, &b).is_empty() {
                 continue;
@@ -4301,6 +4781,8 @@ pub(crate) fn brep_boolean(
         if is_faceted_section(&cuts) {
             let wall = b.topology.faces[fid].surface_index;
             settle_facet_corners(&mut a, b.geometry.surfaces[wall].as_ref());
+            settle_on_rims(&mut a, &b, fid);
+            corners_on_seams(&mut a, &b, fid);
             // Planes of facets that end short of the wall: nothing cuts it.
             if edges_on_round_wall(&b, fid, &a).is_empty() {
                 continue;
