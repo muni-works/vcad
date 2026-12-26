@@ -5836,7 +5836,27 @@ fn delaunay_flip(
     uv: &[(f64, f64)],
     boundary: &vcad_kernel_math::hash::HashSet<(u32, u32)>,
 ) {
-    delaunay_flip_core(tris, uv, boundary, None);
+    delaunay_flip_core(tris, uv, boundary, None, &|_, _| true);
+}
+
+/// [`delaunay_flip`] on a curved surface: an edge stays where the one crossing
+/// it would lie further off the surface than `limit` and than the edge itself.
+/// `off` is how far an edge is off.
+///
+/// The parameter plane knows nothing of the curve. Bisected until every edge
+/// lay on a round wall, a face got its long edges round the wall back.
+fn delaunay_flip_near_surface(
+    tris: &mut [[u32; 3]],
+    uv: &[(f64, f64)],
+    boundary: &vcad_kernel_math::hash::HashSet<(u32, u32)>,
+    limit: f64,
+    off: &dyn Fn(u32, u32) -> f64,
+) {
+    let may = |(a, b): (u32, u32), (c, d): (u32, u32)| {
+        let new = off(c, d);
+        new <= limit || new <= off(a, b)
+    };
+    delaunay_flip_core(tris, uv, boundary, None, &may);
 }
 
 /// [`delaunay_flip`] for a stereographic chart of a sphere, with the
@@ -5859,14 +5879,17 @@ fn delaunay_flip_on_sphere(
     pts: &[Point3],
     pole: Point3,
 ) {
-    delaunay_flip_core(tris, uv, boundary, Some((pts, pole)));
+    delaunay_flip_core(tris, uv, boundary, Some((pts, pole)), &|_, _| true);
 }
 
+/// `may` is asked, with the edge there is and the one to take its place, before
+/// every flip.
 fn delaunay_flip_core(
     tris: &mut [[u32; 3]],
     uv: &[(f64, f64)],
     boundary: &vcad_kernel_math::hash::HashSet<(u32, u32)>,
     sphere: Option<(&[Point3], Point3)>,
+    may: &dyn Fn((u32, u32), (u32, u32)) -> bool,
 ) {
     use vcad_kernel_math::hash::HashMap;
     let key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
@@ -5969,7 +5992,7 @@ fn delaunay_flip_core(
         // arbitrary normals (black facets, "folded" edges on the open-fusor
         // chamber wall around its port holes).
         let min_area = 1e-9 * scale.sqrt();
-        if orient(&n0) <= min_area || orient(&n1) <= min_area {
+        if orient(&n0) <= min_area || orient(&n1) <= min_area || !may((a, b), (c, d)) {
             continue;
         }
         tris[i0] = n0;
@@ -8928,7 +8951,11 @@ fn tessellate_trimmed_region(
     // One Delaunay pass at the end, not one per bisection pass: each is a
     // full edge-map rebuild per sweep, and per pass they dominated (38 s for
     // this part at 128 segments).
-    delaunay_flip(&mut tris, &uv, &boundary);
+    delaunay_flip_near_surface(&mut tris, &uv, &boundary, sag_tol, &|a, b| {
+        let (ua, ub) = (uv[a as usize], uv[b as usize]);
+        let mid = lift((0.5 * (ua.0 + ub.0), 0.5 * (ua.1 + ub.1)));
+        (mid - (pts[a as usize] + 0.5 * (pts[b as usize] - pts[a as usize]))).norm()
+    });
 
     // Triangles are CCW in (u, v); whether that winds along the surface's
     // reported normal is voted over every triangle, each sampled at its
@@ -12430,7 +12457,7 @@ mod delaunay_flip_tests {
         let (topo, geom) = (&solid.topology, &solid.geometry);
         let mesh = tessellate_revolved_trimmed(topo, geom, face, &params, false).expect("a mesh");
         let off = off_wall(&mesh, |_| 40.0);
-        assert!(off < 0.06, "{off} mm off the wall");
+        assert!(off < 0.012, "{off} mm off the wall");
     }
 
     /// A chamfer all but once round, both of its ends a step to the side: what
