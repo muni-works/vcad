@@ -734,6 +734,9 @@ export class Solid {
     runDfm(process: string, rule_pack_toml: string, root_node_id: bigint): string;
     /**
      * Scale the solid by (x, y, z).
+     *
+     * Throws when that would give a round face the wrong shape (a sphere
+     * scaled by different amounts in different directions).
      */
     scale(x: number, y: number, z: number): Solid;
     /**
@@ -2117,6 +2120,25 @@ export function ecadFillZones(pcb_json: string): any;
 export function ecadFindAlternatives(query: string): any;
 
 /**
+ * Turn a whole board between y up and y down: every y becomes
+ * `about - y` (`vcad_ir::board_frame::flip_board_y`).
+ *
+ * # Returns
+ * The turned `Pcb` as JSON.
+ */
+export function ecadFlipBoardY(pcb_json: string, about: number): string;
+
+/**
+ * Check the built-in footprints on a board stored with `y` ("up" or
+ * "down") against the real parts
+ * (`vcad_ecad_symbols::footprint_check::footprint_faults`).
+ *
+ * # Returns
+ * JSON array of `{ ref, footprint, message, blocks }`; empty when all fit.
+ */
+export function ecadFootprintFaults(pcb_json: string, y: string): string;
+
+/**
  * Resolve a KiCad-style footprint name to a parametric footprint
  * template (SOIC, DIP, QFP, SOT-23/223, pin headers, chip sizes).
  *
@@ -2222,6 +2244,22 @@ export function ecadPartsManifest(): string;
  * metalness, roughness }`) as JsValue.
  */
 export function ecadPcbPreviewMeshes(pcb_json: string): any;
+
+/**
+ * Move a placed part: position, rotation and side
+ * (`vcad_ecad_symbols::side::place_part`). A part that changes sides is
+ * mirrored and changes layers as in KiCad.
+ *
+ * # Arguments
+ * * `pcb_json` - JSON-serialized `Pcb` struct
+ * * `reference` - Reference designator of the part
+ * * `move_json` - `{ position?: {x, y}, rotation?, front? }`
+ *
+ * # Returns
+ * `{ footprint, keepouts, change }`, `change` being `none`, `flipped` or
+ * `repaired`.
+ */
+export function ecadPlacePart(pcb_json: string, reference: string, move_json: string): any;
 
 /**
  * Resolve a footprint id to a land pattern *plus* resolution status.
@@ -3107,6 +3145,17 @@ export function op_sweep_helix(profile_json: string, radius: number, pitch: numb
 export function op_sweep_line(profile_json: string, start: Float64Array | number[], end: Float64Array | number[], twist_angle?: number | null, scale_start?: number | null, scale_end?: number | null, orientation?: number | null): Solid;
 
 /**
+ * Why the surface of a part isn't closed, or nothing if it is: the number of
+ * open edges and the place of the longest one.
+ */
+export function openMeshPart(name: string, positions: Float32Array | number[], indices: Uint32Array | number[]): string | undefined;
+
+/**
+ * The same for each open shell of a STEP file.
+ */
+export function openStepParts(step: Uint8Array | number[]): string[];
+
+/**
  * Optimize named document parameters: minimize a weighted sum of QoIs
  * subject to parameter-expression and QoI constraints
  * ([`vcad_eval::optimize::optimize_document`]). Returns the
@@ -3177,6 +3226,17 @@ export function parseEagleBrd(content: string): any;
  * JSON-serialized `Pcb` struct as JsValue, or error.
  */
 export function parseKicadPcb(content: string): any;
+
+/**
+ * Parse a KiCad `.kicad_pcb` file, with what the import couldn't keep.
+ *
+ * # Arguments
+ * * `content` - The `.kicad_pcb` file content as a string
+ *
+ * # Returns
+ * `{ pcb, warnings }` as JsValue, or error. `parseKicadPcb` drops the warnings.
+ */
+export function parseKicadPcbWithWarnings(content: string): any;
 
 /**
  * Parse VCode text format into a vcad IR Document (JSON).
@@ -3975,6 +4035,8 @@ export interface InitOutput {
     readonly ecadFabPrep: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly ecadFillZones: (a: number, b: number) => [number, number, number];
     readonly ecadFindAlternatives: (a: number, b: number) => [number, number, number];
+    readonly ecadFlipBoardY: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly ecadFootprintFaults: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly ecadFootprintForName: (a: number, b: number, c: number) => [number, number, number];
     readonly ecadGenerateNetlist: (a: number, b: number) => [number, number, number];
     readonly ecadGetSymbol: (a: number, b: number) => [number, number, number];
@@ -3985,6 +4047,7 @@ export interface InitOutput {
     readonly ecadNetForWire: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly ecadPartsManifest: () => [number, number];
     readonly ecadPcbPreviewMeshes: (a: number, b: number) => [number, number, number];
+    readonly ecadPlacePart: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly ecadResolveFootprint: (a: number, b: number, c: number) => [number, number, number];
     readonly ecadResolvePart: (a: number, b: number) => [number, number, number];
     readonly ecadResolvePartDef: (a: number, b: number, c: number, d: number) => [number, number, number];
@@ -4089,12 +4152,15 @@ export interface InitOutput {
     readonly op_shell: (a: number, b: number) => [number, number, number];
     readonly op_sweep_helix: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number) => [number, number, number];
     readonly op_sweep_line: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number];
+    readonly openMeshPart: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly openStepParts: (a: number, b: number) => [number, number, number, number];
     readonly optimizeDocument: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly parseAltiumAsciiPcb: (a: number, b: number) => [number, number, number];
     readonly parseAltiumPcbDoc: (a: number, b: number) => [number, number, number];
     readonly parseAltiumPcbLib: (a: number, b: number) => [number, number, number];
     readonly parseEagleBrd: (a: number, b: number) => [number, number, number];
     readonly parseKicadPcb: (a: number, b: number) => [number, number, number];
+    readonly parseKicadPcbWithWarnings: (a: number, b: number) => [number, number, number];
     readonly parseVCode: (a: number, b: number) => [number, number, number, number];
     readonly parseVcadFile: (a: number, b: number) => [number, number, number];
     readonly partInfo: (a: number, b: number, c: number, d: number) => [number, number, number, number];
@@ -4223,7 +4289,7 @@ export interface InitOutput {
     readonly solid_revolve: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly solid_rotate: (a: number, b: number, c: number, d: number) => number;
     readonly solid_runDfm: (a: number, b: number, c: number, d: number, e: number, f: bigint) => [number, number, number, number];
-    readonly solid_scale: (a: number, b: number, c: number, d: number) => number;
+    readonly solid_scale: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly solid_sectionView: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
     readonly solid_shell: (a: number, b: number) => [number, number, number];
     readonly solid_shellOpen: (a: number, b: number, c: number, d: number) => [number, number, number];
@@ -4341,12 +4407,12 @@ export interface InitOutput {
     readonly wasmsketchsession_undo: (a: number) => number;
     readonly writeEmbroideryDst: (a: number, b: number) => [number, number, number, number];
     readonly writeEmbroideryPes: (a: number, b: number) => [number, number, number, number];
-    readonly wasm_bindgen_5250fd6ed7aeca90___convert__closures_____invoke___js_sys_8474032e6bed6b4a___Function_fn_wasm_bindgen_5250fd6ed7aeca90___JsValue_____wasm_bindgen_5250fd6ed7aeca90___sys__Undefined___js_sys_8474032e6bed6b4a___Function_fn_wasm_bindgen_5250fd6ed7aeca90___JsValue_____wasm_bindgen_5250fd6ed7aeca90___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_5250fd6ed7aeca90___convert__closures_____invoke___wasm_bindgen_5250fd6ed7aeca90___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_5250fd6ed7aeca90___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_5250fd6ed7aeca90___convert__closures_____invoke___wasm_bindgen_5250fd6ed7aeca90___sys__JsNullable_wgpu_f99ec01f53f60a67___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_5250fd6ed7aeca90___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_5250fd6ed7aeca90___convert__closures_____invoke___wasm_bindgen_5250fd6ed7aeca90___sys__JsNullable_wgpu_f99ec01f53f60a67___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_5250fd6ed7aeca90___JsError___true__481: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_5250fd6ed7aeca90___convert__closures_____invoke___wasm_bindgen_5250fd6ed7aeca90___sys__JsNullable_wgpu_f99ec01f53f60a67___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_6a51abefd5362b2___result__Result_____wasm_bindgen_5250fd6ed7aeca90___JsError___true__482: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_5250fd6ed7aeca90___convert__closures_____invoke___wgpu_f99ec01f53f60a67___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_442925d4a2b2f3bb___convert__closures_____invoke___js_sys_29462d84b69cfb10___Function_fn_wasm_bindgen_442925d4a2b2f3bb___JsValue_____wasm_bindgen_442925d4a2b2f3bb___sys__Undefined___js_sys_29462d84b69cfb10___Function_fn_wasm_bindgen_442925d4a2b2f3bb___JsValue_____wasm_bindgen_442925d4a2b2f3bb___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_442925d4a2b2f3bb___convert__closures_____invoke___wasm_bindgen_442925d4a2b2f3bb___JsValue__core_37adf5fa73ae8b92___result__Result_____wasm_bindgen_442925d4a2b2f3bb___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_442925d4a2b2f3bb___convert__closures_____invoke___wasm_bindgen_442925d4a2b2f3bb___sys__JsNullable_wgpu_1202a042ffe0217c___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_37adf5fa73ae8b92___result__Result_____wasm_bindgen_442925d4a2b2f3bb___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_442925d4a2b2f3bb___convert__closures_____invoke___wasm_bindgen_442925d4a2b2f3bb___sys__JsNullable_wgpu_1202a042ffe0217c___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_37adf5fa73ae8b92___result__Result_____wasm_bindgen_442925d4a2b2f3bb___JsError___true__487: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_442925d4a2b2f3bb___convert__closures_____invoke___wasm_bindgen_442925d4a2b2f3bb___sys__JsNullable_wgpu_1202a042ffe0217c___backend__webgpu__webgpu_sys__gen_GpuError__GpuError___core_37adf5fa73ae8b92___result__Result_____wasm_bindgen_442925d4a2b2f3bb___JsError___true__488: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_442925d4a2b2f3bb___convert__closures_____invoke___wgpu_1202a042ffe0217c___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true_: (a: number, b: number, c: any) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
