@@ -5699,6 +5699,17 @@ pub fn split_conical_face(
                     sub_faces: vec![face_id],
                 })
         }
+        // Part of the way round (two rulings cut it before): the splitter
+        // below knows only walls that go all the way.
+        IntersectionCurve::Circle(circle)
+            if crate::cyl_band::parse_band(brep, face_id)
+                .is_some_and(|(_, band)| !band.full_wrap) =>
+        {
+            crate::cyl_band::split_wavy_band_by_circle(brep, face_id, circle, false, segments)
+                .unwrap_or(SplitResult {
+                    sub_faces: vec![face_id],
+                })
+        }
         IntersectionCurve::Circle(circle) => {
             split_conical_face_by_circle(brep, face_id, circle, segments)
         }
