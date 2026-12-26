@@ -164,3 +164,35 @@ fn bodies_that_do_not_meet_stay_as_they_are() {
         );
     }
 }
+
+/// The outlines meet at so flat an angle that the straight steps along the
+/// curve cut its corners by more than the round faces are off. That is no
+/// piece left in: the join was right, and has to stay exact.
+#[test]
+fn two_cylinders_that_barely_overlap_stay_exact() {
+    let (r, s) = (28.9, 29.5);
+    let lying = Solid::cylinder(r, 26.25, 96).rotate(0.0, 90.0, 0.0);
+    let across = Solid::cylinder(s, 35.75, 96).rotate(-90.0, 0.0, 0.0);
+    // 0.4 mm deep, over a patch some 10 mm wide.
+    let lying = lying.translate(-26.25, 0.0, -58.0);
+    let across = across.translate(0.0, -10.0, 0.0);
+    let mut shared = 0.0;
+    const N: usize = 1000;
+    for i in 0..N {
+        let y = -10.0 + 20.0 * (i as f64 + 0.5) / N as f64;
+        for j in 0..N {
+            let x = -10.0 * (j as f64 + 0.5) / N as f64;
+            let top = -58.0 + (r * r - y * y).sqrt();
+            shared += (top + (s * s - x * x).sqrt()).max(0.0);
+        }
+    }
+    shared *= 200.0 / (N * N) as f64;
+    let whole = std::f64::consts::PI * (r * r * 26.25 + s * s * 35.75);
+    for (name, joined) in [
+        ("lying first", lying.union(&across)),
+        ("across first", across.union(&lying)),
+    ] {
+        assert_eq!(joined.degradations(), &[], "{name}");
+        check(name, &joined, whole - shared, 1e-3);
+    }
+}
