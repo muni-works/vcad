@@ -328,8 +328,10 @@ pub(crate) fn loop_beside_tip(
 
 /// Where a cone runs through a round wall that has its tip inside: a
 /// countersink beside the crown of a shaft, say. Every line down the cone
-/// passes the wall once, so the section is a height for each angle. With the
-/// tip outside, a wall steeper than the cone is taken the other way around:
+/// passes the wall once, so the section is a height for each angle. The same
+/// goes for a tip outside that points away from the wall while the cone ends
+/// inside it: a countersink cut from within a bore. With the tip outside
+/// otherwise, a wall steeper than the cone is taken the other way around:
 /// every line down the wall passes the cone once, as for a hole that drops
 /// through the slanted rim of a recess. The section leaves the cone through
 /// its rims where the wall is beyond them, and comes in two stretches where it
@@ -352,16 +354,43 @@ fn through_round_wall(
     let off = |v: Vec3| v - along * v.dot(along);
     let tip = off(cone.apex - wall.center);
     let inside = wall.radius.powi(2) - tip.norm_squared();
-    let from_tip = inside >= SAME * wall.radius;
+    let own = faces_on(solid, cone);
+    let height = |p: &Point3| (*p - cone.apex).dot(axis);
+    let (lo, hi) = own
+        .iter()
+        .flatten()
+        .map(|(p, _)| height(p))
+        .fold((f64::MAX, f64::MIN), |(l, h), z| (l.min(z), h.max(z)));
+    if hi <= lo || lo < -SAME {
+        return None;
+    }
+    let top = hi + 0.05 * (hi - lo);
+    let ruling = |t: f64| axis + tan * (t.cos() * x + t.sin() * y);
+    // From a tip outside, a line that comes in on the cone's own side and has
+    // not left again. Where the section runs over a rim, the cone's end cuts
+    // the wall too, and the pieces don't fit together.
+    let comes_in = inside < 0.0
+        && (0..STEPS).all(|step| {
+            let d = off(ruling(step as f64 * 2.0 * PI / STEPS as f64));
+            let (k, half) = (d.norm_squared(), tip.dot(d));
+            let disc = half * half + k * inside;
+            half < 0.0
+                && disc > 1e-6 * half * half
+                && disc.sqrt() - half > k * top
+                && (lo + GRAZE..hi - GRAZE).contains(&(-inside / (disc.sqrt() - half)))
+        });
+    let from_tip = comes_in || inside >= SAME * wall.radius;
     let slope = along.dot(axis);
     if !from_tip && !runs_beside_tip(cone, wall) {
         return None;
     }
-    let ruling = |t: f64| axis + tan * (t.cos() * x + t.sin() * y);
     let reach = |t: f64| {
         let d = off(ruling(t));
         let (k, half) = (d.norm_squared(), tip.dot(d));
         let root = (half * half + k * inside).sqrt();
+        if comes_in {
+            return -inside / (root - half);
+        }
         // Written so that a line along the wall gives infinity, not 0/0.
         if half > 0.0 {
             inside / (root + half)
@@ -369,7 +398,6 @@ fn through_round_wall(
             (root - half) / k
         }
     };
-    let height = |p: &Point3| (*p - cone.apex).dot(axis);
     let (wall_x, wall_y) = (
         wall.ref_dir.into_inner(),
         along.cross(wall.ref_dir.as_ref()),
@@ -388,16 +416,6 @@ fn through_round_wall(
         foot + (-b - root * slope.signum()) / a * along
     };
     let reach = |t: f64| if from_tip { reach(t) } else { height(&at(t)) };
-    let own = faces_on(solid, cone);
-    let (lo, hi) = own
-        .iter()
-        .flatten()
-        .map(|(p, _)| height(p))
-        .fold((f64::MAX, f64::MIN), |(l, h), z| (l.min(z), h.max(z)));
-    if hi <= lo || lo < -SAME {
-        return None;
-    }
-    let top = hi + 0.05 * (hi - lo);
     let bottom = if from_tip {
         f64::MIN
     } else {

@@ -458,8 +458,10 @@ pub(crate) fn operands_left_uncut(
         result.indices.len() == indices && (volume - other).abs() <= 1e-9 * other.abs()
     };
     // Generous: the result can be meshed much finer than the operands were.
+    // Next to a large round body that alone outweighs a small one.
     let slack = 0.05 * vol_a.abs().min(vol_b.abs());
-    let near = |other: f64| (volume - other).abs() <= slack;
+    let sag = 1.0 - (std::f64::consts::PI / f64::from(segments.max(3))).cos();
+    let near = |other: f64| (volume - other).abs() <= slack.max(2.0 * sag * other.abs());
     let skin = mesh_skin(box_a, box_b, segments);
     let runs = |mesh, other, inside| surface_runs(mesh, other, skin, inside, Some(0.99 * skin));
     // The result has triangles of its own along the round faces of both.
@@ -505,7 +507,14 @@ pub(crate) fn operands_left_uncut(
             (near(vol_a) && strays(result, mesh_b, false))
                 || (near(vol_b) && strays(result, mesh_a, false))
         }
-        BooleanOp::Difference => false,
+        // The tool's surface may run along what is left, but not through it.
+        BooleanOp::Difference => {
+            near(vol_a) && strays(mesh_b, result, true) && {
+                let corner = 0.4 * overlap_depth(mesh_b, mesh_a);
+                let least = Some(corner.max(0.99 * wide));
+                surface_runs(mesh_b, result, wide, true, least)
+            }
+        }
     }
 }
 
@@ -901,6 +910,30 @@ mod tests {
         let mesh_a = tessellate_brep(&a, SEGMENTS);
         let mesh_b = tessellate_brep(&b, SEGMENTS);
         assert!(!difference_removed_nothing(&mesh_a, &mesh_a, &mesh_b));
+    }
+
+    /// A round bar with a small tool let into its wall: handed back whole it
+    /// is wrong, cut it is right, and a tool that only touches takes nothing.
+    #[test]
+    fn a_cut_handed_back_whole_is_told_from_a_right_one() {
+        let bar = make_cylinder(20.0, 40.0, SEGMENTS);
+        let whole = tessellate_brep(&bar, SEGMENTS);
+        let uncut = |result: &TriangleMesh, tool: &TriangleMesh| {
+            operands_left_uncut(result, &whole, tool, BooleanOp::Difference, SEGMENTS)
+        };
+        for depth in [0.6, 1.5, 3.0] {
+            let tool = translated(make_cube(8.0, 4.0, 4.0), 20.0 - depth, -2.0, 18.0);
+            let cutter = tessellate_brep(&tool, SEGMENTS);
+            assert!(uncut(&whole, &cutter), "{depth} deep, left whole");
+            let right = crate::boolean_op(&bar, &tool, BooleanOp::Difference, SEGMENTS)
+                .expect("difference should succeed")
+                .to_mesh(SEGMENTS);
+            assert!(!uncut(&right, &cutter), "{depth} deep, cut");
+        }
+        let beside = translated(make_cube(8.0, 4.0, 4.0), 20.0, -2.0, 18.0);
+        assert!(!uncut(&whole, &tessellate_brep(&beside, SEGMENTS)));
+        let under = translated(make_cube(4.0, 4.0, 4.0), 0.0, 0.0, -4.0);
+        assert!(!uncut(&whole, &tessellate_brep(&under, SEGMENTS)));
     }
 
     /// A thin-walled tube cut correctly must not be condemned. A 12³
