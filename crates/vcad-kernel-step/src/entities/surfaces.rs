@@ -159,7 +159,7 @@ pub fn parse_conical_surface(file: &StepFile, id: u64) -> Result<ConeSurface, St
         "CONICAL_SURFACE" => {
             let placement_id = entity.entity_ref(1)?;
             let radius = entity.real(2)?;
-            let semi_angle = entity.real(3)?; // In radians
+            let semi_angle = entity.real(3)?; // Radians, see `units::parse`
 
             let placement = parse_any_axis_placement(file, placement_id)?;
 

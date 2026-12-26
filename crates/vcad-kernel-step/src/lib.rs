@@ -53,6 +53,7 @@ mod pmi;
 mod reader;
 mod reconstruct;
 mod style;
+mod units;
 mod writer;
 
 pub use assembly::{

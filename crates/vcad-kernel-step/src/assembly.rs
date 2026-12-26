@@ -10,7 +10,7 @@ use vcad_kernel_math::hash::{HashMap, HashSet};
 use crate::entities::{parse_any_axis_placement, EntityArgs};
 use crate::error::StepError;
 use crate::reader::read_solid_from_file;
-use stepperoni::{Parser, StepFile, StepValue};
+use stepperoni::{StepFile, StepValue};
 use vcad_kernel_math::Vec3;
 use vcad_kernel_primitives::BRepSolid;
 
@@ -218,7 +218,7 @@ pub fn read_step_assembly(path: impl AsRef<Path>) -> Result<StepAssembly, StepEr
 /// Falls back to flat part-per-solid mode for files without `PRODUCT_DEFINITION`
 /// hierarchy.
 pub fn read_step_assembly_from_buffer(data: &[u8]) -> Result<StepAssembly, StepError> {
-    let step_file = Parser::parse(data)?;
+    let step_file = crate::units::parse(data)?;
     let reader = AssemblyReader::new(&step_file);
     reader.read()
 }
@@ -278,7 +278,7 @@ pub fn solid_occurrences(file: &StepFile) -> Result<Vec<SolidOccurrence>, StepEr
         geometry: false,
     };
     let (asm, part_solids) = reader.read_structure()?;
-    let scale = crate::reader::length_unit_mm(file);
+    let scale = crate::units::length_unit_mm(file);
     let part_idx: HashMap<&str, usize> = asm
         .parts
         .iter()
@@ -802,6 +802,7 @@ impl<'a> AssemblyReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stepperoni::Parser;
 
     /// Minimal STEP assembly: two boxes, one as parent, one as child
     /// placed 20 mm along X.
