@@ -432,3 +432,13 @@ fn a_hole_over_the_end_of_a_piece_of_chamfer() {
     assert!(taken > 55.0, "{taken} mm³ taken");
     exact(&format!("[difference {hole} {joined}]"), whole - taken, 5.0);
 }
+
+/// A bar half in the slope of a cone, cut out of it and joined to it. The
+/// volumes are what two circles share, summed over the height.
+#[test]
+fn a_bar_in_the_slope_of_a_cone() {
+    let bar = "[translate 7 0 -5 [cylinder 5 30]]";
+    let cone = "[cone 9 3 20]";
+    exact(&format!("[difference {bar} {cone}]"), 1947.93, 2.0);
+    exact(&format!("[union {bar} {cone}]"), 4304.13, 3.0);
+}
