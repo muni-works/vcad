@@ -58,7 +58,7 @@ struct LoadProgress: Equatable {
         case evaluating(done: Int, total: Int)
         /// Stopped; the card stays up with the message.
         case failed(message: String, details: String?)
-        /// Opened, but with something worth saying (STEP faces skipped).
+        /// Opened, but with something worth saying (parts of a STEP file left out).
         case warning(message: String, details: String?)
     }
 
@@ -172,7 +172,11 @@ struct LoadProgress: Equatable {
 
     /// The import report's summary (nil when clean) as a warning phase.
     static func importWarning(skippedFaces: Int, report: String?) -> Phase? {
-        guard skippedFaces > 0 else { return nil }
+        guard skippedFaces > 0 else {
+            return report.map {
+                Phase.warning(message: "Opened, but parts of the file were left out", details: $0)
+            }
+        }
         let noun = skippedFaces == 1 ? "face" : "faces"
         return .warning(message: "Opened with \(skippedFaces) \(noun) skipped — the model has holes",
                         details: report)

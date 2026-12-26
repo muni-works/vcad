@@ -232,13 +232,13 @@ function readStepInput(input: ImportStepInput): {
 }
 
 /** Default document materials shared by both import routes. */
-/** Flatten a skipped-face report into the shape the tool result reports. */
-function skippedFaceSummary(
+/** Everything the reader left out of the file, in the shape the tool result reports. */
+function leftOutSummary(
   report: RegisterStepSourceResult["report"],
   warnings: string | null,
 ): Record<string, unknown> {
   const skipped = report.reduce((sum, s) => sum + s.skipped_faces.length, 0);
-  if (skipped === 0) return {};
+  if (skipped === 0) return warnings ? { warning: warnings } : {};
   return {
     warning:
       `${skipped} face(s) skipped (unsupported surface types) — the imported geometry ` +
@@ -293,7 +293,7 @@ export function importStep(
       note:
         "Imported as triangle meshes: no analytic faces, and these parts cannot be " +
         "exported to STEP. Drop `as_mesh` for a B-rep import.",
-      ...skippedFaceSummary(imported.report, imported.summary),
+      ...leftOutSummary(imported.report, imported.summary),
     };
   } else {
     const label = basename(sourceLabel).replace(/[^\w.-]/g, "_") || "import.step";
@@ -349,7 +349,7 @@ export function importStep(
               "`, which only resolves until the server restarts. Export the part " +
               "(export_cad) if you need it to outlive the session.",
           }),
-      ...skippedFaceSummary(registered.report, registered.summary),
+      ...leftOutSummary(registered.report, registered.summary),
     };
   }
 

@@ -111,8 +111,12 @@ final class LoadProgressTests: XCTestCase {
                        .failed(message: "Import failed", details: nil))
     }
 
-    func testImportWarningOnlyWhenFacesSkipped() {
+    func testImportWarningOnlyWhenSomethingWasLeftOut() {
         XCTAssertNil(LoadProgress.importWarning(skippedFaces: 0, report: nil))
+        // Closed hollows left out: no face is missing, but the volume is wrong.
+        XCTAssertEqual(LoadProgress.importWarning(skippedFaces: 0, report: "solid #1: hollow"),
+                       .warning(message: "Opened, but parts of the file were left out",
+                                details: "solid #1: hollow"))
         guard case let .warning(msg, details) = LoadProgress.importWarning(skippedFaces: 3, report: "solid #1: …")
         else { return XCTFail() }
         XCTAssertTrue(msg.contains("3 faces"))

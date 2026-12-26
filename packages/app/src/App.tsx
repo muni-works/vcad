@@ -401,6 +401,12 @@ export function App() {
             `STEP import skipped ${skipped} face${skipped !== 1 ? "s" : ""} with unsupported surfaces — the geometry has holes there (see console)`,
             "warning",
           );
+        } else if (importWarnings) {
+          logger.warn("step", importWarnings);
+          useNotificationStore.getState().addToast(
+            "Parts of the STEP file were left out (see console)",
+            "warning",
+          );
         }
 
         if (rawMeshes.length === 0) {

@@ -194,6 +194,9 @@ pub struct SolidImportReport {
     /// Flat faces whose outlines cross, also with their arcs cut as finely as
     /// the reader goes. They can't be meshed, so the solid is open there.
     pub crossed_faces: usize,
+    /// Closed hollows inside the solid (`BREP_WITH_VOIDS`) that were left
+    /// out: the imported solid is filled there, so its volume is too large.
+    pub hollows_left_out: usize,
 }
 
 impl SolidImportReport {
@@ -236,6 +239,12 @@ impl StepImportReport {
                 lines.push(format!(
                     "solid #{}: the outlines of {} flat face(s) cross each other, the imported surface is open there",
                     s.solid_id, s.crossed_faces
+                ));
+            }
+            if s.hollows_left_out > 0 {
+                lines.push(format!(
+                    "solid #{}: {} closed hollow(s) inside it were left out, the imported solid is filled there: its volume and weight are too large",
+                    s.solid_id, s.hollows_left_out
                 ));
             }
             if s.skipped_faces.is_empty() {
@@ -875,8 +884,9 @@ impl<'a> StepReader<'a> {
         if !step_solid.void_shell_ids.is_empty() {
             // Only the outer shell is imported: internal cavities are not
             // visible, but the imported solid is filled where they were.
+            solid_report.hollows_left_out = step_solid.void_shell_ids.len();
             solid_report.notes.push(format!(
-                "BREP_WITH_VOIDS: {} internal void shell(s) not imported; volume excludes the cavities",
+                "BREP_WITH_VOIDS: {} internal void shell(s) not imported; the solid is filled there",
                 step_solid.void_shell_ids.len()
             ));
         }
@@ -1861,6 +1871,13 @@ END-ISO-10303-21;
                 .any(|n| n.contains("BREP_WITH_VOIDS: 1 internal void")),
             "{notes:?}"
         );
+        // The importers show the summary, not the notes.
+        assert_eq!(result.report.solids[0].hollows_left_out, 1);
+        let summary = result.report.summary().expect("a warning");
+        assert!(summary.contains("1 closed hollow"), "{summary}");
+        assert!(summary.contains("volume and weight"), "{summary}");
+        let solid = read_step_from_buffer_with_report(BOX_STEP.as_bytes()).unwrap();
+        assert_eq!(solid.report.summary(), None);
     }
 
     #[test]

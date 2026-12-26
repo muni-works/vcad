@@ -98,6 +98,24 @@ describe("import_step", () => {
     ).toThrow();
   });
 
+  it("warns when closed hollows inside a body are left out", () => {
+    // The same body with a second shell inside it, the way other CAD
+    // programs write a hollow solid. The shell's shape doesn't matter here.
+    const step = readFileSync(stepPath, "utf8").replace(
+      /= *MANIFOLD_SOLID_BREP\( *('[^']*') *, *(#\d+) *\) *;/,
+      "= BREP_WITH_VOIDS($1, $2, (#999999));\n#999999 = ORIENTED_CLOSED_SHELL('', *, $2, .F.);",
+    );
+    expect(step).toContain("BREP_WITH_VOIDS");
+    writeFileSync(join(dir, "hollow.step"), step);
+
+    for (const as_mesh of [false, true]) {
+      const { summary } = runImport({ filename: "hollow.step", as_mesh });
+      expect(summary.warning).toMatch(/1 closed hollow.*volume and weight are too large/);
+      expect(summary.skipped_faces).toBeUndefined();
+      expect(runImport({ filename: "annulus.step", as_mesh }).summary.warning).toBeUndefined();
+    }
+  });
+
   it("makes an inline (base64) import portable via a sidecar file", () => {
     const bytes = readFileSync(stepPath);
     const { document, summary } = runImport({
