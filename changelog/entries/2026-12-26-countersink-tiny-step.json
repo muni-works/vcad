@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-26-countersink-tiny-step",
+  "version": "0.11.0",
+  "date": "2026-12-26",
+  "category": "fix",
+  "title": "Countersinks across a tiny step stay exact",
+  "summary": "A countersink across a step of a few thousandths or hundredths came out open or as triangles. It now stays exact and closed.",
+  "features": ["boolean", "tessellation", "step"],
+  "mcpTools": []
+}
