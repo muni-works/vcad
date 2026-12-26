@@ -591,7 +591,7 @@ fn recut_beside_holes(
     if forced == "mesh" || triangles > MOST_TRIANGLES {
         return unsettled();
     }
-    let Ok(referee) = closed_mesh_fallback(&mesh_a, &mesh_b, op, quadrics, segments) else {
+    let Ok(referee) = closed_mesh_fallback(&mesh_a, &mesh_b, op, quadrics, segments, false) else {
         return unsettled();
     };
     let referee_mesh = referee.to_mesh(segments);
@@ -806,7 +806,8 @@ fn boolean_op_reported_untimed(
         || inverted
         || wide_cracks
         || op == BooleanOp::Difference
-        || op == BooleanOp::Union)
+        || op == BooleanOp::Union
+        || op == BooleanOp::Intersection)
         .then(|| {
             let mut a = tessellate_brep(solid_a, segments);
             let mut b = tessellate_brep(solid_b, segments);
@@ -847,6 +848,20 @@ fn boolean_op_reported_untimed(
         if let Some((mesh_a, mesh_b)) = &operands {
             if crate::validate::union_volume_out_of_bounds(&result_mesh, mesh_a, mesh_b) {
                 broken_reason = Some(DegradeReason::VolumeDisagreement);
+            }
+        }
+    }
+    // Nor is one of operands that were left as they were although they meet.
+    let mut uncut = false;
+    if broken_reason.is_none() {
+        if let Some((mesh_a, mesh_b)) = &operands {
+            if crate::validate::operands_left_uncut(&result_mesh, mesh_a, mesh_b, op, segments) {
+                uncut = true;
+                broken_reason = Some(if sphere_unrepresentable {
+                    DegradeReason::SphereArrangement
+                } else {
+                    DegradeReason::VolumeDisagreement
+                });
             }
         }
     }
@@ -924,7 +939,7 @@ fn boolean_op_reported_untimed(
         if exact_only {
             return Err(BooleanError::NotExact);
         }
-        let alt = closed_mesh_fallback(mesh_a, mesh_b, op, &quadrics, segments);
+        let alt = closed_mesh_fallback(mesh_a, mesh_b, op, &quadrics, segments, uncut);
         // Callers make the uncut target of an error. Where that is proven to
         // miss the cut, whether the mesh cut failed or lost it as well, say so
         // with an error of its own. `VCAD_FORCE_LOST_CUT` is the test hook:
@@ -1126,7 +1141,7 @@ fn boolean_op_reported_untimed(
     let alt = if open_bars {
         mesh_fallback(mesh_a, mesh_b, op, &quadrics, false)
     } else {
-        closed_mesh_fallback(mesh_a, mesh_b, op, &quadrics, segments)
+        closed_mesh_fallback(mesh_a, mesh_b, op, &quadrics, segments, false)
     };
     let Ok(alt) = alt else {
         return Ok(keep(result));
@@ -1412,12 +1427,17 @@ fn difference_left_tool_material(
 /// not. The same where the refined one closes, but with edges that have more
 /// than two faces: the next cut of a chain can't take such an operand as it is
 /// and shatters it. Without a better one the refined result stands.
+///
+/// `conforming_first` takes the conforming one wherever it closes. It moves no
+/// vertex, while the refined one puts vertices back onto the round surfaces and
+/// can dent a flat face that runs almost along a ball there.
 fn closed_mesh_fallback(
     mesh_a: &TriangleMesh,
     mesh_b: &TriangleMesh,
     op: BooleanOp,
     quadrics: &QuadricCtx,
     segments: u32,
+    conforming_first: bool,
 ) -> Result<BooleanResult, BooleanError> {
     // How many edges have more than two faces, for a closed result.
     let closed = |r: &Result<BooleanResult, BooleanError>| {
@@ -1426,12 +1446,19 @@ fn closed_mesh_fallback(
         (!mesh.indices.is_empty() && mesh.boundary_edges().is_empty() && report.open_edges == 0)
             .then_some(report.overused_edges)
     };
+    let plain = || mesh_fallback(mesh_a, mesh_b, op, quadrics, false);
+    if conforming_first {
+        let conforming = plain();
+        if closed(&conforming) == Some(0) {
+            return conforming;
+        }
+    }
     let refined = mesh_fallback(mesh_a, mesh_b, op, quadrics, true);
     let refined_overused = closed(&refined);
     if refined_overused == Some(0) {
         return refined;
     }
-    let conforming = mesh_fallback(mesh_a, mesh_b, op, quadrics, false);
+    let conforming = plain();
     match closed(&conforming) {
         Some(0) => conforming,
         Some(_) if refined_overused.is_none() => conforming,

@@ -404,23 +404,20 @@ fn wire_feature_layer_is_orientation_agnostic_but_rejects_trimmed_rings() {
     assert_close(*wire_radius_mm, 1.0, "r");
     // …but two crossing rings welded into one part are not two separate
     // complete rings — refuse rather than measure them as whole. (The kernel
-    // may hand back both whole tori untrimmed, so this is the geometric
-    // clearance check, not the adjacency one.)
+    // joins them as triangles, so what's left isn't toroidal any more.)
     let err = wire_features("crossed", &brep_of(&d, "crossed"), &tol).unwrap_err();
     assert!(
         matches!(err, SimExtractError::NotRepresentable { .. }),
         "{err}"
     );
     assert_eq!(part_of(&err), Some("crossed"));
-    assert!(err.to_string().contains("intersect"), "{err}");
+    assert!(err.to_string().contains("only toroidal"), "{err}");
 }
 
 #[test]
 fn colliding_rings_across_parts_are_rejected() {
-    // Same plane, centrelines 1.5 mm apart, 1 mm wires: 0.5 mm overlap. (In
-    // separate parts: a loon union of these two tori currently evaluates to
-    // the outer torus alone — a kernel boolean bug the extractor can't see
-    // past — so the in-part case is covered by the crossing-ring test.)
+    // Same plane, centrelines 1.5 mm apart, 1 mm wires: 0.5 mm overlap. (The
+    // same two in one part are covered by the crossing-ring test.)
     let d = doc("[root-named [torus 30.0 1.0] \"w\" \"inner\"]\n\
          [root-named [torus 31.5 1.0] \"w\" \"outer\"]\n");
     let err = extract_device_spec(&d, &device_sel(&["inner", "outer"])).unwrap_err();

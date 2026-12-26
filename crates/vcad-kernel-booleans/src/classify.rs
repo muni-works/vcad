@@ -1805,7 +1805,7 @@ fn dist_to_mesh(p: &Point3, mesh: &TriangleMesh) -> f64 {
 }
 
 /// Unsigned distance from point `p` to triangle `abc`.
-fn point_triangle_dist(p: &Point3, a: &Point3, b: &Point3, c: &Point3) -> f64 {
+pub(crate) fn point_triangle_dist(p: &Point3, a: &Point3, b: &Point3, c: &Point3) -> f64 {
     // Project onto the triangle plane and clamp to the triangle via
     // barycentric regions (Ericson, Real-Time Collision Detection).
     let ab = *b - *a;

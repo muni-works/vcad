@@ -411,15 +411,91 @@ pub(crate) fn difference_lost_the_cut(
     else {
         return false;
     };
-    let reach = |lo: [f64; 3], hi: [f64; 3]| {
+    let skin = mesh_skin((min_a, max_a), (min_b, max_b), segments);
+    if empty {
+        return surface_runs(mesh_a, mesh_b, skin, false, false);
+    }
+    surface_runs(mesh_b, mesh_a, skin, true, false)
+        || surface_runs(mesh_a, mesh_b, skin, true, false)
+}
+
+/// How far two meshes may lie from the true shapes together: stretches of one
+/// that are nearer to the other don't count.
+fn mesh_skin(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3]), segments: u32) -> f64 {
+    let reach = |(lo, hi): ([f64; 3], [f64; 3])| {
         (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt() * 0.5
     };
     let sag = 1.0 - (std::f64::consts::PI / f64::from(segments.max(3))).cos();
-    let skin = (1.5 * sag * reach(min_a, max_a).min(reach(min_b, max_b))).max(1e-3);
-    if empty {
-        return surface_runs(mesh_a, mesh_b, skin, false);
+    (1.5 * sag * reach(a).min(reach(b))).max(1e-3)
+}
+
+/// Did a Union return both operands side by side or only one of them, or an
+/// Intersection one of them whole or nothing, although their surfaces prove
+/// that wrong?
+///
+/// That is what a boolean falls back to when it finds no crossing or can't
+/// split a surface, or when it splits one and keeps the wrong pieces. It is
+/// right when the operands don't meet. If they do, the result is closed all the
+/// same, and its volume can be off by less than a rough estimate notices: a
+/// thin bar on a ball counts what it shares with the ball twice. So the volume
+/// only says where to look, and the surfaces decide, as in
+/// [`difference_lost_the_cut`].
+pub(crate) fn operands_left_uncut(
+    result: &TriangleMesh,
+    mesh_a: &TriangleMesh,
+    mesh_b: &TriangleMesh,
+    op: BooleanOp,
+    segments: u32,
+) -> bool {
+    let (Some(box_a), Some(box_b)) = (mesh_aabb(mesh_a), mesh_aabb(mesh_b)) else {
+        return false;
+    };
+    let volume = mesh_signed_volume(result);
+    let (vol_a, vol_b) = (mesh_signed_volume(mesh_a), mesh_signed_volume(mesh_b));
+    let (count_a, count_b) = (mesh_a.indices.len(), mesh_b.indices.len());
+    // The very same triangles, or a volume that could be theirs.
+    let same = |indices: usize, other: f64| {
+        result.indices.len() == indices && (volume - other).abs() <= 1e-9 * other.abs()
+    };
+    // Generous: the result can be meshed much finer than the operands were.
+    let slack = 0.05 * vol_a.abs().min(vol_b.abs());
+    let near = |other: f64| (volume - other).abs() <= slack;
+    let skin = mesh_skin(box_a, box_b, segments);
+    let runs = |mesh, other, inside| surface_runs(mesh, other, skin, inside, true);
+    // The result has triangles of its own along the round faces of both.
+    let wide = mesh_skin(box_a, box_a, segments).max(mesh_skin(box_b, box_b, segments));
+    let strays = |mesh, other, inside| surface_runs(mesh, other, wide, inside, true);
+    match op {
+        BooleanOp::Union => {
+            if same(count_a + count_b, vol_a + vol_b) {
+                return runs(mesh_a, mesh_b, true) || runs(mesh_b, mesh_a, true);
+            }
+            if same(count_a, vol_a) {
+                return runs(mesh_b, mesh_a, false);
+            }
+            if same(count_b, vol_b) {
+                return runs(mesh_a, mesh_b, false);
+            }
+            (volume >= vol_a + vol_b - slack
+                && (strays(result, mesh_a, true) || strays(result, mesh_b, true)))
+                || (near(vol_a) && strays(mesh_b, result, false))
+                || (near(vol_b) && strays(mesh_a, result, false))
+        }
+        BooleanOp::Intersection if result.indices.is_empty() => {
+            runs(mesh_a, mesh_b, true) || runs(mesh_b, mesh_a, true)
+        }
+        BooleanOp::Intersection => {
+            if same(count_a, vol_a) {
+                return runs(mesh_a, mesh_b, false);
+            }
+            if same(count_b, vol_b) {
+                return runs(mesh_b, mesh_a, false);
+            }
+            (near(vol_a) && strays(result, mesh_b, false))
+                || (near(vol_b) && strays(result, mesh_a, false))
+        }
+        BooleanOp::Difference => false,
     }
-    surface_runs(mesh_b, mesh_a, skin, true) || surface_runs(mesh_a, mesh_b, skin, true)
 }
 
 /// Does some stretch of `mesh`'s triangle edges run inside (or outside) the
@@ -428,7 +504,17 @@ pub(crate) fn difference_lost_the_cut(
 /// The edges are taken apart where they pass through `other`, and the middle
 /// of each piece is tested. So a thin wall in the middle of a long edge is
 /// found, which looking at end points and mid points misses.
-fn surface_runs(mesh: &TriangleMesh, other: &TriangleMesh, skin: f64, inside: bool) -> bool {
+///
+/// `measured` asks for the true distance as well. A stretch that lies in the
+/// surface of `other`, down in a narrow notch, has all sample points around it
+/// on one side. A result shares stretches with its operands all the time.
+fn surface_runs(
+    mesh: &TriangleMesh,
+    other: &TriangleMesh,
+    skin: f64,
+    inside: bool,
+    measured: bool,
+) -> bool {
     let Some((lo, hi)) = mesh_aabb(other) else {
         return false;
     };
@@ -458,7 +544,13 @@ fn surface_runs(mesh: &TriangleMesh, other: &TriangleMesh, skin: f64, inside: bo
             })
         })
     };
-    let clear = |p: Point3| around(p).all(|q| index.contains(&q) == inside);
+    let apart = |p: Point3| {
+        !measured
+            || tris
+                .iter()
+                .all(|[a, b, c]| crate::classify::point_triangle_dist(&p, a, b, c) >= 0.99 * skin)
+    };
+    let clear = |p: Point3| around(p).all(|q| index.contains(&q) == inside) && apart(p);
     let mut seen = vcad_kernel_math::hash::HashSet::default();
     for t in mesh.indices.as_chunks::<3>().0 {
         for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
