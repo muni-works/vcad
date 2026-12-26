@@ -287,12 +287,53 @@ fn between_cones(
     Some(IntersectionCurve::Sampled(points))
 }
 
+/// Whether every line along the wall meets the cone just once, and the cone's
+/// tip lies outside it: then the section is a loop beside the tip.
+fn runs_beside_tip(cone: &ConeSurface, wall: &CylinderSurface) -> bool {
+    let along = wall.axis.into_inner();
+    let tip = cone.apex - wall.center;
+    let tip = tip - along * tip.dot(along);
+    wall.radius.powi(2) - tip.norm_squared() < SAME * wall.radius
+        && along.dot(cone.axis.as_ref()).abs() > cone.half_angle.cos() + 1e-6
+}
+
+/// The one or two stretches of a section beside the cone's tip as the loop
+/// they belong to. It is closed past the rims, where it cuts nothing. `None`
+/// for all other sections.
+pub(crate) fn loop_beside_tip(
+    a: (&BRepSolid, FaceId),
+    b: (&BRepSolid, FaceId),
+    curve: &IntersectionCurve,
+) -> Option<IntersectionCurve> {
+    let pair = |round: (&BRepSolid, FaceId), wall: (&BRepSolid, FaceId)| {
+        Some((
+            surface_of::<ConeSurface>(round.0, round.1)?,
+            surface_of::<CylinderSurface>(wall.0, wall.1)?,
+        ))
+    };
+    let (cone, wall) = pair(a, b).or_else(|| pair(b, a))?;
+    if crate::ssi::cylinder_cone_coaxial(&wall, &cone) || !runs_beside_tip(&cone, &wall) {
+        return None;
+    }
+    let mut points = match curve {
+        IntersectionCurve::Sampled(one) => one.clone(),
+        IntersectionCurve::TwoSampled(one, two) => [&one[..], &two[..]].concat(),
+        _ => return None,
+    };
+    if points.first() != points.last() {
+        points.push(points[0]);
+    }
+    Some(IntersectionCurve::Sampled(points))
+}
+
 /// Where a cone runs through a round wall that has its tip inside: a
 /// countersink beside the crown of a shaft, say. Every line down the cone
-/// passes the wall once, so the section is a height for each angle. It leaves
-/// the cone through its wide rim where the wall is further away than that, and
-/// comes in two stretches where it does so on both sides. `None` for all other
-/// pairs.
+/// passes the wall once, so the section is a height for each angle. With the
+/// tip outside, a wall steeper than the cone is taken the other way around:
+/// every line down the wall passes the cone once, as for a hole that drops
+/// through the slanted rim of a recess. The section leaves the cone through
+/// its rims where the wall is beyond them, and comes in two stretches where it
+/// does so on both sides. `None` for all other pairs.
 fn through_round_wall(
     (solid, cone): (&BRepSolid, &ConeSurface),
     (other, wall): (&BRepSolid, &CylinderSurface),
@@ -311,7 +352,9 @@ fn through_round_wall(
     let off = |v: Vec3| v - along * v.dot(along);
     let tip = off(cone.apex - wall.center);
     let inside = wall.radius.powi(2) - tip.norm_squared();
-    if inside < SAME * wall.radius {
+    let from_tip = inside >= SAME * wall.radius;
+    let slope = along.dot(axis);
+    if !from_tip && !runs_beside_tip(cone, wall) {
         return None;
     }
     let ruling = |t: f64| axis + tan * (t.cos() * x + t.sin() * y);
@@ -326,8 +369,25 @@ fn through_round_wall(
             (root - half) / k
         }
     };
-    let at = |t: f64| cone.apex + reach(t) * ruling(t);
     let height = |p: &Point3| (*p - cone.apex).dot(axis);
+    let (wall_x, wall_y) = (
+        wall.ref_dir.into_inner(),
+        along.cross(wall.ref_dir.as_ref()),
+    );
+    let at = |t: f64| {
+        if from_tip {
+            return cone.apex + reach(t) * ruling(t);
+        }
+        let foot = wall.center + wall.radius * (t.cos() * wall_x + t.sin() * wall_y);
+        let (v, k) = (foot - cone.apex, 1.0 + tan * tan);
+        let a = 1.0 - k * slope * slope;
+        let b = v.dot(along) - k * v.dot(axis) * slope;
+        let c = v.norm_squared() - k * v.dot(axis).powi(2);
+        let root = (b * b - a * c).max(0.0).sqrt();
+        // The other solution lies on the cone's mirror image beyond its tip.
+        foot + (-b - root * slope.signum()) / a * along
+    };
+    let reach = |t: f64| if from_tip { reach(t) } else { height(&at(t)) };
     let own = faces_on(solid, cone);
     let (lo, hi) = own
         .iter()
@@ -338,6 +398,11 @@ fn through_round_wall(
         return None;
     }
     let top = hi + 0.05 * (hi - lo);
+    let bottom = if from_tip {
+        f64::MIN
+    } else {
+        (lo - 0.05 * (hi - lo)).max(0.5 * lo)
+    };
 
     // Functions of the angle that are zero where the section has a corner.
     let mut zeros: Vec<Box<dyn Fn(f64) -> f64 + '_>> = Vec::new();
@@ -349,7 +414,12 @@ fn through_round_wall(
             levels.push(height(p));
             let (v, side) = (*p - cone.apex, *q - *p);
             if side.dot(axis).abs() > SAME && v.cross(side).norm() < SAME * v.norm() {
-                stops.push(turn_of(v));
+                if from_tip {
+                    stops.push(turn_of(v));
+                } else {
+                    let side = v - axis * v.dot(axis);
+                    zeros.push(Box::new(move |t| (at(t) - cone.apex).cross(side).dot(axis)));
+                }
             }
         }
     }
@@ -413,10 +483,13 @@ fn through_round_wall(
         }
     };
     find(&|t| reach(t).min(4.0 * top) - top, &mut crossings);
+    if !from_tip {
+        find(&|t| reach(t) - bottom, &mut crossings);
+    }
     for zero in &zeros {
         find(zero.as_ref(), &mut stops);
     }
-    let valid = |t: f64| reach(t) < top;
+    let valid = |t: f64| (bottom..top).contains(&reach(t));
     let mut samples = Vec::new();
     for k in 0..STEPS {
         let step = 2.0 * PI / STEPS as f64;

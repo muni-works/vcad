@@ -1603,6 +1603,16 @@ pub(crate) fn split_conical_face_by_section(
     let (cone, band) = parse_band(brep, face_id)?;
     let closed = points.len() > 3 && (points[0] - points[points.len() - 1]).norm() < 1e-9;
     let profile = if closed {
+        let turns: f64 = points
+            .windows(2)
+            .map(|w| {
+                let du = uv_of(&w[1], &cone).0 - uv_of(&w[0], &cone).0;
+                (du + PI).rem_euclid(2.0 * PI) - PI
+            })
+            .sum();
+        if turns.abs() < PI {
+            return split_by_patch(brep, face_id, points, true);
+        }
         profile_from_samples(&cone, points)?
     } else {
         let mut us: Vec<f64> = Vec::with_capacity(points.len() + 64);
@@ -2781,12 +2791,12 @@ fn split_by_patch(
     }
     // Loop points on the surface (a loop from another cylinder sits on this
     // one to SSI accuracy).
-    let tol_r = 1e-6 * cyl.radius.max(1.0);
     let mut uv: Vec<(f64, f64)> = Vec::with_capacity(points.len());
     for p in points {
         let d = *p - cyl.center;
-        let radial = d - d.dot(cyl.axis.as_ref()) * *cyl.axis.as_ref();
-        if (radial.norm() - cyl.radius).abs() > tol_r {
+        let v = d.dot(cyl.axis.as_ref());
+        let radius = cyl.radius + cyl.slope * v;
+        if ((d - v * *cyl.axis.as_ref()).norm() - radius).abs() > 1e-6 * radius.max(1.0) {
             {
                 return None;
             }
@@ -3035,8 +3045,20 @@ fn split_by_patch(
         }
     };
     let (free_lower, free_upper) = (off_rim(&lower, meets_lo), off_rim(&upper, meets_hi));
-    if (!at_lo && inner(&free_lower).iter().any(|p| low(p) || high(p)))
-        || (!at_hi && inner(&free_upper).iter().any(|p| low(p) || high(p)))
+    // Where one half runs along the boundary, the other may come down to it at
+    // the corner they share.
+    let corner = |c: &Chain, p: &(f64, f64)| {
+        [c[0], c[c.len() - 1]]
+            .iter()
+            .any(|q| (q.0 - p.0).abs() < 1e-9 && (q.1 - p.1).abs() < 1e-9)
+    };
+    let crosses = |c: &Chain, other: &Chain, other_on_rim: bool| {
+        inner(c)
+            .iter()
+            .any(|p| (low(p) || high(p)) && !(other_on_rim && corner(other, p)))
+    };
+    if (!at_lo && crosses(&free_lower, &upper, at_hi))
+        || (!at_hi && crosses(&free_upper, &lower, at_lo))
     {
         {
             return None;

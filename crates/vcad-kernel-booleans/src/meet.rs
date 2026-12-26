@@ -156,8 +156,16 @@ pub(crate) fn corner_edges_at_cuts(solid: &mut BRepSolid, other: &BRepSolid) {
         }
         // A cut from an earlier split, slanting across one round wall, stands
         // for the line right above its chord.
+        // A piece of a ring stands for the arc at its height.
         let (b, plain) = if s0 == s1 {
-            let normal = a.miss(&middle).1.cross(to - from);
+            let normal = match &a {
+                Side::Round(_, axis, _) | Side::Tapered(_, axis, _)
+                    if axis.dot(to - from).abs() < SAME =>
+                {
+                    *axis
+                }
+                _ => a.miss(&middle).1.cross(to - from),
+            };
             if normal.norm() < 1e-9 {
                 continue;
             }
@@ -231,4 +239,57 @@ pub(crate) fn corner_edges_at_cuts(solid: &mut BRepSolid, other: &BRepSolid) {
         }
     }
     crate::repair::pair_half_edges(topo, SAME);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vcad_kernel_geom::{Circle3d, SurfaceKind};
+    use vcad_kernel_math::Transform;
+    use vcad_kernel_primitives::{make_cone, make_cylinder};
+
+    #[test]
+    fn a_corner_on_a_cones_ring_stays_at_its_height() {
+        let mut cone = make_cone(20.0, 22.5, 2.5, 32);
+        crate::freeze::freeze_circle_loops(&mut cone, 64);
+        let topo = &cone.topology;
+        let side = topo
+            .faces
+            .iter()
+            .find(|(_, f)| {
+                cone.geometry.surfaces[f.surface_index].surface_type() == SurfaceKind::Cone
+            })
+            .map(|(id, _)| id)
+            .expect("a cone's side");
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let ring = Circle3d::with_normal(Point3::new(0.0, 0.0, 1.0), 21.0, up);
+        let ring = crate::ssi::IntersectionCurve::Circle(ring);
+        let at = Point3::new(0.0, 0.0, 1.0);
+        let cut = crate::split::split_conical_face(&mut cone, side, &ring, &at, &at, 64);
+        assert_eq!(cut.sub_faces.len(), 2);
+        crate::repair::pair_half_edges(&mut cone.topology, SAME);
+
+        let mut hole = make_cylinder(3.0, 14.0, 32);
+        let by = Transform::translation(19.0, 1.0, -2.0);
+        for v in hole.topology.vertices.values_mut() {
+            v.point = by.apply_point(&v.point);
+        }
+        for s in &mut hole.geometry.surfaces {
+            *s = s.transform(&by);
+        }
+        let before: Vec<Point3> = cone.topology.vertices.values().map(|v| v.point).collect();
+        corner_edges_at_cuts(&mut cone, &hole);
+        let new: Vec<Point3> = cone
+            .topology
+            .vertices
+            .values()
+            .map(|v| v.point)
+            .filter(|p| before.iter().all(|q| (*p - *q).norm() > 1e-9))
+            .filter(|p| p.z > 0.5 && p.z < 1.5)
+            .collect();
+        assert_eq!(new.len(), 2, "{new:?}");
+        for p in new {
+            assert!((p.z - 1.0).abs() < 1e-9 && (p.x.hypot(p.y) - 21.0).abs() < 1e-9);
+        }
+    }
 }

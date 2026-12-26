@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-26-hole-in-slanted-rim",
+  "version": "0.11.0",
+  "date": "2026-12-26",
+  "category": "fix",
+  "title": "Holes through the slanted rim of a recess are cut exactly",
+  "summary": "A hole beside the middle of a countersink, running partly through its slope, keeps round walls in exact exports. Before, the part turned into triangles.",
+  "features": ["kernel", "export"]
+}
