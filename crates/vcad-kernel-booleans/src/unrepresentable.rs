@@ -31,7 +31,7 @@ use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_tessellate::tessellate_brep;
 
 use crate::bbox;
-use crate::mesh::point_in_mesh;
+use crate::mesh::MeshRayIndex;
 
 /// Does this surface pair have a closed-form intersection the splitters can
 /// consume?
@@ -187,7 +187,7 @@ fn face_sample_points(solid: &BRepSolid, face: vcad_kernel_topo::FaceId) -> Vec<
 fn face_crosses(
     solid: &BRepSolid,
     face: vcad_kernel_topo::FaceId,
-    other_mesh: &vcad_kernel_tessellate::TriangleMesh,
+    other: &MeshRayIndex,
     skin: f64,
 ) -> bool {
     let mut any_in = false;
@@ -202,10 +202,7 @@ fn face_crosses(
             Point3::new(p.x, p.y + skin, p.z),
             Point3::new(p.x, p.y - skin, p.z),
         ];
-        let inside = probes
-            .iter()
-            .filter(|q| point_in_mesh(q, other_mesh))
-            .count();
+        let inside = probes.iter().filter(|q| other.contains(q)).count();
         if inside == probes.len() {
             any_in = true;
         } else if inside == 0 {
@@ -256,6 +253,8 @@ pub(crate) fn arrangement_is_unrepresentable(
 
     let mesh_a = tessellate_brep(solid_a, segments);
     let mesh_b = tessellate_brep(solid_b, segments);
+    // One solid of many faces asks thousands of times.
+    let (index_a, index_b) = (MeshRayIndex::new(&mesh_a), MeshRayIndex::new(&mesh_b));
     let diag = {
         let bb = bbox::solid_aabb(solid_a);
         ((bb.max.x - bb.min.x).powi(2)
@@ -268,7 +267,7 @@ pub(crate) fn arrangement_is_unrepresentable(
     let skin = (diag * 1e-3).clamp(1e-4, 0.5);
 
     for (fa, fb) in suspect {
-        if face_crosses(solid_a, fa, &mesh_b, skin) || face_crosses(solid_b, fb, &mesh_a, skin) {
+        if face_crosses(solid_a, fa, &index_b, skin) || face_crosses(solid_b, fb, &index_a, skin) {
             return true;
         }
     }
