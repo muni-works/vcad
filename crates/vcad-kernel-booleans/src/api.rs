@@ -1614,6 +1614,68 @@ fn mesh_fallback_untimed(
     Ok(BooleanResult::BRep(Box::new(brep)))
 }
 
+/// A ring or cone some operand has a face on.
+#[derive(Clone, Copy, PartialEq)]
+enum RoundCarrier {
+    /// Centre, axis, radius to the middle of the tube, radius of the tube.
+    Ring(Point3, Vec3, f64, f64),
+    /// Tip, axis from the tip to the base, half angle.
+    Cone(Point3, Vec3, f64),
+}
+
+impl RoundCarrier {
+    fn of(surface: &dyn vcad_kernel_geom::Surface) -> Option<Self> {
+        let any = surface.as_any();
+        if let Some(t) = any.downcast_ref::<vcad_kernel_geom::TorusSurface>() {
+            let axis = t.axis.into_inner();
+            return Some(Self::Ring(t.center, axis, t.major_radius, t.minor_radius));
+        }
+        let c = any.downcast_ref::<vcad_kernel_geom::ConeSurface>()?;
+        Some(Self::Cone(c.apex, c.axis.into_inner(), c.half_angle))
+    }
+
+    fn surface(&self) -> Box<dyn vcad_kernel_geom::Surface> {
+        match *self {
+            Self::Ring(center, axis, major, minor) => {
+                let mut t = vcad_kernel_geom::TorusSurface::new(major, minor);
+                let plane = vcad_kernel_geom::Plane::from_normal(center, axis);
+                (t.center, t.axis, t.ref_dir) = (center, plane.normal_dir, plane.x_dir);
+                Box::new(t)
+            }
+            Self::Cone(apex, axis, half_angle) => {
+                let mut c = vcad_kernel_geom::ConeSurface::new(half_angle);
+                let plane = vcad_kernel_geom::Plane::from_normal(apex, axis);
+                (c.apex, c.axis, c.ref_dir) = (apex, plane.normal_dir, plane.x_dir);
+                Box::new(c)
+            }
+        }
+    }
+
+    /// Distance from `v` to the surface, and the surface's normal there.
+    fn near(&self, v: &Point3) -> Option<(f64, Vec3)> {
+        let (Self::Ring(from, axis, ..) | Self::Cone(from, axis, _)) = *self;
+        let d = *v - from;
+        let height = d.dot(axis);
+        let out = d - axis * height;
+        let radius = out.norm();
+        if radius < 1e-9 {
+            return None;
+        }
+        let out = out / radius;
+        match *self {
+            Self::Ring(.., major, minor) => {
+                let (x, tube) = (radius - major, (radius - major).hypot(height));
+                let normal = (out * x + axis * height) / tube;
+                (tube > 1e-9).then(|| ((tube - minor).abs(), normal))
+            }
+            Self::Cone(.., half) => {
+                let normal = out * half.cos() - axis * half.sin();
+                (height > 0.0).then(|| (d.dot(normal).abs(), normal))
+            }
+        }
+    }
+}
+
 /// Analytic quadric carriers of the two operands, used to push the mesh
 /// fallback's vertices back onto the surfaces they came from.
 ///
@@ -1633,6 +1695,9 @@ fn mesh_fallback_untimed(
 struct QuadricCtx {
     spheres: Vec<(Point3, f64)>,
     cylinders: Vec<(Point3, Vec3, f64)>,
+    /// Rings and cones: never a target, but a vertex of one that passes near
+    /// a sphere or cylinder must not be dragged onto that.
+    others: Vec<RoundCarrier>,
     planes: Vec<(Point3, Vec3)>,
 }
 
@@ -1655,6 +1720,7 @@ impl QuadricCtx {
         let mut ctx = QuadricCtx {
             spheres: Vec::new(),
             cylinders: Vec::new(),
+            others: Vec::new(),
             planes: Vec::new(),
         };
         let mut plane_keys: vcad_kernel_math::hash::HashSet<(i64, i64, i64, i64)> =
@@ -1684,6 +1750,10 @@ impl QuadricCtx {
                         })
                     {
                         ctx.cylinders.push((c.center, axis, r));
+                    }
+                } else if let Some(other) = RoundCarrier::of(surface.as_ref()) {
+                    if !ctx.others.contains(&other) {
+                        ctx.others.push(other);
                     }
                 } else if let Some(p) = any.downcast_ref::<vcad_kernel_geom::Plane>() {
                     // Dedupe coincident carriers: a triangle-soup operand
@@ -1734,6 +1804,21 @@ impl QuadricCtx {
             cy.axis = vcad_kernel_math::Dir3::new_normalize(*axis);
             geom.add_surface(Box::new(cy));
         }
+        for other in &self.others {
+            geom.add_surface(other.surface());
+        }
+    }
+
+    /// Does this vertex belong to a ring or cone rather than to the sphere
+    /// or cylinder it is `error` away from? It has to be nearer to it, and
+    /// one of the facets around it has to run along it.
+    fn is_on_another(&self, v: &Point3, error: f64, facet_normals: &[Vec3]) -> bool {
+        const ALONG: f64 = 0.95;
+        self.others.iter().any(|other| {
+            other.near(v).is_some_and(|(apart, normal)| {
+                apart < error && facet_normals.iter().any(|n| n.dot(normal).abs() > ALONG)
+            })
+        })
     }
 
     fn project_mesh(&self, mesh: &mut TriangleMesh) {
@@ -1883,6 +1968,19 @@ impl QuadricCtx {
         let bads = sph_bad.len() + cyl_bad.len();
         if bads == 0 {
             return None; // on-surface or far from everything
+        }
+        let from_spheres = sph_bad.iter().map(|&i| {
+            let (c, r) = self.spheres[i];
+            ((*v - c).norm() - r).abs()
+        });
+        let from_cylinders = cyl_bad.iter().map(|&i| {
+            let (c, axis, r) = self.cylinders[i];
+            let d = *v - c;
+            ((d - axis * d.dot(axis)).norm() - r).abs()
+        });
+        let error = from_spheres.chain(from_cylinders).fold(f64::MAX, f64::min);
+        if self.is_on_another(v, error, facet_normals) {
+            return None;
         }
 
         // Seam cases: displaced from a sphere while on (or also displaced
@@ -2103,6 +2201,7 @@ mod tests {
 
         let tool = block([5.0, 3.0, -1.0], [9.0, 7.0, 11.0]);
         let quadrics = QuadricCtx {
+            others: Vec::new(),
             spheres: vec![],
             cylinders: vec![],
             planes: vec![],

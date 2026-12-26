@@ -10,7 +10,7 @@ pub use vcad_kernel_tessellate::mesh_ray::{
 use vcad_kernel_math::hash::HashMap;
 
 use vcad_kernel_geom::{GeometryStore, Plane};
-use vcad_kernel_math::Point3;
+use vcad_kernel_math::{Point3, Vec3};
 use vcad_kernel_primitives::BRepSolid;
 use vcad_kernel_tessellate::TriangleMesh;
 use vcad_kernel_topo::{HalfEdgeId, Orientation, ShellType, Topology, VertexId};
@@ -136,7 +136,7 @@ pub fn mesh_to_brep(mesh: &TriangleMesh) -> BRepSolid {
 
         let x_dir = p1 - p0;
         let y_dir = p2 - p0;
-        if x_dir.norm() < 1e-12 || y_dir.norm() < 1e-12 {
+        if x_dir.norm() < 1e-12 || y_dir.norm() < 1e-12 || (p2 - p1).norm() < 1e-12 {
             continue;
         }
 
@@ -150,7 +150,7 @@ pub fn mesh_to_brep(mesh: &TriangleMesh) -> BRepSolid {
             .entry(quantize(&p2))
             .or_insert_with(|| topology.add_vertex(p2));
 
-        let surface_index = geometry.add_surface(Box::new(Plane::new(p0, x_dir, y_dir)));
+        let surface_index = geometry.add_surface(Box::new(plane_through(p0, x_dir, y_dir)));
         let he0 = topology.add_half_edge(v0);
         let he1 = topology.add_half_edge(v1);
         let he2 = topology.add_half_edge(v2);
@@ -168,6 +168,18 @@ pub fn mesh_to_brep(mesh: &TriangleMesh) -> BRepSolid {
         geometry,
         solid_id,
     }
+}
+
+/// The plane of a triangle. Three points on one line leave its direction open:
+/// any plane along the line will do, but it has to have one. The triangle has
+/// to stay, its neighbours meet along it.
+fn plane_through(p0: Point3, x_dir: Vec3, y_dir: Vec3) -> Plane {
+    let plane = Plane::new(p0, x_dir, y_dir);
+    let n = plane.normal_dir.into_inner();
+    if (n.norm() - 1.0).abs() < 1e-6 {
+        return plane;
+    }
+    Plane::from_normal(p0, *Plane::from_normal(p0, x_dir).x_dir.as_ref())
 }
 
 /// Pair twin half-edges by matching `(origin, destination)` vertex pairs.

@@ -290,6 +290,12 @@ pub fn write_step_solids(
 
 /// Wrap entity lines in the ISO-10303-21 header/footer.
 fn assemble_file(entities: &[String]) -> Result<Vec<u8>, StepError> {
+    // A file with one such number can't be read by anything, us included.
+    if let Some(line) = entities.iter().find(|line| has_no_number(line)) {
+        return Err(StepError::InvalidGeometry(format!(
+            "a point, direction or size came out as no number, so the file would be unreadable: {line}"
+        )));
+    }
     let mut buffer = Vec::new();
     writeln!(buffer, "ISO-10303-21;")?;
     writeln!(buffer, "HEADER;")?;
@@ -314,6 +320,13 @@ fn assemble_file(entities: &[String]) -> Result<Vec<u8>, StepError> {
     writeln!(buffer, "ENDSEC;")?;
     writeln!(buffer, "END-ISO-10303-21;")?;
     Ok(buffer)
+}
+
+/// Is a `NaN` or an infinity written where a number belongs? Names, which stand
+/// in quotes, may say what they like.
+fn has_no_number(line: &str) -> bool {
+    let bad = |s: &str| s.contains("NaN") || s.contains("inf");
+    bad(line) && line.split('\'').step_by(2).any(bad)
 }
 
 /// Context for writing STEP files.
@@ -1704,6 +1717,20 @@ mod tests {
     use vcad_kernel_nurbs::BSplineSurface;
     use vcad_kernel_primitives::make_cube;
     use vcad_kernel_topo::{Orientation, ShellType, Topology};
+
+    #[test]
+    fn a_value_that_is_no_number_is_refused_but_not_a_name() {
+        assert!(has_no_number("#1 = DIRECTION('', (NaN, NaN, NaN));"));
+        assert!(has_no_number(
+            "#1 = CARTESIAN_POINT('', (0.0E0, -inf, 0.0E0));"
+        ));
+        assert!(!has_no_number("#1 = MANIFOLD_SOLID_BREP('NaN info', #2);"));
+        let mut cube = make_cube(10.0, 10.0, 10.0);
+        let corner = cube.topology.vertices.keys().next().unwrap();
+        cube.topology.vertices[corner].point.x = f64::NAN;
+        let refused = write_step_to_buffer(&cube).unwrap_err().to_string();
+        assert!(refused.contains("no number"), "{refused}");
+    }
 
     #[test]
     fn test_write_cube() {
