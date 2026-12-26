@@ -197,6 +197,12 @@ pub enum DegradeReason {
     /// boolean, which is exact on planar input and orders of magnitude
     /// faster than face-pair SSI at that face count.
     FacetedOperand,
+    /// An operand was a dense faceted polyhedron, and too many lines of the
+    /// other part cross a single face to cut it exactly.
+    CrowdedFace {
+        /// Pairs of faces that meet on the most crowded face.
+        lines: usize,
+    },
     /// The B-rep result had negative or non-finite volume — provably wrong,
     /// since a bounded solid always has positive volume.
     InvertedVolume,
@@ -228,6 +234,7 @@ impl DegradeReason {
         match self {
             DegradeReason::SoupOperand => "soup-operand",
             DegradeReason::FacetedOperand => "faceted-operand",
+            DegradeReason::CrowdedFace { .. } => "crowded-face",
             DegradeReason::InvertedVolume => "inverted-volume",
             DegradeReason::VolumeDisagreement => "volume-disagreement",
             DegradeReason::DifferenceRemovedNothing => "difference-removed-nothing",
@@ -241,6 +248,12 @@ impl DegradeReason {
 impl std::fmt::Display for DegradeReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = match self {
+            DegradeReason::CrowdedFace { lines } => {
+                return write!(
+                    f,
+                    "one face is crossed by {lines} lines, too many to cut it exactly"
+                );
+            }
             DegradeReason::SoupOperand => {
                 "an operand was already triangle soup from an earlier fallback"
             }
@@ -625,14 +638,19 @@ fn recut_beside_holes(
 /// part, so the limit is on both together. And where hundreds of lines cross one
 /// flat face, as with two outlines of hundreds of corners on one plane, they cut
 /// it into thousands of pieces, which takes minutes and comes to nothing.
-fn facets_meet_few_faces(a: &BRepSolid, b: &BRepSolid, segments: u32) -> bool {
+///
+/// `MOST_ON_ONE` was measured on real parts: at most 226 on one face in those
+/// that become exact, 360 and 376 in the two that end as triangles either way.
+///
+/// The error is the reason to go to triangles.
+fn facets_meet_few_faces(a: &BRepSolid, b: &BRepSolid, segments: u32) -> Result<(), DegradeReason> {
     const MOST_FACES: usize = 4000;
     const MOST_PAIRS: usize = 2000;
     const MOST_WORK: usize = 2_500_000;
     const MOST_ON_ONE: usize = 300;
     let faces = a.topology.faces.len().max(b.topology.faces.len());
     if faces > MOST_FACES {
-        return false;
+        return Err(DegradeReason::FacetedOperand);
     }
     // Counted the way the pipeline does, with full circles as polylines: the
     // box around a round face with a single corner is no box at all.
@@ -641,15 +659,18 @@ fn facets_meet_few_faces(a: &BRepSolid, b: &BRepSolid, segments: u32) -> bool {
     crate::freeze::freeze_circle_loops(&mut b, segments);
     let pairs = bbox::find_candidate_face_pairs(&a, &b);
     if pairs.len() > MOST_PAIRS || pairs.len() * faces > MOST_WORK {
-        return false;
+        return Err(DegradeReason::FacetedOperand);
     }
-    let mut on_one = vcad_kernel_math::hash::HashMap::default();
+    let mut on_one = vcad_kernel_math::hash::HashMap::<_, usize>::default();
     for (fa, fb) in pairs {
         for face in [(true, fa), (false, fb)] {
             *on_one.entry(face).or_insert(0) += 1;
         }
     }
-    on_one.values().all(|&n| n <= MOST_ON_ONE)
+    match on_one.into_values().max() {
+        Some(lines) if lines > MOST_ON_ONE => Err(DegradeReason::CrowdedFace { lines }),
+        _ => Ok(()),
+    }
 }
 
 fn boolean_op_reported_untimed(
@@ -699,18 +720,17 @@ fn boolean_op_reported_untimed(
     // field file, while the BSP result on clean planar input is closed.
     // Not where only a small patch of the facets is near the other part: that
     // is quick, and the part stays exact.
-    let on_triangles = || {
+    let on_triangles = |reason| {
         let mesh_a = tessellate_brep(solid_a, segments);
         let mesh_b = tessellate_brep(solid_b, segments);
         let result = mesh_fallback(&mesh_a, &mesh_b, op, &quadrics, false)?;
-        let report =
-            BooleanReport::degraded(op, DegradeReason::FacetedOperand).with_result(&result);
+        let report = BooleanReport::degraded(op, reason).with_result(&result);
         Ok((result, report))
     };
-    if (crate::mesh::is_dense_faceted(solid_a) || crate::mesh::is_dense_faceted(solid_b))
-        && !facets_meet_few_faces(solid_a, solid_b, segments)
-    {
-        return on_triangles();
+    if crate::mesh::is_dense_faceted(solid_a) || crate::mesh::is_dense_faceted(solid_b) {
+        if let Err(reason) = facets_meet_few_faces(solid_a, solid_b, segments) {
+            return on_triangles(reason);
+        }
     }
 
     // Flag arrangements the splitters provably cannot represent. This is a
@@ -729,7 +749,7 @@ fn boolean_op_reported_untimed(
     crate::split::take_refused_beside_hole();
     let mut result = brep_boolean(solid_a, solid_b, op, segments, &mut refused)?;
     if refused.facets {
-        return on_triangles();
+        return on_triangles(DegradeReason::FacetedOperand);
     }
     let sphere_unrepresentable = refused.sphere;
     let mut result_mesh = result.to_mesh(segments);
@@ -2043,16 +2063,13 @@ mod tests {
     #[test]
     fn hundreds_of_lines_on_one_face_are_not_cut_exactly() {
         let prism = vcad_kernel_primitives::make_prism;
-        assert!(facets_meet_few_faces(
-            &prism(90, 20.0, 5.0),
-            &prism(80, 21.0, 5.0),
-            32
-        ));
-        assert!(!facets_meet_few_faces(
-            &prism(400, 20.0, 5.0),
-            &prism(390, 21.0, 5.0),
-            32
-        ));
+        let few = facets_meet_few_faces(&prism(90, 20.0, 5.0), &prism(80, 21.0, 5.0), 32);
+        assert_eq!(few, Ok(()));
+        let (a, b) = (prism(400, 20.0, 5.0), prism(390, 21.0, 5.0));
+        let (_, report) = boolean_op_reported(&a, &b, BooleanOp::Union, 32).unwrap();
+        let reason = report.reason.expect("made on triangles");
+        assert!(matches!(reason, DegradeReason::CrowdedFace { lines } if lines > 300));
+        assert!(reason.to_string().contains("one face is crossed by"));
     }
 
     /// Wall r 20 around Z. Corners are given as (radius, angle in degrees),
