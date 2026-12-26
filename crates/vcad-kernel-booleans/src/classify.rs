@@ -13,7 +13,7 @@ use vcad_kernel_topo::FaceId;
 
 use crate::mesh::MeshRayIndex;
 use crate::split::point_to_segment_dist_2d;
-use crate::trim::point_in_face;
+use crate::trim::FaceProbe;
 use crate::BooleanOp;
 
 macro_rules! cls_dbg {
@@ -398,9 +398,14 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
                 // boundary, not merely avoid the holes: a sample sitting on
                 // the outer rim ray-casts against the other solid's
                 // tessellated boundary and misclassifies.
-                let boundary_dist = |x: f64, y: f64| -> f64 {
+                // Distance to the boundary, or as soon as it is known to be no
+                // more than `enough`, whatever it is down to.
+                let boundary_dist = |x: f64, y: f64, enough: f64| -> f64 {
                     let mut d = f64::INFINITY;
                     for i in 0..outer_2d.len() {
+                        if d <= enough {
+                            return d;
+                        }
                         let j = (i + 1) % outer_2d.len();
                         d = d.min(point_to_segment_dist_2d(
                             x,
@@ -461,6 +466,7 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
 
                 let mut best_point: Option<Point3> = None;
                 let mut best_dist = -1.0f64;
+                let probe = FaceProbe::new(brep, face_id);
                 let mut consider = |x: f64, y: f64| {
                     // Degenerate circle holes are invisible to the
                     // polygon-based containment test — reject their
@@ -472,16 +478,16 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
                         }
                     }
                     // Clearance first: it is a cheap 2D scan, while
-                    // `point_in_face` re-projects every loop of the face.
+                    // the containment test walks every loop of the face.
                     // Only a candidate that would beat the current best
                     // needs the containment test — the same winner as
                     // testing containment first, at a fraction of the
                     // calls (20 candidates per outer edge otherwise each
                     // pay a full projection: cubic on dense rims).
-                    let d = boundary_dist(x, y);
+                    let d = boundary_dist(x, y, best_dist);
                     if d > best_dist {
                         let p3 = v0 + x * u_axis + y * v_axis;
-                        if point_in_face(brep, face_id, &p3) {
+                        if probe.contains(&p3) {
                             best_dist = d;
                             best_point = Some(p3);
                         }
@@ -1139,6 +1145,7 @@ fn face_oriented_normal(brep: &BRepSolid, face_id: FaceId) -> Vec3 {
 fn find_coincident_classification(
     brep: &BRepSolid,
     face_id: FaceId,
+    on_face: &FaceProbe<'_>,
     probes: &[Point3],
     other: &BRepSolid,
     flats: &(Flats, Flats),
@@ -1154,7 +1161,7 @@ fn find_coincident_classification(
         // part). Without OnSame/OnOpposite for curved pairs, the union of
         // two overlapping half-annuli keeps both copies of the shared
         // inner wall and drops both copies of the outer one.
-        return find_coincident_cylinder_classification(brep, face_id, probes, other);
+        return find_coincident_cylinder_classification(brep, face_id, on_face, probes, other);
     }
     if surface.surface_type() != SurfaceKind::Plane {
         return None;
@@ -1177,6 +1184,7 @@ fn find_coincident_classification(
     // same patch can sit inside a big face and exactly on a small one.
     let mut one_sided: Option<FaceClassification> = None;
 
+    let probes: Vec<&Point3> = probes.iter().filter(|p| on_face.contains(p)).collect();
     for (other_fid, other_face) in &other.topology.faces {
         let other_surf = &other.geometry.surfaces[other_face.surface_index];
         if other_surf.surface_type() != SurfaceKind::Plane {
@@ -1189,6 +1197,12 @@ fn find_coincident_classification(
             Some(p) => p,
             None => continue,
         };
+        // Most faces are in another plane.
+        let other_normal = *other_plane.normal_dir.as_ref();
+        let off_plane = |p: &Point3| (*p - other_plane.origin).dot(other_normal).abs() > PLANE_TOL;
+        if probes.first().is_none_or(|p| off_plane(p)) {
+            continue;
+        }
 
         // Build a 3D AABB for the other face's polygon — cheap prefilter that
         // distinguishes coplanar-coincident from coplanar-disjoint faces.
@@ -1227,7 +1241,6 @@ fn find_coincident_classification(
             max_p.z = (c.z + r).max(max_p.z);
         }
 
-        let other_normal = *other_plane.normal_dir.as_ref();
         const BBOX_TOL: f64 = 1e-4;
 
         // Every probe point that actually lies on the self face must also lie
@@ -1237,14 +1250,10 @@ fn find_coincident_classification(
         // to be contained. Probes that fall off the self face (which happens
         // for non-convex polygons whose centroid lies outside their boundary)
         // are ignored so they don't bias the verdict in either direction.
-        let mut checked = 0u32;
+        let on_other = FaceProbe::new(other, other_fid);
         let mut fully_coincident = true;
-        for p in probes {
-            if !point_in_face(brep, face_id, p) {
-                continue;
-            }
-            checked += 1;
-            if (*p - other_plane.origin).dot(other_normal).abs() > PLANE_TOL {
+        for p in &probes {
+            if off_plane(p) {
                 fully_coincident = false;
                 break;
             }
@@ -1258,12 +1267,12 @@ fn find_coincident_classification(
                 fully_coincident = false;
                 break;
             }
-            if !point_in_face(other, other_fid, p) {
+            if !on_other.contains(p) {
                 fully_coincident = false;
                 break;
             }
         }
-        if checked == 0 || !fully_coincident {
+        if !fully_coincident {
             continue;
         }
 
@@ -1389,6 +1398,7 @@ fn planar_face_area(brep: &BRepSolid, face_id: FaceId) -> f64 {
 fn find_coincident_cylinder_classification(
     brep: &BRepSolid,
     face_id: FaceId,
+    on_face: &FaceProbe<'_>,
     probes: &[Point3],
     other: &BRepSolid,
 ) -> Option<FaceClassification> {
@@ -1406,7 +1416,7 @@ fn find_coincident_cylinder_classification(
     // dense splits land differently per operand), and a probe set spanning
     // two pieces must still read as coincident. Coverage is judged against
     // the UNION of same-carrier faces.
-    let mut carrier_faces: Vec<(FaceId, bool)> = Vec::new();
+    let mut carrier_faces: Vec<(FaceProbe<'_>, bool)> = Vec::new();
     for (other_fid, other_face) in &other.topology.faces {
         let other_surf = &other.geometry.surfaces[other_face.surface_index];
         if other_surf.surface_type() != SurfaceKind::Cylinder {
@@ -1433,7 +1443,7 @@ fn find_coincident_cylinder_classification(
             continue; // parallel but different axis line
         }
         let other_forward = other_face.orientation == vcad_kernel_topo::Orientation::Forward;
-        carrier_faces.push((other_fid, other_forward));
+        carrier_faces.push((FaceProbe::new(other, other_fid), other_forward));
     }
     if carrier_faces.is_empty() {
         return None;
@@ -1442,13 +1452,11 @@ fn find_coincident_cylinder_classification(
     let mut checked = 0u32;
     let mut matched_forward: Option<bool> = None;
     for p in probes {
-        if !point_in_face(brep, face_id, p) {
+        if !on_face.contains(p) {
             continue;
         }
         checked += 1;
-        let hit = carrier_faces
-            .iter()
-            .find(|(fid, _)| point_in_face(other, *fid, p));
+        let hit = carrier_faces.iter().find(|(probe, _)| probe.contains(p));
         match hit {
             Some((_, fwd)) => {
                 if let Some(prev) = matched_forward {
@@ -1566,6 +1574,7 @@ fn classify_face_indexed(
     let sample = face_sample_point(brep, face_id);
     let oriented_normal = face_oriented_normal(brep, face_id);
     let mut probes = vec![sample];
+    let on_face = FaceProbe::new(brep, face_id);
     {
         // Dense frozen boundaries yield hundreds of edge-midpoint probes;
         // subsample for cost, and drop any probe that does not actually lie
@@ -1578,14 +1587,11 @@ fn classify_face_indexed(
         // annular cap, sampling void instead of face and misclassifying
         // the whole face).
         let extra = extra_probe_points(brep, face_id, sample);
-        probes.extend(
-            extra
-                .into_iter()
-                .filter(|p| crate::trim::point_in_face(brep, face_id, p)),
-        );
+        probes.extend(extra.into_iter().filter(|p| on_face.contains(p)));
     }
 
-    if let Some(c) = find_coincident_classification(brep, face_id, &probes, other, flats) {
+    if let Some(c) = find_coincident_classification(brep, face_id, &on_face, &probes, other, flats)
+    {
         return c;
     }
 

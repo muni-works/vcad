@@ -5542,13 +5542,14 @@ fn clip_spherical_face_multi(
     // does its midpoint lie inside the face? All probes run BEFORE any
     // mutation.
     let two_pi = 2.0 * std::f64::consts::PI;
+    let probe = crate::trim::FaceProbe::new(brep, face_id);
     let arc_inside: Vec<bool> = (0..m)
         .map(|k| {
             let a = angles[by_angle[k]];
             let b = angles[by_angle[(k + 1) % m]];
             let span = (b - a).rem_euclid(two_pi);
             let mid = on_circle(a + 0.5 * span);
-            crate::trim::point_in_face(brep, face_id, &mid)
+            probe.contains(&mid)
         })
         .collect();
     // At a transversal crossing exactly one adjacent arc is inside.
