@@ -278,3 +278,47 @@ fn a_pocket_with_leaning_sides_runs_out_over_a_rim() {
         0.8,
     );
 }
+
+/// Pieces of a ring on a disc as wide as the ring, two of them higher than the
+/// third. The disc's top is left inside the ring and between the pieces, where
+/// it has the ring's inner circle on its edge already.
+#[test]
+fn pieces_of_a_ring_stand_on_a_disc() {
+    let piece = |from: f64, to: f64, height: f64| {
+        let at = |r: f64, turn: f64| {
+            let (sin, cos) = turn.to_radians().sin_cos();
+            format!("{:.9} {:.9}", r * cos, r * sin)
+        };
+        format!(
+            "[extrude 0 0 {height} [sketch 0 0 1 1 0 0 0 1 0 #[[line {} {}] \
+             [arc {} {} 0 0 true] [line {} {}] [arc {} {} 0 0 false]]]]",
+            at(20.0, from),
+            at(37.0, from),
+            at(37.0, from),
+            at(37.0, to),
+            at(37.0, to),
+            at(20.0, to),
+            at(20.0, to),
+            at(20.0, from),
+        )
+    };
+    let disc = "[cylinder 37 5.6]";
+    let volume =
+        |turns: f64, above: f64| std::f64::consts::PI * (1369.0 - 400.0) * turns / 360.0 * above;
+    let whole = std::f64::consts::PI * 1369.0 * 5.6;
+    let high = format!("[union {} {disc}]", piece(-11.0, 57.0, 10.4));
+    // The coarse arc of the drawing lies on the disc's rim, not inside it.
+    exact(&high, whole + volume(68.0, 5.8), 12.0);
+    let both = format!("[union {} {high}]", piece(123.0, 191.0, 10.4));
+    exact(&both, whole + volume(136.0, 5.8), 12.0);
+    // The low piece reaches from one of them into the other.
+    let all = format!("[union {} {both}]", piece(50.0, 130.0, 5.5));
+    exact(&all, whole + volume(136.0, 5.8) + volume(66.0, 0.9), 12.0);
+    let faces = made(&high)
+        .as_brep()
+        .expect("true surfaces")
+        .topology
+        .faces
+        .len();
+    assert!(faces < 14, "{faces} faces: slivers between the arcs");
+}

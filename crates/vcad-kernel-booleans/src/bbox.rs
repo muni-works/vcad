@@ -417,6 +417,56 @@ pub fn face_aabb(brep: &BRepSolid, face_id: FaceId) -> Aabb3 {
     aabb
 }
 
+/// The box of a face for finding what may cut it.
+///
+/// A piece of a round wall lies within the box of its edge: every upright line
+/// on it ends there. With the edge in short steps the box is that of its
+/// corners, where [`face_aabb`] adds a third of the radius all round and faces
+/// far away would cut the wall.
+fn reach(brep: &BRepSolid, face_id: FaceId) -> Aabb3 {
+    /// The widest step that says which way round it goes.
+    const STEP: f64 = std::f64::consts::PI / 12.0;
+    /// Room for walls that only touch.
+    const ROOM: f64 = 0.05;
+    let topo = &brep.topology;
+    let face = &topo.faces[face_id];
+    let surface = &brep.geometry.surfaces[face.surface_index];
+    let Some(wall) = surface
+        .as_any()
+        .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
+    else {
+        return face_aabb(brep, face_id);
+    };
+    let (x, axis) = (*wall.ref_dir.as_ref(), *wall.axis.as_ref());
+    let y = axis.cross(x);
+    let mut aabb = Aabb3::empty();
+    let (mut widest, mut round, mut net) = (0.0_f64, 0.0, 0.0);
+    let edge: Vec<Point3> = topo
+        .loop_half_edges(face.outer_loop)
+        .map(|he| topo.vertices[topo.half_edges[he].origin].point)
+        .collect();
+    for (i, p) in edge.iter().enumerate() {
+        let angle = |p: &Point3| {
+            let d = *p - wall.center;
+            d.dot(y).atan2(d.dot(x))
+        };
+        use std::f64::consts::{PI, TAU};
+        let turn = angle(&edge[(i + 1) % edge.len()]) - angle(p);
+        let step = (turn + PI).rem_euclid(TAU) - PI;
+        widest = widest.max(step.abs());
+        round += step.abs();
+        net += step;
+        aabb.include_point(p);
+    }
+    // One wide arc with its ends close together steps the short way too, but
+    // then that step is most of the way round.
+    if widest > STEP || round < 4.0 * widest || net.abs() > 1e-6 {
+        return face_aabb(brep, face_id);
+    }
+    aabb.expand(wall.radius * (1.0 - (widest / 2.0).cos()) + ROOM);
+    aabb
+}
+
 /// Compute the AABB for the entire solid.
 ///
 /// Uses the union of all face AABBs, which properly accounts for curved surfaces
@@ -448,7 +498,7 @@ pub fn find_candidate_face_pairs(a: &BRepSolid, b: &BRepSolid) -> Vec<(FaceId, F
         .topology
         .faces
         .iter()
-        .map(|(fid, _)| (fid, face_aabb(b, fid)))
+        .map(|(fid, _)| (fid, reach(b, fid)))
         .collect();
 
     // Large × large operands (unioning chip-layer islands accumulates
@@ -460,7 +510,7 @@ pub fn find_candidate_face_pairs(a: &BRepSolid, b: &BRepSolid) -> Vec<(FaceId, F
             .topology
             .faces
             .iter()
-            .map(|(fid, _)| (fid, face_aabb(a, fid)))
+            .map(|(fid, _)| (fid, reach(a, fid)))
             .collect();
         return sweep_candidate_face_pairs(&a_faces, &b_faces);
     }
@@ -468,7 +518,7 @@ pub fn find_candidate_face_pairs(a: &BRepSolid, b: &BRepSolid) -> Vec<(FaceId, F
     let mut pairs = Vec::new();
 
     for (fa_id, _) in &a.topology.faces {
-        let aabb_fa = face_aabb(a, fa_id);
+        let aabb_fa = reach(a, fa_id);
 
         for &(fb_id, ref aabb_fb) in &b_faces {
             if aabb_fa.overlaps(aabb_fb) {
@@ -690,5 +740,41 @@ mod tests {
         let b = face_aabb(&brep, face);
         assert!((b.min.z - 0.0).abs() < 1e-9 && (b.max.z - h).abs() < 1e-9);
         assert!((b.min.x + r).abs() < 1e-9 && (b.max.y - r).abs() < 1e-9);
+    }
+
+    /// The piece of a round wall between two slanted cuts: its box holds all of
+    /// it, and ends far short of the other side of the cylinder.
+    #[test]
+    fn a_piece_of_a_round_wall_reaches_no_further_than_its_edge() {
+        let bar = vcad_kernel_primitives::make_cylinder(30.0, 20.0, 96);
+        let mut frozen = bar.clone();
+        crate::freeze::freeze_circle_loops(&mut frozen, 96);
+        let (wall, _) = (frozen.topology.faces.iter())
+            .find(|(f, _)| crate::cyl_band::FullWrap::of(&frozen, *f).is_some())
+            .expect("a round wall");
+        // Whole, it is a full turn and keeps the wide box.
+        let whole = reach(&frozen, wall);
+        assert!(whole.min.x <= -30.0 && whole.max.x >= 30.0);
+
+        // Keep the part of its edge from 0 to 60 degrees.
+        let step = std::f64::consts::PI / 48.0;
+        let at = |k: usize, z: f64| {
+            let (sin, cos) = (k as f64 * step).sin_cos();
+            Point3::new(30.0 * cos, 30.0 * sin, z)
+        };
+        let edge: Vec<Point3> = (0..=16)
+            .map(|k| at(k, 0.0))
+            .chain((0..=16).rev().map(|k| at(k, 20.0)))
+            .collect();
+        let topo = &mut frozen.topology;
+        let corners: Vec<_> = edge.iter().map(|p| topo.add_vertex(*p)).collect();
+        let halves: Vec<_> = corners.iter().map(|&v| topo.add_half_edge(v)).collect();
+        let outline = topo.add_loop(&halves);
+        topo.faces[wall].outer_loop = outline;
+        let piece = reach(&frozen, wall);
+        assert!(piece.max.x > 30.0 && piece.max.x < 30.2, "{piece:?}");
+        assert!(piece.min.x > 14.8 && piece.min.x < 15.0, "{piece:?}");
+        assert!(piece.min.y < 0.0 && piece.min.y > -0.2, "{piece:?}");
+        assert!(face_aabb(&frozen, wall).min.x < 10.0);
     }
 }

@@ -2616,7 +2616,8 @@ fn imprint_on_round_wall(
     };
     let before = solid.clone();
     if choices.is_empty() {
-        let done = is_faceted_section(cuts) && cut_patch_along_outlines(solid, face_id, &edges);
+        let done = (is_faceted_section(cuts) || is_open_cone_section(cuts, other))
+            && cut_patch_along_outlines(solid, face_id, &edges);
         if !done {
             *solid = before;
         }
@@ -2729,6 +2730,50 @@ fn cut_patch_along_outlines(
         .into_iter()
         .zip(closed)
         .all(|(piece, outlines)| cut_outlines_out_of_wall(solid, vec![piece], &outlines))
+}
+
+/// The surfaces of the conical faces a curve is cut into, one curve after the
+/// other.
+fn cut_cones(solid: &BRepSolid, splits: &HashMap<FaceId, FaceSplits>) -> Vec<usize> {
+    let mut surfaces: Vec<usize> = splits
+        .iter()
+        .filter(|(&fid, cuts)| split::is_conical_face(solid, fid) && sampled_cuts(cuts) > 0)
+        .map(|(&fid, _)| solid.topology.faces[fid].surface_index)
+        .collect();
+    surfaces.sort_unstable();
+    surfaces.dedup();
+    surfaces
+}
+
+/// Cut the pieces of cones that a tool's outline still runs across.
+///
+/// A piece that ends along a slanted line is no band between two rims, and an
+/// outline running out over that line does not split it. By now the tool has its
+/// corners there, and so have the faces next to the piece.
+fn finish_cone_pieces(solid: &mut BRepSolid, surfaces: &[usize], other: &BRepSolid) {
+    if surfaces.is_empty() {
+        return;
+    }
+    let pieces: Vec<FaceId> = solid
+        .topology
+        .faces
+        .iter()
+        .filter(|(_, face)| surfaces.contains(&face.surface_index))
+        .map(|(fid, _)| fid)
+        .collect();
+    for piece in pieces {
+        if crate::cyl_band::FullWrap::of(solid, piece).is_some() {
+            continue;
+        }
+        let edges = edges_on_round_wall(solid, piece, other);
+        if edges.is_empty() {
+            continue;
+        }
+        let before = solid.clone();
+        if !cut_patch_along_outlines(solid, piece, &edges) {
+            *solid = before;
+        }
+    }
 }
 
 /// Whether the tool has edges wherever its faces cross a round wall. It has
@@ -3646,8 +3691,10 @@ pub(crate) fn brep_boolean(
     if std::env::var("VCAD_NO_FREEZE").is_err() {
         crate::freeze::freeze_circle_loops(&mut a, segments);
         crate::freeze::freeze_circle_loops(&mut b, segments);
-        crate::freeze::freeze_arc_chains(&mut a, solid_b, segments);
-        crate::freeze::freeze_arc_chains(&mut b, solid_a, segments);
+        // Against the frozen solids: a plain round bar has no width by the two
+        // corners it starts with.
+        crate::freeze::freeze_arc_chains(&mut a, &b, segments);
+        crate::freeze::freeze_arc_chains(&mut b, &a, segments);
     }
 
     crate::meet::corner_edges_at_cuts(&mut a, solid_b);
@@ -4669,6 +4716,7 @@ pub(crate) fn brep_boolean(
     refused.few_facets = meets_few_facets(&a, &splits_a) || meets_few_facets(&b, &splits_b);
     let ovals_a = take_crossing_ovals(&a, &b, &mut splits_a);
     let ovals_b = take_crossing_ovals(&b, &a, &mut splits_b);
+    let (cones_a, cones_b) = (cut_cones(&a, &splits_a), cut_cones(&b, &splits_b));
     let holes_a = take_partial_sections(&a, &b, &mut splits_a);
     let holes_b = take_partial_sections(&b, &a, &mut splits_b);
     let surfaces_of = |solid: &BRepSolid, holes: &[(FaceId, FaceSplits)]| -> Vec<usize> {
@@ -4807,6 +4855,8 @@ pub(crate) fn brep_boolean(
             apply_splits_to_solid(&mut b, single, segments, "B", &a, &mut sphere_split_unsound);
         }
     }
+    finish_cone_pieces(&mut a, &cones_a, &b);
+    finish_cone_pieces(&mut b, &cones_b, &a);
     for ((fid, cuts), surface) in holes_a.into_iter().zip(surfaces_a) {
         for piece in imprint_partial_sections(&mut a, fid, surface, &before_a, cuts, &b) {
             let single = HashMap::from_iter([piece]);
