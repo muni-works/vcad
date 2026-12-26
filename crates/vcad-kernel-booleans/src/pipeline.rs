@@ -4258,6 +4258,12 @@ pub(crate) fn brep_boolean(
                 _ => vec![curve.clone()],
             };
 
+            // On the cone itself a hole's section beside the tip is one cut,
+            // however many stretches of it reach the face.
+            let mut whole =
+                crate::cone_section::loop_beside_tip((&a, face_a), (&b, face_b), &curve);
+            let beside_tip = whole.is_some();
+
             let mut real_crossing = false;
             for single_curve in &curves_to_process {
                 // Trim curve to A's face boundary (for non-circle curves)
@@ -4344,6 +4350,14 @@ pub(crate) fn brep_boolean(
                     if shared.is_empty() || grazes(&a, face_a) || grazes(&b, face_b) {
                         continue;
                     }
+                    if let Some(whole) = whole.take() {
+                        let cut = (whole, Point3::origin(), Point3::origin());
+                        if split::is_conical_face(&a, face_a) {
+                            results_a.push(cut);
+                        } else {
+                            results_b.push(cut);
+                        }
+                    }
                 }
                 let line_curve = matches!(single_curve, ssi::IntersectionCurve::Line(_));
                 // A wall that merely ENDS on this face's plane (flush
@@ -4428,7 +4442,7 @@ pub(crate) fn brep_boolean(
                 );
 
                 let mut recorded_a = false;
-                let intervals_a: Vec<(f64, f64)> = if phantom_a {
+                let intervals_a: Vec<(f64, f64)> = if phantom_a || beside_tip && section_a {
                     Vec::new()
                 } else {
                     match &clipped_a {
@@ -4494,7 +4508,7 @@ pub(crate) fn brep_boolean(
                     segs_b.len()
                 );
                 let mut recorded_b = false;
-                let intervals_b: Vec<(f64, f64)> = if phantom_b {
+                let intervals_b: Vec<(f64, f64)> = if phantom_b || beside_tip && section_b {
                     Vec::new()
                 } else {
                     match &clipped_b {

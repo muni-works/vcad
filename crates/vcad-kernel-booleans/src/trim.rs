@@ -199,6 +199,22 @@ impl<'a> FaceProbe<'a> {
             .get_or_init(|| dedup_positions(&self.outer, 1e-6))
     }
 
+    /// Whether both rims of a band go all the way round, or leave out a
+    /// sector. Going along the outline, the first turns twice by a full turn,
+    /// less a step per rim if the rim's first corner isn't listed again.
+    fn outline_goes_all_round(&self) -> bool {
+        use std::f64::consts::{PI, TAU};
+        let topo = &self.brep.topology;
+        let surface = &self.brep.geometry.surfaces[topo.faces[self.face_id].surface_index];
+        let us = project_points_to_uv(surface.as_ref(), &self.outer);
+        let turns = us.iter().zip(us.iter().cycle().skip(1)).map(|(a, b)| {
+            let turn = (b.x - a.x).rem_euclid(TAU);
+            turn.min(TAU - turn)
+        });
+        let (total, widest) = turns.fold((0.0, 0.0_f64), |(t, w), turn| (t + turn, w.max(turn)));
+        (4.0 * PI - total) / 2.0 <= widest * 1.01
+    }
+
     fn full_wrap_contains(&self, p: &Point3) -> Option<bool> {
         self.band
             .get_or_init(|| crate::cyl_band::FullWrap::of(self.brep, self.face_id))
@@ -403,6 +419,7 @@ impl<'a> FaceProbe<'a> {
             let frozen_full_band = *self.full_band.get_or_init(|| {
                 std::env::var("VCAD_NO_VBAND").is_err()
                     && unique_verts.len() >= 8
+                    && self.outline_goes_all_round()
                     && surface
                         .as_any()
                         .downcast_ref::<vcad_kernel_geom::CylinderSurface>()
@@ -561,6 +578,7 @@ impl<'a> FaceProbe<'a> {
             // wide gap. Mirrors the cylinder branch's detection above.
             let frozen_full_band = *self.full_band.get_or_init(|| {
                 unique_verts.len() > 2
+                    && self.outline_goes_all_round()
                     && surface
                         .as_any()
                         .downcast_ref::<vcad_kernel_geom::ConeSurface>()
@@ -1420,11 +1438,9 @@ fn narrow_crossings(
 ) -> Vec<f64> {
     let topo = &brep.topology;
     let face = &topo.faces[face_id];
-    let Some(plane) = brep.geometry.surfaces[face.surface_index]
-        .as_any()
-        .downcast_ref::<vcad_kernel_geom::Plane>()
-    else {
-        return Vec::new();
+    let surface = brep.geometry.surfaces[face.surface_index].as_any();
+    let Some(plane) = surface.downcast_ref::<vcad_kernel_geom::Plane>() else {
+        return low_strip_crossings(line, face_id, brep, step);
     };
     let across = plane.normal_dir.into_inner().cross(line.direction);
     let len2 = line.direction.norm_squared();
@@ -1451,6 +1467,43 @@ fn narrow_crossings(
     hits.windows(2)
         .filter(|w| w[1] - w[0] > least && w[1] - w[0] <= step)
         .map(|w| 0.5 * (w[0] + w[1]))
+        .collect()
+}
+
+/// The same for a straight line up a round wall or cone: points within a strip
+/// too low for a step of `step` to be sure to land on it.
+fn low_strip_crossings(
+    line: &vcad_kernel_geom::Line3d,
+    face_id: FaceId,
+    brep: &BRepSolid,
+    step: f64,
+) -> Vec<f64> {
+    /// Points looked at within the strip.
+    const PROBES: usize = 16;
+    let topo = &brep.topology;
+    let face = &topo.faces[face_id];
+    let surface = brep.geometry.surfaces[face.surface_index].as_any();
+    let axis = if let Some(c) = surface.downcast_ref::<vcad_kernel_geom::CylinderSurface>() {
+        *c.axis.as_ref()
+    } else if let Some(c) = surface.downcast_ref::<vcad_kernel_geom::ConeSurface>() {
+        *c.axis.as_ref()
+    } else {
+        return Vec::new();
+    };
+    let rise = line.direction.dot(axis);
+    if rise.abs() < 1e-9 {
+        return Vec::new();
+    }
+    let (from, to) = topo
+        .loop_half_edges(face.outer_loop)
+        .map(|he| topo.vertices[topo.half_edges[he].origin].point - line.origin)
+        .map(|d| d.dot(axis) / rise)
+        .fold((f64::MAX, f64::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
+    if to - from > 4.0 * step {
+        return Vec::new();
+    }
+    (0..PROBES)
+        .map(|i| from + (to - from) * (i as f64 + 0.5) / PROBES as f64)
         .collect()
 }
 
@@ -1786,5 +1839,76 @@ mod tests {
 
         let segments = trim_curve_to_face(&IntersectionCurve::Empty, face_id, &brep, 100);
         assert!(segments.is_empty());
+    }
+
+    /// A cone's side between the heights `z.0` and `z.1`, its slope 45°, over
+    /// the angles `turn` in steps of a 64th.
+    fn cone_piece(z: (f64, f64), turn: (f64, f64)) -> (BRepSolid, FaceId) {
+        use vcad_kernel_math::{Dir3, Vec3};
+        use vcad_kernel_topo::{Orientation, ShellType, Topology};
+        let step = std::f64::consts::TAU / 64.0;
+        let n = ((turn.1 - turn.0) / step).ceil() as usize;
+        let at = |k: usize, z: f64| {
+            let u = turn.0 + (turn.1 - turn.0) * k as f64 / n as f64;
+            Point3::new(z * u.cos(), z * u.sin(), z)
+        };
+        let low = (0..=n).map(|k| at(k, z.0));
+        let outline: Vec<Point3> = low.chain((0..=n).rev().map(|k| at(k, z.1))).collect();
+        let mut topology = Topology::new();
+        let edges: Vec<_> = outline
+            .iter()
+            .map(|p| {
+                let v = topology.add_vertex(*p);
+                topology.add_half_edge(v)
+            })
+            .collect();
+        let outer = topology.add_loop(&edges);
+        let mut geometry = vcad_kernel_geom::GeometryStore::new();
+        let surface = geometry.add_surface(Box::new(vcad_kernel_geom::ConeSurface {
+            apex: Point3::origin(),
+            axis: Dir3::new_normalize(Vec3::new(0.0, 0.0, 1.0)),
+            ref_dir: Dir3::new_normalize(Vec3::new(1.0, 0.0, 0.0)),
+            half_angle: std::f64::consts::FRAC_PI_4,
+        }));
+        let face = topology.add_face(outer, surface, Orientation::Forward);
+        let shell = topology.add_shell(vec![face], ShellType::Outer);
+        let solid_id = topology.add_solid(shell);
+        let solid = BRepSolid {
+            topology,
+            geometry,
+            solid_id,
+        };
+        (solid, face)
+    }
+
+    /// A ring of a cone that leaves out a few degrees isn't a full ring.
+    #[test]
+    fn a_small_gap_in_a_ring_is_outside() {
+        use std::f64::consts::TAU;
+        let (ring, face) = cone_piece((20.0, 22.0), (0.2, TAU - 0.2));
+        let at = |u: f64| Point3::new(21.0 * u.cos(), 21.0 * u.sin(), 21.0);
+        for u in [0.0, 0.15, -0.15] {
+            assert!(!point_in_face(&ring, face, &at(u)), "{u}");
+        }
+        for u in [0.25, 1.0, 3.0, 6.0] {
+            assert!(point_in_face(&ring, face, &at(u)), "{u}");
+        }
+    }
+
+    /// A line up a cone crosses a strip far lower than the step between the
+    /// points looked at.
+    #[test]
+    fn a_line_crosses_a_low_strip() {
+        let (strip, face) = cone_piece((20.0, 20.02), (0.5, 2.5));
+        let (sin, cos) = 1.3_f64.sin_cos();
+        let line = vcad_kernel_geom::Line3d {
+            origin: Point3::origin(),
+            direction: vcad_kernel_math::Vec3::new(cos, sin, 1.0),
+        };
+        let curve = IntersectionCurve::Line(line);
+        let cut = trim_curve_to_face(&curve, face, &strip, 64);
+        assert_eq!(cut.len(), 1);
+        assert!((cut[0].t_start - 20.0).abs() < 1e-4, "{}", cut[0].t_start);
+        assert!((cut[0].t_end - 20.02).abs() < 1e-4, "{}", cut[0].t_end);
     }
 }

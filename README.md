@@ -97,7 +97,7 @@ The method, its limits and every measurement are in
 
 ## Built with it
 
-[Rose](https://github.com/muni-works/rose), Municipal Robotics' humanoid, is
+[Rook](https://github.com/muni-works/rook), Municipal Robotics' humanoid, is
 designed in vcad: every link and bracket is a loon program. The papers'
 shared benchmark is one of its shoulder plates.
 
