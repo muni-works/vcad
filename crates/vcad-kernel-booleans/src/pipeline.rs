@@ -205,11 +205,11 @@ fn closed_loop_inside_planar_face(
     // It may touch the outer boundary from inside in a single point.
     let mut touching = outline.iter().filter(|p| touches(&rim, p));
     let at_rim = touching.next();
+    let probe = trim::FaceProbe::new(solid, face_id);
     let inside = touching.next().is_none()
-        && outline.iter().all(|p| {
-            at_rim.is_some_and(|q| p == q)
-                || trim::point_in_face(solid, face_id, p) && !touches(&holes, p)
-        });
+        && outline
+            .iter()
+            .all(|p| at_rim.is_some_and(|q| p == q) || probe.contains(p) && !touches(&holes, p));
     inside.then(|| outline.to_vec())
 }
 
@@ -804,6 +804,7 @@ fn clear_of_boundary(
     loops: Vec<Vec<Point3>>,
 ) -> Vec<Vec<Point3>> {
     let face = &solid.topology.faces[face_id];
+    let probe = trim::FaceProbe::new(solid, face_id);
     let rim = loop_edges_of(solid, face.outer_loop);
     let holes: Segments = (face.inner_loops.iter())
         .flat_map(|&lp| loop_edges_of(solid, lp))
@@ -831,7 +832,7 @@ fn clear_of_boundary(
                 rim.iter()
                     .any(|(r, s)| point_to_segment(&l[k], r, s) < 1e-6)
             }) && (0..l.len()).all(|i| {
-                (single == Some(i) || trim::point_in_face(solid, face_id, &l[i]))
+                (single == Some(i) || probe.contains(&l[i]))
                     && !touches(&holes, corner(i), corner(i + 1))
             })
         })
@@ -1079,6 +1080,7 @@ fn clip_to_face(
     segments: &[(Point3, Point3)],
 ) -> Vec<(Point3, Point3)> {
     const TOL: f64 = 1e-6;
+    let probe = trim::FaceProbe::new(solid, face_id);
     let boundary = face_boundary(solid, face_id);
     let Some((_, normal)) = face_plane(solid, face_id) else {
         return Vec::new();
@@ -1126,7 +1128,7 @@ fn clip_to_face(
             if boundary
                 .iter()
                 .all(|(r, s)| point_to_segment(&mid, r, s) > TOL)
-                && trim::point_in_face(solid, face_id, &mid)
+                && probe.contains(&mid)
             {
                 inside.push((from, to));
             }
@@ -2658,18 +2660,19 @@ fn cut_patch_along_outlines(
             .iter()
             .any(|(r, s)| point_to_segment(p, r, s) < RISE)
     };
+    let probe = trim::FaceProbe::new(solid, face_id);
     let inside: Segments = edges
         .iter()
         .filter(|(p, q)| {
             let m = middle(p, q);
-            trim::point_in_face(solid, face_id, &m) && ![*p, *q, m].iter().all(on_edge)
+            probe.contains(&m) && ![*p, *q, m].iter().all(on_edge)
         })
         .copied()
         .collect();
     if inside.is_empty() {
         // The tool passes this piece by, unless one of its corners is in it.
         return !edges.iter().any(|(p, q)| {
-            let within = |p: &Point3| !on_edge(p) && trim::point_in_face(solid, face_id, p);
+            let within = |p: &Point3| !on_edge(p) && probe.contains(p);
             within(p) || within(q)
         });
     }
@@ -3051,13 +3054,25 @@ fn coplanar_surfaces(
             })
             .collect()
     };
-    let theirs = planes(other);
+    // Parallel normals have the same tilt, whichever way they point. Sorted by
+    // it, only a few planes are left to compare each one with.
+    let tilt = |n: &vcad_kernel_math::Vec3| 0.6 * n.x.abs() + 0.3 * n.y.abs() + 0.1 * n.z.abs();
+    let mut theirs: Vec<_> = planes(other)
+        .into_iter()
+        .map(|(_, o, n)| (tilt(&n), o, n))
+        .collect();
+    theirs.sort_by(|a, b| a.0.total_cmp(&b.0));
     planes(solid)
         .into_iter()
         .filter(|(_, origin, normal)| {
-            theirs.iter().any(|(_, o, n)| {
-                normal.cross(n).norm() < 1e-9 && (*o - *origin).dot(*normal).abs() < 1e-6
-            })
+            let own = tilt(normal);
+            let from = theirs.partition_point(|(t, _, _)| *t < own - 1e-8);
+            theirs[from..]
+                .iter()
+                .take_while(|(t, _, _)| *t <= own + 1e-8)
+                .any(|(_, o, n)| {
+                    normal.cross(n).norm() < 1e-9 && (*o - *origin).dot(*normal).abs() < 1e-6
+                })
         })
         .map(|(index, _, _)| index)
         .collect()

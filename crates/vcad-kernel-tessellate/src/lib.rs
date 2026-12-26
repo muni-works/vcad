@@ -1847,16 +1847,18 @@ pub fn prune_redundant_patches(mesh: &mut TriangleMesh) {
     if ntri == 0 {
         return;
     }
-    let q = |x: f32| (x as f64 * 1e5).round() as i64;
-    let vkey = |i: u32| {
-        let k = i as usize * 3;
-        (
-            q(mesh.vertices[k]),
-            q(mesh.vertices[k + 1]),
-            q(mesh.vertices[k + 2]),
-        )
-    };
-    type EdgeKey = ((i64, i64, i64), (i64, i64, i64));
+    let q = |x: &f32| (f64::from(*x) * 1e5).round() as i64;
+    // Vertices in one place count as one.
+    let mut places: vcad_kernel_math::hash::HashMap<[i64; 3], u32> =
+        vcad_kernel_math::hash::HashMap::default();
+    let place: Vec<u32> = (mesh.vertices.as_chunks::<3>().0.iter())
+        .map(|v| {
+            let next = places.len() as u32;
+            *places.entry([q(&v[0]), q(&v[1]), q(&v[2])]).or_insert(next)
+        })
+        .collect();
+    let vkey = |i: u32| place[i as usize];
+    type EdgeKey = (u32, u32);
     // Each entry is (canonical edge, direction sign) so the ledger can
     // track the directed net alongside the use count — a same-winding
     // double cover shows up only in the net.

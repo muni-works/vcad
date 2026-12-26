@@ -40,11 +40,10 @@ thread_local! {
 }
 
 /// Runs `f` with booleans failing with [`BooleanError::NotExact`] where they
-/// would replace a wrong exact result with the mesh boolean.
+/// would go to the mesh boolean, or offer to swap a torn exact result for it.
 ///
 /// The mesh boolean of a large part takes far longer than the exact one, for
-/// nothing if the caller goes on another way without an exact result. A result
-/// can still come back as a mesh.
+/// nothing if the caller goes on another way without an exact result.
 pub fn exact_only<T>(f: impl FnOnce() -> T) -> T {
     /// Puts the setting back, also when `f` panics.
     struct Restore(bool);
@@ -705,7 +704,11 @@ fn boolean_op_reported_untimed(
     // triangle faces and its face-pair stages blow up quadratically — a
     // two-cut chain through a spherical pocket used to produce 246k
     // triangles in 21 s. Go straight to the mesh boolean.
+    let exact_only = EXACT_ONLY.with(std::cell::Cell::get);
     if crate::mesh::is_triangle_soup(solid_a) || crate::mesh::is_triangle_soup(solid_b) {
+        if exact_only {
+            return Err(BooleanError::NotExact);
+        }
         let mesh_a = tessellate_brep(solid_a, segments);
         let mesh_b = tessellate_brep(solid_b, segments);
         let result = mesh_fallback(&mesh_a, &mesh_b, op, &quadrics, false)?;
@@ -721,6 +724,9 @@ fn boolean_op_reported_untimed(
     // Not where only a small patch of the facets is near the other part: that
     // is quick, and the part stays exact.
     let on_triangles = |reason| {
+        if exact_only {
+            return Err(BooleanError::NotExact);
+        }
         let mesh_a = tessellate_brep(solid_a, segments);
         let mesh_b = tessellate_brep(solid_b, segments);
         let result = mesh_fallback(&mesh_a, &mesh_b, op, &quadrics, false)?;
@@ -915,7 +921,7 @@ fn boolean_op_reported_untimed(
             // trusted even though it kept its surfaces.
             return Ok(keep(result));
         };
-        if EXACT_ONLY.with(std::cell::Cell::get) {
+        if exact_only {
             return Err(BooleanError::NotExact);
         }
         let alt = closed_mesh_fallback(mesh_a, mesh_b, op, &quadrics, segments);
@@ -1104,6 +1110,9 @@ fn boolean_op_reported_untimed(
     };
     if result_open_edges == 0 && result_structure.overused_edges == 0 {
         return Ok(keep(result));
+    }
+    if exact_only {
+        return Err(BooleanError::NotExact);
     }
     // A result the missed-cut probe condemned is the wrong solid. Whatever
     // happens below, if it is kept it must say so.
@@ -1400,7 +1409,9 @@ fn difference_left_tool_material(
 /// [`mesh_fallback`] of two operands that are not soup, closed if either mesh
 /// boolean closes it: the refined one leaves a few edges open now and then
 /// where the conforming one, which cuts only where the operands cross, does
-/// not. Without a closed one the refined result stands.
+/// not. The same where the refined one closes, but with edges that have more
+/// than two faces: the next cut of a chain can't take such an operand as it is
+/// and shatters it. Without a better one the refined result stands.
 fn closed_mesh_fallback(
     mesh_a: &TriangleMesh,
     mesh_b: &TriangleMesh,
@@ -1408,48 +1419,55 @@ fn closed_mesh_fallback(
     quadrics: &QuadricCtx,
     segments: u32,
 ) -> Result<BooleanResult, BooleanError> {
+    // How many edges have more than two faces, for a closed result.
     let closed = |r: &Result<BooleanResult, BooleanError>| {
-        r.as_ref().is_ok_and(|r| {
-            let mesh = r.to_mesh(segments);
-            !mesh.indices.is_empty()
-                && mesh.boundary_edges().is_empty()
-                && crate::mesh_report(&mesh).open_edges == 0
-        })
+        let mesh = r.as_ref().ok()?.to_mesh(segments);
+        let report = crate::mesh_report(&mesh);
+        (!mesh.indices.is_empty() && mesh.boundary_edges().is_empty() && report.open_edges == 0)
+            .then_some(report.overused_edges)
     };
     let refined = mesh_fallback(mesh_a, mesh_b, op, quadrics, true);
-    if closed(&refined) {
+    let refined_overused = closed(&refined);
+    if refined_overused == Some(0) {
         return refined;
     }
     let conforming = mesh_fallback(mesh_a, mesh_b, op, quadrics, false);
-    if closed(&conforming) {
-        return conforming;
+    match closed(&conforming) {
+        Some(0) => conforming,
+        Some(_) if refined_overused.is_none() => conforming,
+        _ => refined,
     }
-    refined
 }
 
 /// The conforming boolean of two operands of which one isn't a closed
-/// manifold yet, for where the BSP boolean left `open` edges. An earlier
-/// fallback's result closes only once its seams are repaired, which every
-/// export does last; a cut into it before that has nothing closed to cut.
-/// Kept if it closes and holds the same volume as the open result.
+/// manifold yet. An earlier fallback's result closes only once its seams are
+/// repaired, which every export does last; a cut into it before that has
+/// nothing closed to cut. `None` if the repair changes the shape of an operand,
+/// or nothing at all.
 fn conformed_after_repair(
     mesh_a: &TriangleMesh,
     mesh_b: &TriangleMesh,
     op: BooleanOp,
-    open: &TriangleMesh,
 ) -> Option<TriangleMesh> {
-    if std::env::var_os("VCAD_NO_CONFORMING_BOOLEAN").is_some() {
+    let volume = crate::validate::mesh_signed_volume;
+    let mut changed = false;
+    let mut repaired = |mesh: &TriangleMesh| {
+        let mut fixed = mesh.clone();
+        vcad_kernel_tessellate::repair_watertightness(&mut fixed);
+        if fixed.indices == mesh.indices && fixed.vertices == mesh.vertices {
+            return Some(fixed);
+        }
+        changed = true;
+        let (new, old) = (volume(&fixed), volume(mesh));
+        ((new - old).abs() <= SAME_VOLUME * old.abs()
+            && mesh_surface_deviation(mesh, &fixed).is_some_and(|apart| apart <= SAME_SURFACE))
+        .then_some(fixed)
+    };
+    let (a, b) = (repaired(mesh_a)?, repaired(mesh_b)?);
+    if !changed {
         return None;
     }
-    let repaired = |mesh: &TriangleMesh| {
-        let mut mesh = mesh.clone();
-        vcad_kernel_tessellate::repair_watertightness(&mut mesh);
-        mesh
-    };
-    let out = crate::mesh::conform::conforming_csg(&repaired(mesh_a), &repaired(mesh_b), op)?;
-    let volume = crate::validate::mesh_signed_volume;
-    let (new, old) = (volume(&out), volume(open));
-    (validate_boolean_result(&out).is_ok() && (new - old).abs() <= 1e-3 * old.abs()).then_some(out)
+    crate::mesh::conform::conforming_csg(&a, &b, op)
 }
 
 /// Mesh-CSG fallback: combine the operand tessellations with the BSP
@@ -1490,8 +1508,14 @@ fn mesh_fallback_untimed(
     // here too fixed one case (chain-17) and broke two
     // (sliv-cube-overlap-t2-i, tan-cyl-inscribed-u) whose near-coincident
     // operand vertices the soup wrapper then welds.
+    //
+    // An operand that is not closed is repaired and cut the same way before
+    // that, or the triangles double with every cut of a chain.
     let conformed = (!refine && std::env::var_os("VCAD_NO_CONFORMING_BOOLEAN").is_none())
-        .then(|| crate::mesh::conform::conforming_csg(mesh_a, mesh_b, op))
+        .then(|| {
+            crate::mesh::conform::conforming_csg(mesh_a, mesh_b, op)
+                .or_else(|| conformed_after_repair(mesh_a, mesh_b, op))
+        })
         .flatten()
         .filter(|m| validate_boolean_result(m).is_ok());
     let mut out = match conformed {
@@ -1505,11 +1529,6 @@ fn mesh_fallback_untimed(
             // normals, so it must be decided before any repair deletes or
             // moves anything.
             quadrics.project_mesh(&mut out);
-            if !refine && !out.boundary_edges().is_empty() {
-                if let Some(closed) = conformed_after_repair(mesh_a, mesh_b, op, &out) {
-                    out = closed;
-                }
-            }
             out
         }
     };
@@ -2056,6 +2075,22 @@ mod tests {
         assert_eq!(crate::mesh_report(&cut).open_edges, 0);
         let volume = crate::validate::mesh_signed_volume(&cut);
         assert!((volume - 1840.0).abs() < 0.5, "volume {volume}");
+    }
+
+    /// Who asks for an exact result only gets none of triangles, and doesn't wait
+    /// for a mesh boolean: a cut of a triangle part, and one refused for its
+    /// crowded face.
+    #[test]
+    fn only_an_exact_result_is_no_mesh_boolean() {
+        let prism = vcad_kernel_primitives::make_prism;
+        let part = crate::mesh::mesh_to_brep(&tessellate_brep(&prism(90, 20.0, 5.0), 32));
+        let tool = prism(6, 5.0, 5.0);
+        let crowded = (prism(400, 20.0, 5.0), prism(390, 21.0, 5.0));
+        for (a, b) in [(&part, &tool), (&crowded.0, &crowded.1)] {
+            let cut = || boolean_op_reported(a, b, BooleanOp::Difference, 32);
+            assert!(matches!(exact_only(cut), Err(BooleanError::NotExact)));
+            assert!(cut().is_ok());
+        }
     }
 
     /// Two outlines on one plane: with 400 corners each, their lines would cut
