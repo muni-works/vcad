@@ -3243,8 +3243,7 @@ fn cut_chain(base: Solid, tools: &[Solid]) -> Result<Solid, EvalError> {
     let mut unconfirmed = None;
 
     if let Some(merged) = union_all(tools, batch_budget()) {
-        let batched = base.difference(&merged);
-        if batched.fidelity() == SolidFidelity::Analytic {
+        if let Some(batched) = base.exact_difference(&merged) {
             // A base that is open itself (an imported surface, say) has
             // its gap from there, not from this cut.
             batched_gap = batched.wide_crack().filter(|_| base.wide_crack().is_none());

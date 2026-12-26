@@ -655,46 +655,57 @@ fn overlap_prediction_agrees(
     let lo = [0, 1, 2].map(|c| min_a[c].max(min_b[c]));
     let hi = [0, 1, 2].map(|c| max_a[c].min(max_b[c]));
     let span = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    let n = PROBES_PER_AXIS;
-    let (overlap, cell) = if span.iter().all(|&s| s > 0.0) {
-        let box_vol = span[0] * span[1] * span[2];
-        let mut inside = 0usize;
-        for i in 0..n {
-            for j in 0..n {
-                for k in 0..n {
-                    let frac = |t: usize| (t as f64 + 0.5) / n as f64;
-                    let p = Point3::new(
-                        lo[0] + span[0] * frac(i),
-                        lo[1] + span[1] * frac(j),
-                        lo[2] + span[2] * frac(k),
-                    );
-                    if idx_a.contains(&p) && idx_b.contains(&p) {
-                        inside += 1;
-                    }
-                }
-            }
+    let agrees = |points: &mut dyn ExactSizeIterator<Item = [f64; 3]>| {
+        let count = points.len();
+        let (overlap, cell) = if span.iter().all(|&s| s > 0.0) {
+            let cell = span[0] * span[1] * span[2] / count as f64;
+            let inside = points
+                .map(|f| {
+                    Point3::new(
+                        lo[0] + span[0] * f[0],
+                        lo[1] + span[1] * f[1],
+                        lo[2] + span[2] * f[2],
+                    )
+                })
+                .filter(|p| idx_a.contains(p) && idx_b.contains(p))
+                .count();
+            (cell * inside as f64, cell)
+        } else {
+            (0.0, 0.0)
+        };
+        let predicted = match op {
+            BooleanOp::Union => va + vb - overlap,
+            BooleanOp::Difference => va - overlap,
+            BooleanOp::Intersection => overlap,
+        };
+        // The estimate's error scales with the overlap, not with the part; the
+        // operand term covers tessellation differences between the operand
+        // meshes and the result's.
+        let slack = OVERLAP_RTOL * overlap + 3.0 * cell + OPERAND_RTOL * va.max(vb);
+        if std::env::var_os("VCAD_BOOLEAN_WARN").is_some() {
+            eprintln!(
+                "vcad boolean: {op:?} overlap oracle ({count} probes): |A| {va:.1} |B| {vb:.1} \
+                 overlap {overlap:.1} predicted {predicted:.1} got {got:.1} slack {slack:.1}"
+            );
         }
-        let cell = box_vol / (n * n * n) as f64;
-        (cell * inside as f64, cell)
-    } else {
-        (0.0, 0.0)
+        (got - predicted).abs() <= slack
     };
-    let predicted = match op {
-        BooleanOp::Union => va + vb - overlap,
-        BooleanOp::Difference => va - overlap,
-        BooleanOp::Intersection => overlap,
-    };
-    // The estimate's error scales with the overlap, not with the part; the
-    // operand term covers tessellation differences between the operand
-    // meshes and the result's.
-    let slack = OVERLAP_RTOL * overlap + 3.0 * cell + OPERAND_RTOL * va.max(vb);
-    if std::env::var_os("VCAD_BOOLEAN_WARN").is_some() {
-        eprintln!(
-            "vcad boolean: {op:?} overlap oracle: |A| {va:.1} |B| {vb:.1} overlap {overlap:.1} \
-             predicted {predicted:.1} got {got:.1} slack {slack:.1}"
-        );
-    }
-    (got - predicted).abs() <= slack
+    let n = PROBES_PER_AXIS;
+    let frac = |t: usize| (t as f64 + 0.5) / n as f64;
+    let mut grid = (0..n * n * n).map(|t| [frac(t / (n * n)), frac(t / n % n), frac(t % n)]);
+    // The rows of a grid can all pass beside a thin overlap: a flange let
+    // 1.2 mm into the wall round a hole read as no overlap at all.
+    agrees(&mut grid) || agrees(&mut (0..FINE_PROBES).map(scattered))
+}
+
+/// How many scattered probes settle an overlap the grid disagrees about.
+const FINE_PROBES: usize = 16 * PROBES_PER_AXIS * PROBES_PER_AXIS * PROBES_PER_AXIS;
+
+/// Point `i` of an even scatter over the unit cube that never falls into rows
+/// (multiples of the powers of the root of x⁴ = x + 1).
+fn scattered(i: usize) -> [f64; 3] {
+    const ROOT: f64 = 1.220_744_084_605_759_5;
+    [ROOT, ROOT * ROOT, ROOT * ROOT * ROOT].map(|g| (0.5 + (i + 1) as f64 / g).fract())
 }
 
 /// Volume the operation's set semantics predict from `n³` point probes of
@@ -840,6 +851,44 @@ mod tests {
             &mesh_b,
             BooleanOp::Difference
         ));
+    }
+
+    /// A flange let into the wall round a hole overlaps it by a ring 1.2 mm
+    /// wide and 1.5 mm deep. Every row of the probe grid misses that ring; the
+    /// union is right all the same, and the two pieces just put together are
+    /// not.
+    #[test]
+    fn a_thin_ring_of_overlap_is_measured() {
+        let plate = {
+            let block = translated(make_cube(90.0, 90.0, 20.0), -45.0, -45.0, 0.0);
+            let hole = translated(make_cylinder(36.0, 30.0, SEGMENTS), 0.0, 0.0, -5.0);
+            crate::boolean_op(&block, &hole, BooleanOp::Difference, SEGMENTS)
+                .ok()
+                .and_then(|r| r.into_brep())
+                .expect("a plate with a hole")
+        };
+        let flange = {
+            let disc = translated(make_cylinder(37.2, 5.0, SEGMENTS), 0.0, 0.0, 18.5);
+            let hole = translated(make_cylinder(30.0, 9.0, SEGMENTS), 0.0, 0.0, 16.0);
+            crate::boolean_op(&disc, &hole, BooleanOp::Difference, SEGMENTS)
+                .ok()
+                .and_then(|r| r.into_brep())
+                .expect("a flange")
+        };
+        let mesh_a = tessellate_brep(&plate, SEGMENTS);
+        let mesh_b = tessellate_brep(&flange, SEGMENTS);
+        let (a, b) = (MeshRayIndex::new(&mesh_a), MeshRayIndex::new(&mesh_b));
+        let (va, vb) = (mesh_signed_volume(&mesh_a), mesh_signed_volume(&mesh_b));
+        let ring = std::f64::consts::PI * (37.2f64.powi(2) - 36.0f64.powi(2)) * 1.5;
+        let ok = |got| overlap_prediction_agrees(got, &mesh_a, &mesh_b, &a, &b, BooleanOp::Union);
+        assert!(ok(va + vb - ring));
+        assert!(!ok(va + vb + 2.0 * ring));
+        assert!(!ok(va));
+        let points: Vec<_> = (0..FINE_PROBES).map(scattered).collect();
+        for axis in 0..3 {
+            let mean = points.iter().map(|p| p[axis]).sum::<f64>() / points.len() as f64;
+            assert!((mean - 0.5).abs() < 1e-3, "axis {axis}: {mean}");
+        }
     }
 
     /// The confirming pass only acquits: a result that is wholesale wrong

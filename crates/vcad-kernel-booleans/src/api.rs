@@ -29,6 +29,32 @@ pub enum BooleanError {
     /// Two ways of cutting beside a hole gave two different closed solids, and
     /// nothing settled which one is right (see `recut_beside_holes`).
     Unsettled,
+    /// The exact result is wrong, and the caller has no use for the mesh
+    /// boolean (see [`exact_only`]).
+    NotExact,
+}
+
+thread_local! {
+    /// Whether the caller has no use for the mesh boolean.
+    static EXACT_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with booleans failing with [`BooleanError::NotExact`] where they
+/// would replace a wrong exact result with the mesh boolean.
+///
+/// The mesh boolean of a large part takes far longer than the exact one, for
+/// nothing if the caller goes on another way without an exact result. A result
+/// can still come back as a mesh.
+pub fn exact_only<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the setting back, also when `f` panics.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXACT_ONLY.with(|on| on.set(self.0));
+        }
+    }
+    let _restore = Restore(EXACT_ONLY.with(|on| on.replace(true)));
+    f()
 }
 
 impl std::fmt::Display for BooleanError {
@@ -42,6 +68,7 @@ impl std::fmt::Display for BooleanError {
                 f,
                 "the tool overlaps the part, but neither the exact nor the mesh cut removed it"
             ),
+            BooleanError::NotExact => write!(f, "the boolean has no exact result"),
             BooleanError::Unsettled => write!(
                 f,
                 "cutting beside a hole gave two different solids, and the mesh boolean \
@@ -55,9 +82,10 @@ impl std::error::Error for BooleanError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             BooleanError::Ssi(e) => Some(e),
-            BooleanError::InvalidResult(_) | BooleanError::LostCut | BooleanError::Unsettled => {
-                None
-            }
+            BooleanError::InvalidResult(_)
+            | BooleanError::LostCut
+            | BooleanError::Unsettled
+            | BooleanError::NotExact => None,
         }
     }
 }
@@ -799,6 +827,9 @@ fn boolean_op_reported_untimed(
             // trusted even though it kept its surfaces.
             return Ok(keep(result));
         };
+        if EXACT_ONLY.with(std::cell::Cell::get) {
+            return Err(BooleanError::NotExact);
+        }
         let alt = closed_mesh_fallback(mesh_a, mesh_b, op, &quadrics, segments);
         // Callers make the uncut target of an error. Where that is proven to
         // miss the cut, whether the mesh cut failed or lost it as well, say so
