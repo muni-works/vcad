@@ -7270,7 +7270,9 @@ fn tessellate_conical_face(
             .map(height)
             .fold((f64::MAX, f64::MIN), |(l, h), z| (l.min(z), h.max(z)));
         if face.inner_loops.is_empty() && high - low < MICRO_DEFECT_EDGE {
-            if let Some(mesh) = tessellate_cone_sliver(cone, &verts, PI / 4.0, reversed) {
+            if let Some(mesh) = tessellate_cone_sliver(cone, &verts, PI / 4.0, reversed)
+                .or_else(|| tessellate_cone_low_band(cone, &verts, reversed))
+            {
                 return mesh;
             }
         }
@@ -7495,6 +7497,110 @@ fn tessellate_cone_sliver(
         mesh.normals.extend([n.x, n.y, n.z].map(|x| x as f32));
     }
     for [a, b, c] in tris {
+        mesh.indices
+            .extend(if reversed { [a, c, b] } else { [a, b, c] });
+    }
+    Some(mesh)
+}
+
+/// Tessellate a very low band that reaches part of the way around a cone and
+/// whose ends are no plain rulings.
+///
+/// Where a step a few thousandths high crosses a countersink, a slanted wall
+/// can end the band, and its cut brings points of its own. The outline is read
+/// as two chains from its first angle to its last and the strip between them
+/// is filled with the outline's own points. `None` for an outline that turns
+/// back on itself or goes all the way around.
+fn tessellate_cone_low_band(
+    cone: &vcad_kernel_geom::ConeSurface,
+    verts: &[Point3],
+    reversed: bool,
+) -> Option<TriangleMesh> {
+    let axis = *cone.axis.as_ref();
+    let ref_dir = *cone.ref_dir.as_ref();
+    let y_dir = axis.cross(ref_dir);
+    let mut outline = verts.to_vec();
+    outline.dedup_by(|a, b| (*a - *b).norm() <= 1e-12);
+    while outline.len() > 1 && (outline[0] - outline[outline.len() - 1]).norm() <= 1e-12 {
+        outline.pop();
+    }
+    let n = outline.len();
+    if n < 3 {
+        return None;
+    }
+    // Angle around the axis, followed from point to point.
+    let angle = |p: &Point3| {
+        let d = *p - cone.apex;
+        d.dot(y_dir).atan2(d.dot(ref_dir))
+    };
+    let turn = |from: f64, to: f64| (to - from + PI).rem_euclid(2.0 * PI) - PI;
+    let mut around = vec![angle(&outline[0])];
+    for p in &outline[1..] {
+        let last = around[around.len() - 1];
+        around.push(last + turn(last, angle(p)));
+    }
+    let closing = around[n - 1] + turn(around[n - 1], around[0]);
+    if (closing - around[0]).abs() > 1e-6 {
+        return None;
+    }
+    let by_angle = |a: &usize, b: &usize| around[*a].total_cmp(&around[*b]);
+    let first = (0..n).min_by(by_angle)?;
+    let last = (0..n).max_by(by_angle)?;
+    let walk = |step: usize| -> Vec<usize> {
+        let mut at = first;
+        let mut chain = vec![at];
+        while at != last {
+            at = (at + step) % n;
+            chain.push(at);
+        }
+        chain
+    };
+    let (ahead, back) = (walk(1), walk(n - 1));
+    let rises = |chain: &[usize]| {
+        chain
+            .windows(2)
+            .all(|w| around[w[1]] >= around[w[0]] - 1e-9)
+    };
+    if !rises(&ahead) || !rises(&back) {
+        return None;
+    }
+    // Which of the two is nearer the tip: the sign of the area between them.
+    let along = |i: usize| (outline[i] - cone.apex).dot(axis);
+    let under = |chain: &[usize]| -> f64 {
+        let area = |w: &[usize]| (around[w[1]] - around[w[0]]) * (along(w[0]) + along(w[1]));
+        chain.windows(2).map(area).sum()
+    };
+    let (low, high) = if under(&ahead) <= under(&back) {
+        (ahead, back)
+    } else {
+        (back, ahead)
+    };
+
+    let mut mesh = TriangleMesh::new();
+    for (p, u) in outline.iter().zip(&around) {
+        let up = (*p - cone.apex).dot(axis).signum();
+        let n = cone.half_angle.cos() * (u.cos() * ref_dir + u.sin() * y_dir)
+            - axis * (up * cone.half_angle.sin());
+        let n = if reversed { -n } else { n };
+        mesh.vertices.extend([p.x, p.y, p.z].map(|x| x as f32));
+        mesh.normals.extend([n.x, n.y, n.z].map(|x| x as f32));
+    }
+    let (mut i, mut j) = (0, 0);
+    while i + 1 < low.len() || j + 1 < high.len() {
+        let low_next =
+            j + 1 == high.len() || (i + 1 < low.len() && around[low[i + 1]] <= around[high[j + 1]]);
+        let tri = if low_next {
+            i += 1;
+            [low[i - 1], low[i], high[j]]
+        } else {
+            j += 1;
+            [low[i], high[j], high[j - 1]]
+        };
+        // The chains share their ends.
+        if tri[0] == tri[2] || tri[1] == tri[2] {
+            continue;
+        }
+        let [a, b, c] = tri.map(|k| k as u32);
         mesh.indices
             .extend(if reversed { [a, c, b] } else { [a, b, c] });
     }
