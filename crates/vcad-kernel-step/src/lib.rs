@@ -44,6 +44,7 @@
 //! ```
 
 mod assembly;
+mod crossing;
 mod edge_use;
 mod entities;
 mod error;

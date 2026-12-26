@@ -171,6 +171,23 @@ pub fn open_step_parts(step: &[u8]) -> Result<Vec<OpenPart>, String> {
         .collect())
 }
 
+/// Read a written STEP file back the way an import does and name the solids
+/// that come back open.
+pub fn parts_read_back_open(step: &[u8]) -> Result<Vec<OpenPart>, String> {
+    let read = vcad_kernel::vcad_kernel_step::read_step_from_buffer_with_report(step)
+        .map_err(|e| format!("the written STEP can't be read back: {e}"))?;
+    Ok(read
+        .solids
+        .into_iter()
+        .zip(read.names)
+        .filter_map(|(brep, name)| {
+            let mesh = vcad_kernel::Solid::from_brep(brep).to_mesh(32);
+            let name = name.as_deref().unwrap_or("unnamed");
+            open_part(name, &mesh.vertices, &mesh.indices)
+        })
+        .collect())
+}
+
 /// An error naming the open parts, or `Ok` if there are none.
 pub fn refuse_open(open: &[OpenPart]) -> Result<(), String> {
     if open.is_empty() {
@@ -239,5 +256,6 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].edges, 4);
         assert!(open[0].longest >= 10.0, "{:?}", open[0]);
+        assert_eq!(parts_read_back_open(&step).unwrap()[0].edges, 4);
     }
 }

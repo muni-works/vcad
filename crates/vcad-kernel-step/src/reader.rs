@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use vcad_kernel_math::hash::{HashMap, HashSet};
 
+use crate::crossing::crossed_faces;
 use crate::entities::{
     curves::{parse_curve, StepCurve},
     parse_advanced_face, parse_edge_curve, parse_edge_loop, parse_manifold_solid_brep,
@@ -33,6 +34,12 @@ fn arc_sample_count(sweep: f64) -> usize {
     let segments = (sweep.abs() * ARC_SEGMENTS_PER_TURN / std::f64::consts::TAU).ceil() as usize;
     segments.saturating_sub(1).clamp(CURVE_SAMPLE_COUNT, 128)
 }
+
+/// How much shorter the pieces of an arc get each time a face's outlines
+/// still cross, and how short they get at most. 1024 to a full turn keeps a
+/// circle of radius 30 within 0.0002 mm.
+const FINER_STEP: usize = 4;
+const FINEST: usize = 16;
 
 /// Hard ceilings on how much topology we will try to parse from a single
 /// STEP solid. They exist purely to keep a malicious file from pinning the
@@ -184,6 +191,9 @@ pub struct SolidImportReport {
     /// a closed solid. It tessellates and exports, but has no volume and
     /// cannot take part in booleans. `solid_id` is then the shell's id.
     pub open_shell: bool,
+    /// Flat faces whose outlines cross, also with their arcs cut as finely as
+    /// the reader goes. They can't be meshed, so the solid is open there.
+    pub crossed_faces: usize,
 }
 
 impl SolidImportReport {
@@ -217,13 +227,17 @@ impl StepImportReport {
         self.solids.iter().map(|s| s.skipped_faces.len()).sum()
     }
 
-    /// Human-readable warning summary, or `None` when the import is clean.
+    /// Human-readable warning summary, or `None` when there is nothing to
+    /// warn about.
     pub fn summary(&self) -> Option<String> {
-        if self.is_clean() {
-            return None;
-        }
         let mut lines = Vec::new();
         for s in &self.solids {
+            if s.crossed_faces > 0 {
+                lines.push(format!(
+                    "solid #{}: the outlines of {} flat face(s) cross each other, the imported surface is open there",
+                    s.solid_id, s.crossed_faces
+                ));
+            }
             if s.skipped_faces.is_empty() {
                 continue;
             }
@@ -240,7 +254,7 @@ impl StepImportReport {
                 ));
             }
         }
-        Some(lines.join("\n"))
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 }
 
@@ -637,6 +651,9 @@ pub(crate) struct StepReader<'a> {
     /// For subdivided curved edges: maps (STEP edge ID, orientation) to
     /// an ordered chain of half-edge IDs that replace the single original.
     subdivided_edges: HashMap<(u64, bool), Vec<HalfEdgeId>>,
+    /// Curved edges cut into this many times more pieces than usual, because
+    /// the outlines of a flat face crossed otherwise.
+    finer: HashMap<u64, usize>,
     /// Millimetres per file length unit (1.0 when the file declares mm or
     /// declares nothing).
     length_scale: f64,
@@ -653,6 +670,7 @@ impl<'a> StepReader<'a> {
             half_edge_map: HashMap::default(),
             surface_map: HashMap::default(),
             subdivided_edges: HashMap::default(),
+            finer: HashMap::default(),
             length_scale: length_unit_mm(file),
             progress: None,
         }
@@ -764,13 +782,6 @@ impl<'a> StepReader<'a> {
         let mut solids = Vec::new();
         let mut report = StepImportReport::default();
         for entity_id in solid_ids {
-            // Reset maps for each solid
-            self.vertex_map.clear();
-            self.edge_map.clear();
-            self.half_edge_map.clear();
-            self.surface_map.clear();
-            self.subdivided_edges.clear();
-
             let (solid, solid_report) = self.read_solid(entity_id)?;
             solids.push(solid);
             report.solids.push(solid_report);
@@ -838,8 +849,59 @@ impl<'a> StepReader<'a> {
         &mut self,
         solid_id: u64,
     ) -> Result<(BRepSolid, SolidImportReport), StepError> {
+        self.finer.clear();
+        // The arcs of each face that crossed at some point, and those that
+        // stay as they are because shorter pieces didn't cure their face.
+        let mut tried: HashMap<usize, HashSet<u64>> = HashMap::default();
+        let mut given_up: HashSet<u64> = HashSet::default();
+        loop {
+            let (solid, mut report) = self.read_solid_once(solid_id)?;
+            let topo = &solid.topology;
+            let mut arc_of = HashMap::default();
+            for (&(edge, _), chain) in &self.subdivided_edges {
+                for &he in chain {
+                    if let Some(piece) = topo.half_edges[he].edge {
+                        arc_of.insert(piece, edge);
+                    }
+                }
+            }
+            let crossed = crossed_faces(&solid, &arc_of);
+            let given_up_before = given_up.len();
+            let mut shorten = HashSet::default();
+            for (face, arcs) in &crossed {
+                let tried = tried.entry(*face).or_default();
+                tried.extend(arcs);
+                if arcs.iter().any(|&arc| self.pieces_factor(arc) >= FINEST) {
+                    given_up.extend(tried.iter());
+                } else {
+                    shorten.extend(arcs);
+                }
+            }
+            shorten.retain(|arc| !given_up.contains(arc));
+            if shorten.is_empty() && given_up.len() == given_up_before {
+                report.crossed_faces = crossed.len();
+                return Ok((solid, report));
+            }
+            self.finer.retain(|arc, _| !given_up.contains(arc));
+            for arc in shorten {
+                *self.finer.entry(arc).or_insert(1) *= FINER_STEP;
+            }
+        }
+    }
+
+    fn read_solid_once(
+        &mut self,
+        solid_id: u64,
+    ) -> Result<(BRepSolid, SolidImportReport), StepError> {
         use vcad_kernel_math::hash::HashSet;
 
+        // Later readings of the same solid don't count as progress.
+        let first_reading = self.finer.is_empty();
+        self.vertex_map.clear();
+        self.edge_map.clear();
+        self.half_edge_map.clear();
+        self.surface_map.clear();
+        self.subdivided_edges.clear();
         let mut topo = Topology::new();
         let mut geom = GeometryStore::new();
 
@@ -1024,7 +1086,7 @@ impl<'a> StepReader<'a> {
 
         for &face_id in &step_shell.face_ids {
             self.check_cancelled()?;
-            if let Some(p) = self.progress {
+            if let Some(p) = self.progress.filter(|_| first_reading) {
                 p.tick();
             }
             if skipped_faces.contains(&face_id) {
@@ -1327,6 +1389,11 @@ impl<'a> StepReader<'a> {
             .insert((edge.id, !oe.orientation), rev_chain);
     }
 
+    /// How many times more pieces than usual a curved edge is cut into.
+    fn pieces_factor(&self, edge_id: u64) -> usize {
+        self.finer.get(&edge_id).copied().unwrap_or(1)
+    }
+
     /// Compute intermediate 3D sample points along a curved edge.
     ///
     /// Returns a list of `VertexId`s (not including the start/end vertices)
@@ -1399,7 +1466,7 @@ impl<'a> StepReader<'a> {
             -s
         };
 
-        let n = arc_sample_count(sweep);
+        let n = (arc_sample_count(sweep) + 1) * self.pieces_factor(edge.id) - 1;
         let mut mid_vids = Vec::with_capacity(n);
         for i in 1..=n {
             let frac = i as f64 / (n + 1) as f64;
@@ -1431,7 +1498,7 @@ impl<'a> StepReader<'a> {
         end_v: u64,
     ) -> Vec<VertexId> {
         let (t_min, t_max) = curve.domain();
-        let n = CURVE_SAMPLE_COUNT;
+        let n = (CURVE_SAMPLE_COUNT + 1) * self.pieces_factor(edge.id) - 1;
         let pts: Vec<_> = (1..=n)
             .map(|i| curve.evaluate(t_min + (t_max - t_min) * (i as f64 / (n + 1) as f64)))
             .collect();

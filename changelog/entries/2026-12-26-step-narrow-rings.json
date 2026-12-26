@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-26-step-narrow-rings",
+  "version": "0.11.0",
+  "date": "2026-12-26",
+  "category": "fix",
+  "title": "STEP import: very narrow rings stay closed",
+  "summary": "A part with a flat ring only hundredths of a millimetre wide came in open. It now reads closed. After a STEP export, the CLI reads the file back and warns if it comes back open.",
+  "features": ["step", "import", "export"],
+  "mcpTools": []
+}

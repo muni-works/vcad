@@ -3646,6 +3646,17 @@ fn write_step_checked(
         );
     }
 
+    // Last, read the file the way an import does. The checks above are about
+    // the file, so a part that comes back open may still be right in it.
+    if degraded_roots.is_empty() && edge_use.is_watertight() && crossed.is_empty() {
+        for part in vcad_eval::closed::parts_read_back_open(&buffer).map_err(anyhow::Error::msg)? {
+            eprintln!(
+                "warning: vcad reads this STEP file back with an open surface: {part}. \
+                 Check it in another CAD program before you use it."
+            );
+        }
+    }
+
     std::fs::write(output, buffer)?;
     // Count what was actually serialized rather than what was evaluated, so
     // the caller's message can't drift from the file if the guard above ever
@@ -3753,10 +3764,14 @@ fn import_step(input: &PathBuf, output: &PathBuf, name: Option<String>) -> Resul
     // occurrence, named after it, coloured from the file's STYLED_ITEMs.
     let read = vcad_kernel::vcad_kernel_step::read_step_with_report(input)?;
     if let Some(summary) = read.report.summary() {
-        eprintln!(
-            "warning: STEP import skipped {} face(s) with unsupported surface types:",
-            read.report.total_skipped_faces()
-        );
+        let skipped = read.report.total_skipped_faces();
+        if skipped > 0 {
+            eprintln!(
+                "warning: STEP import skipped {skipped} face(s) with unsupported surface types:"
+            );
+        } else {
+            eprintln!("warning: this STEP file can't be read completely:");
+        }
         eprintln!("{summary}");
     }
     let open = read.report.open_shell_count();
