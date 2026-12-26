@@ -220,13 +220,13 @@ fn chain_limit(chain: &Chain, u: f64, from_right: bool) -> f64 {
 /// vertex strictly inside, verbatim. A chain vertex within `U_EPS` of an
 /// endpoint is absorbed into the endpoint (no duplicates).
 fn cut_chain(chain: &Chain, a: f64, b: f64) -> Chain {
-    let mut out: Chain = vec![(a, chain_interp(chain, a))];
+    let mut out: Chain = vec![(a, chain_limit(chain, a, true))];
     for &(u, v) in chain {
         if u > a + U_EPS && u < b - U_EPS {
             out.push((u, v));
         }
     }
-    out.push((b, chain_interp(chain, b)));
+    out.push((b, chain_limit(chain, b, false)));
     out
 }
 
@@ -239,7 +239,7 @@ fn cut_chain_wrap(chain: &Chain, a: f64, b: f64) -> Chain {
         return cut_chain(chain, a, b);
     }
     // [a, end) from the chain tail, then [start, b − 2π] shifted +2π.
-    let mut out: Chain = vec![(a, chain_interp(chain, a))];
+    let mut out: Chain = vec![(a, chain_limit(chain, a, true))];
     for &(u, v) in chain {
         if u > a + U_EPS && u < end - U_EPS {
             out.push((u, v));
@@ -255,7 +255,7 @@ fn cut_chain_wrap(chain: &Chain, a: f64, b: f64) -> Chain {
             out.push((u + 2.0 * PI, v));
         }
     }
-    out.push((b, chain_interp(chain, b2.max(start))));
+    out.push((b, chain_limit(chain, b2.max(start), false)));
     out
 }
 
@@ -956,14 +956,14 @@ fn envelope_chain(
     chain_wraps: bool,
     take_min: bool,
 ) -> Chain {
-    let chain_val = |u: f64| -> f64 {
+    let chain_val = |u: f64, from_right: bool| -> f64 {
         if chain_wraps {
             let end = chain[chain.len() - 1].0;
             if u > end + U_EPS {
-                return chain_interp(chain, chain[0].0 + (u - end));
+                return chain_limit(chain, chain[0].0 + (u - end), from_right);
             }
         }
-        chain_interp(chain, u)
+        chain_limit(chain, u, from_right)
     };
     // A sparse chain (an analytic seam loop or 4-corner rectangle, < 8
     // nodes) has no explicit polyline to conform to — treat every grid
@@ -983,16 +983,16 @@ fn envelope_chain(
         }
         false
     };
-    let env = |u: f64| -> f64 {
+    let env = |u: f64, from_right: bool| -> f64 {
         let fv = f.eval(u);
-        let cv = chain_val(u);
+        let cv = chain_val(u, from_right);
         if take_min {
             fv.min(cv)
         } else {
             fv.max(cv)
         }
     };
-    let mut out: Chain = vec![(a, env(a))];
+    let mut out: Chain = vec![(a, env(a, true))];
     // A wrapped region ([a, b] extending past the parent's period end)
     // needs the +2π translates of the grid nodes too.
     let translated: Vec<f64> = if b > grid[grid.len() - 1] + U_EPS {
@@ -1007,8 +1007,14 @@ fn envelope_chain(
         if u <= a + U_EPS || u >= b - U_EPS {
             continue;
         }
+        // An upright edge has two corners.
+        let (before, after) = (env(u, false), env(u, true));
+        if (before - after).abs() > V_EPS {
+            out.extend([(u, before), (u, after)]);
+            continue;
+        }
         let fv = f.eval(u);
-        let cv = chain_val(u);
+        let cv = chain_val(u, false);
         let f_wins = if take_min {
             fv <= cv + V_EPS
         } else {
@@ -1021,10 +1027,10 @@ fn envelope_chain(
         };
         let emit = (f_wins && f.has_node(u)) || (c_wins && chain_node(u)) || (f_wins && c_wins);
         if emit {
-            out.push((u, env(u)));
+            out.push((u, before));
         }
     }
-    out.push((b, env(b)));
+    out.push((b, env(b, false)));
     out
 }
 
@@ -1098,20 +1104,22 @@ pub(crate) fn split_band_by_profile(
     refined.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     refined.dedup_by(|a, b| (*a - *b).abs() < U_EPS);
 
-    let fv: Vec<f64> = refined.iter().map(|&u| f.eval(u)).collect();
-    let lo_v: Vec<f64> = refined.iter().map(|&u| band.lo_at(u)).collect();
-    let hi_v: Vec<f64> = refined.iter().map(|&u| band.hi_at(u)).collect();
+    // The two regions' reach just before and just after each grid node.
+    let (mut below_r, mut above_r) = (Vec::new(), Vec::new());
+    for &u in &refined {
+        let fv = f.eval(u);
+        let [before, after] = [false, true].map(|from_right| {
+            (
+                chain_limit(&band.lo, u, from_right),
+                chain_limit(&band.hi, u, from_right),
+            )
+        });
+        below_r.push([before, after].map(|(lo, hi)| (lo, hi.min(fv))));
+        above_r.push([before, after].map(|(lo, hi)| (lo.max(fv), hi)));
+    }
 
-    // Region widths on the grid.
-    let below_w: Vec<f64> = (0..refined.len())
-        .map(|i| fv[i].min(hi_v[i]) - lo_v[i])
-        .collect();
-    let above_w: Vec<f64> = (0..refined.len())
-        .map(|i| hi_v[i] - fv[i].max(lo_v[i]))
-        .collect();
-
-    let below = extract_regions(band, f, &refined, &below_w, true);
-    let above = extract_regions(band, f, &refined, &above_w, false);
+    let below = extract_regions(band, f, &refined, &below_r, true);
+    let above = extract_regions(band, f, &refined, &above_r, false);
 
     // A real split leaves material on both sides; otherwise the profile
     // missed the band (entirely above or below it).
@@ -1169,8 +1177,8 @@ pub(crate) fn band_area(b: &CylBand) -> f64 {
 }
 
 /// Extract the maximal positive-width sub-bands of one side of a profile
-/// split. `widths[i]` is the region's height at `grid[i]`; `take_min`
-/// selects the below side (`lo ≤ v ≤ min(f, hi)`) vs the above side
+/// split. `reach[i]` is the region's low and high end just before and just
+/// after `grid[i]`; `take_min` selects the below side (`lo ≤ v ≤ min(f, hi)`) vs the above side
 /// (`max(f, lo) ≤ v ≤ hi`). Each region's chains are built by slicing the
 /// surviving parent chain verbatim and taking the provenance-preserving
 /// envelope for the profile-bounded side.
@@ -1178,11 +1186,26 @@ fn extract_regions(
     band: &CylBand,
     f: &CylProfile,
     grid: &[f64],
-    widths: &[f64],
+    reach: &[[(f64, f64); 2]],
     take_min: bool,
 ) -> Vec<CylBand> {
     let n = grid.len();
-    let positive: Vec<bool> = widths.iter().map(|&w| w > V_EPS).collect();
+    // Whether the region goes on from one node to the next, and whether it goes
+    // on through a node: at an upright edge it can stop dead or start.
+    let open: Vec<bool> = reach
+        .windows(2)
+        .map(|w| {
+            let ((a, b), (c, d)) = (w[0][1], w[1][0]);
+            b - a > V_EPS || d - c > V_EPS
+        })
+        .collect();
+    let through = |before: (f64, f64), after: (f64, f64)| {
+        before.1.min(after.1) - before.0.max(after.0) > V_EPS
+    };
+    let mut joined: Vec<bool> = reach.iter().map(|r| through(r[0], r[1])).collect();
+    let seam = band.full_wrap && through(reach[n - 1][0], reach[0][1]);
+    joined[0] = seam;
+    joined[n - 1] = seam;
 
     // Slice a parent rim to [a, b]. A sparse rim (analytic seam loop /
     // 4-corner rectangle) is densified at the analysis-grid columns — it
@@ -1241,71 +1264,45 @@ fn extract_regions(
         }
     };
 
-    if positive.iter().all(|&p| p) {
+    if open.iter().all(|&o| o) && joined[1..n - 1].iter().all(|&j| j) && (seam || !band.full_wrap) {
         // Region spans the whole interval — a single band, preserving wrap.
         return vec![make(grid[0], grid[n - 1], band.full_wrap)];
     }
-    if positive.iter().all(|&p| !p) {
-        return Vec::new();
-    }
 
-    if band.full_wrap {
-        // Circular run extraction on the m unique nodes (grid's final node
-        // duplicates the first angle at +2π).
-        let m = n - 1;
-        // Find a non-positive node to anchor the scan.
-        let anchor = (0..m).find(|&i| !positive[i]).unwrap_or(0);
-        let mut out = Vec::new();
-        let mut k = 0usize;
-        while k < m {
-            let idx = (anchor + k) % m;
-            if !positive[idx] {
-                k += 1;
-                continue;
-            }
-            // Positive circular run starting at idx.
-            let run_start = k;
-            let mut run_len = 0usize;
-            while run_len < m && positive[(anchor + run_start + run_len) % m] {
-                run_len += 1;
-            }
-            // Bounding pinch nodes on either side.
-            let s = run_start - 1; // anchor is non-positive, so run_start ≥ 1
-            let e = run_start + run_len; // first non-positive after the run
-            let unwrap_at = |k: usize| -> f64 {
-                let idx = (anchor + k) % m;
-                let turns = ((anchor + k) / m) as f64;
-                grid[idx] + turns * 2.0 * PI
-            };
-            let (a, b) = (unwrap_at(s), unwrap_at(e));
-            if b > a + U_EPS {
-                out.push(make(a, b, false));
-            }
-            k = run_start + run_len;
-        }
-        out
+    // Runs of open stretches, starting where nothing goes through. The grid's
+    // last node is a full wrap's first, one turn up.
+    let m = n - 1;
+    let anchor = if band.full_wrap {
+        (0..m).find(|&i| !joined[i]).unwrap_or(0)
     } else {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < n {
-            if !positive[i] {
-                i += 1;
-                continue;
-            }
-            let mut j = i;
-            while j < n && positive[j] {
-                j += 1;
-            }
-            // Include bounding pinch nodes when present.
-            let s = i.saturating_sub(1);
-            let e = j.min(n - 1);
-            if grid[e] > grid[s] + U_EPS {
-                out.push(make(grid[s], grid[e], false));
-            }
-            i = j;
+        0
+    };
+    let at = |k: usize| grid[(anchor + k) % m] + ((anchor + k) / m) as f64 * 2.0 * PI;
+    let end_of = |k: usize| {
+        if band.full_wrap {
+            at(k)
+        } else {
+            grid[k]
         }
-        out
+    };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < m {
+        if !open[(anchor + k) % m] {
+            k += 1;
+            continue;
+        }
+        let start = k;
+        k += 1;
+        while k < m && open[(anchor + k) % m] && joined[(anchor + k) % m] {
+            k += 1;
+        }
+        let (a, b) = (end_of(start), end_of(k));
+        if b > a + U_EPS {
+            out.push(make(a, b, false));
+        }
     }
+    out
 }
 
 /// Split a band at a constant angle (a vertical intersection line at
@@ -1474,6 +1471,18 @@ pub(crate) fn realize_bands(
     new_faces
 }
 
+/// Whether an outline has an edge straight along the wall's axis.
+pub(crate) fn has_upright_edge(brep: &BRepSolid, face_id: FaceId, outline: &[Point3]) -> bool {
+    let Some((cyl, _)) = parse_band(brep, face_id) else {
+        return false;
+    };
+    outline.windows(2).any(|w| {
+        let ((u, v), (s, t)) = (uv_of(&w[0], &cyl), uv_of(&w[1], &cyl));
+        let turn = (s - u + PI).rem_euclid(2.0 * PI) - PI;
+        turn.abs() < U_EPS && (t - v).abs() > 1e-6
+    })
+}
+
 /// Cut a wall in two along an outline that runs all the way round it with
 /// upright steps on the way. `None` for any other outline: one without steps is
 /// a profile, see [`split_cylindrical_face_by_sampled`].
@@ -1594,6 +1603,16 @@ pub(crate) fn split_conical_face_by_section(
     let (cone, band) = parse_band(brep, face_id)?;
     let closed = points.len() > 3 && (points[0] - points[points.len() - 1]).norm() < 1e-9;
     let profile = if closed {
+        let turns: f64 = points
+            .windows(2)
+            .map(|w| {
+                let du = uv_of(&w[1], &cone).0 - uv_of(&w[0], &cone).0;
+                (du + PI).rem_euclid(2.0 * PI) - PI
+            })
+            .sum();
+        if turns.abs() < PI {
+            return split_by_patch(brep, face_id, points, true);
+        }
         profile_from_samples(&cone, points)?
     } else {
         let mut us: Vec<f64> = Vec::with_capacity(points.len() + 64);
@@ -2718,7 +2737,8 @@ pub(crate) fn split_cylindrical_face_by_outline(
     split_by_patch(brep, face_id, outline, true)
 }
 
-/// Half of a loop that reaches the band's boundary only on its way: the half
+/// Half of a loop that runs along the band's boundary for only a part of its
+/// length, on its way or from one of its ends: the half
 /// with the boundary's own nodes in that stretch, and where the stretch starts
 /// and ends in it.
 fn meet_rim(half: &Chain, rim: &Chain, wanted: bool) -> Option<(Chain, usize, usize)> {
@@ -2728,7 +2748,7 @@ fn meet_rim(half: &Chain, rim: &Chain, wanted: bool) -> Option<(Chain, usize, us
     }
     let from = half.iter().position(on)?;
     let to = half.iter().rposition(on)?;
-    if from == 0 || to + 1 == half.len() || to == from || !half[from..=to].iter().all(on) {
+    if from == 0 && to + 1 == half.len() || to == from || !half[from..=to].iter().all(on) {
         return None;
     }
     let (start, end) = (half[from], half[to]);
@@ -2771,12 +2791,12 @@ fn split_by_patch(
     }
     // Loop points on the surface (a loop from another cylinder sits on this
     // one to SSI accuracy).
-    let tol_r = 1e-6 * cyl.radius.max(1.0);
     let mut uv: Vec<(f64, f64)> = Vec::with_capacity(points.len());
     for p in points {
         let d = *p - cyl.center;
-        let radial = d - d.dot(cyl.axis.as_ref()) * *cyl.axis.as_ref();
-        if (radial.norm() - cyl.radius).abs() > tol_r {
+        let v = d.dot(cyl.axis.as_ref());
+        let radius = cyl.radius + cyl.slope * v;
+        if ((d - v * *cyl.axis.as_ref()).norm() - radius).abs() > 1e-6 * radius.max(1.0) {
             {
                 return None;
             }
@@ -2860,6 +2880,10 @@ fn split_by_patch(
         pts
     };
     if !pts.iter().any(inside) {
+        let turned: Chain = pts.iter().map(|&(u, v)| (u - 2.0 * PI, v)).collect();
+        if !band.full_wrap && [&pts, &turned].iter().any(|c| clips_corner(c, &band)) {
+            return None;
+        }
         return Some(SplitResult {
             sub_faces: vec![face_id],
         });
@@ -2950,8 +2974,14 @@ fn split_by_patch(
     // Ends of the halves where the loop has an edge at its extreme: the
     // outline reaches the band's boundary with the half between them.
     let between = |c: &Chain| -> Chain {
-        let first = c.iter().take_while(|p| p.0 - ua <= U_EPS).count() - 1;
-        let last = c.iter().rev().take_while(|p| ub - p.0 <= U_EPS).count();
+        // Without the stretch along the boundary it may not start at `ua`.
+        let first = c.iter().take_while(|p| p.0 - ua <= U_EPS).count().max(1) - 1;
+        let last = c
+            .iter()
+            .rev()
+            .take_while(|p| ub - p.0 <= U_EPS)
+            .count()
+            .max(1);
         c[first..=(c.len() - last).max(first)].to_vec()
     };
     let along = |c: &Chain, rim: &dyn Fn(f64) -> f64| {
@@ -3015,8 +3045,20 @@ fn split_by_patch(
         }
     };
     let (free_lower, free_upper) = (off_rim(&lower, meets_lo), off_rim(&upper, meets_hi));
-    if (!at_lo && inner(&free_lower).iter().any(|p| low(p) || high(p)))
-        || (!at_hi && inner(&free_upper).iter().any(|p| low(p) || high(p)))
+    // Where one half runs along the boundary, the other may come down to it at
+    // the corner they share.
+    let corner = |c: &Chain, p: &(f64, f64)| {
+        [c[0], c[c.len() - 1]]
+            .iter()
+            .any(|q| (q.0 - p.0).abs() < 1e-9 && (q.1 - p.1).abs() < 1e-9)
+    };
+    let crosses = |c: &Chain, other: &Chain, other_on_rim: bool| {
+        inner(c)
+            .iter()
+            .any(|p| (low(p) || high(p)) && !(other_on_rim && corner(other, p)))
+    };
+    if (!at_lo && crosses(&free_lower, &upper, at_hi))
+        || (!at_hi && crosses(&free_upper, &lower, at_lo))
     {
         {
             return None;
@@ -3130,13 +3172,23 @@ fn split_by_patch(
         }
     }
 
+    realize_polys(brep, face_id, &cyl, &polys)
+}
+
+/// Replace a face by the pieces its (u, v) outline was cut into.
+fn realize_polys(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    cyl: &Wall,
+    polys: &[Chain],
+) -> Option<SplitResult> {
     let surface_index = brep.topology.faces[face_id].surface_index;
     let orientation = brep.topology.faces[face_id].orientation;
     let shell = brep.topology.faces[face_id].shell;
     let mut new_faces = Vec::with_capacity(polys.len());
     let mut vertices: Option<crate::split::VertexLookup> = None;
-    for poly in &polys {
-        let mut loop_pts: Vec<Point3> = poly.iter().map(|&(u, v)| point_at(&cyl, u, v)).collect();
+    for poly in polys {
+        let mut loop_pts: Vec<Point3> = poly.iter().map(|&(u, v)| point_at(cyl, u, v)).collect();
         loop_pts.dedup_by(|a, b| (*a - *b).norm() < 1e-12);
         if loop_pts.len() > 1 && (loop_pts[0] - loop_pts[loop_pts.len() - 1]).norm() < 1e-12 {
             loop_pts.pop();
@@ -3149,7 +3201,7 @@ fn split_by_patch(
             let all: Vec<Point3> = polys
                 .iter()
                 .flatten()
-                .map(|&(u, v)| point_at(&cyl, u, v))
+                .map(|&(u, v)| point_at(cyl, u, v))
                 .collect();
             crate::split::VertexLookup::near(brep, 1e-9, &all)
         });
@@ -3182,6 +3234,250 @@ fn split_by_patch(
     Some(SplitResult {
         sub_faces: new_faces,
     })
+}
+
+/// A closed loop on a wall as (u, v), without its repeated first point, if it
+/// lies on the wall and doesn't go round it.
+fn loop_on_wall(cyl: &Wall, points: &[Point3]) -> Option<Chain> {
+    let turn = |du: f64| (du + PI).rem_euclid(2.0 * PI) - PI;
+    let mut out: Chain = Vec::with_capacity(points.len());
+    for p in points {
+        let d = *p - cyl.center;
+        let radial = d - d.dot(cyl.axis.as_ref()) * *cyl.axis.as_ref();
+        if (radial.norm() - cyl.radius).abs() > 1e-6 * cyl.radius.max(1.0) {
+            return None;
+        }
+        let (u, v) = uv_of(p, cyl);
+        let u = out.last().map_or(u, |q| q.0 + turn(u - q.0));
+        out.push((u, v));
+    }
+    let (first, last) = (*out.first()?, *out.last()?);
+    if (first.0 + turn(last.0 - first.0) - last.0).abs() > 1e-6 {
+        return None;
+    }
+    if (first.0 - last.0).abs() < U_EPS && (first.1 - last.1).abs() < 1e-12 {
+        out.pop();
+    }
+    Some(out)
+}
+
+/// Where the segments `p q` and `r s` cross, as the fraction along each.
+fn crossing(
+    (p, q): ((f64, f64), (f64, f64)),
+    (r, s): ((f64, f64), (f64, f64)),
+) -> Option<(f64, f64)> {
+    let (d, e) = ((q.0 - p.0, q.1 - p.1), (s.0 - r.0, s.1 - r.1));
+    let cross = d.0 * e.1 - d.1 * e.0;
+    if cross.abs() < 1e-15 {
+        return None;
+    }
+    let w = (r.0 - p.0, r.1 - p.1);
+    let (t, k) = (
+        (w.0 * e.1 - w.1 * e.0) / cross,
+        (w.0 * d.1 - w.1 * d.0) / cross,
+    );
+    let on = |x: f64| (-1e-9..=1.0 + 1e-9).contains(&x);
+    (on(t) && on(k)).then_some((t, k))
+}
+
+/// Whether a loop with no point of its own in a band still cuts a corner off
+/// it, by one straight segment.
+fn clips_corner(around: &Chain, band: &CylBand) -> bool {
+    let ends = [
+        (band.lo[0], band.hi[0]),
+        (band.lo[band.lo.len() - 1], band.hi[band.hi.len() - 1]),
+    ];
+    let sides: Vec<_> = [&band.lo, &band.hi]
+        .into_iter()
+        .flat_map(|c| c.windows(2).map(|w| (w[0], w[1])))
+        .chain(ends)
+        .collect();
+    let (lowest, highest) = sides.iter().fold((f64::MAX, f64::MIN), |(a, b), (p, q)| {
+        (a.min(p.1).min(q.1), b.max(p.1).max(q.1))
+    });
+    let next = around.iter().cycle().skip(1);
+    around.iter().zip(next).any(|(p, q)| {
+        if p.0.max(q.0) < band.u_start()
+            || p.0.min(q.0) > band.u_end()
+            || p.1.max(q.1) < lowest
+            || p.1.min(q.1) > highest
+        {
+            return false;
+        }
+        let met = sides
+            .iter()
+            .filter_map(|side| Some(crossing((*p, *q), *side)?.0));
+        let (from, to) = met.fold((f64::MAX, f64::MIN), |(a, b), t| (a.min(t), b.max(t)));
+        let (u, v) = {
+            let t = 0.5 * (from + to);
+            (p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1))
+        };
+        from < to && v > band.lo_at(u) + 1e-6 && v < band.hi_at(u) - 1e-6
+    })
+}
+
+/// Split a piece of a round wall by a loop that comes in over its edge, turns
+/// round within it and leaves again: a hole that ends inside a strip an
+/// earlier cut has left.
+///
+/// The piece within the loop is cut off. Where the loop turns, the rest is cut
+/// from there to the nearest corners beyond, so that every piece is a band
+/// again.
+pub(crate) fn split_cylindrical_face_by_turning_loop(
+    brep: &mut BRepSolid,
+    face_id: FaceId,
+    points: &[Point3],
+) -> Option<SplitResult> {
+    let (cyl, band) = parse_band(brep, face_id)?;
+    if band.full_wrap || points.len() < 8 {
+        return None;
+    }
+    let within = |&(u, v): &(f64, f64)| {
+        u > band.u_start() && u < band.u_end() && v > band.lo_at(u) && v < band.hi_at(u)
+    };
+    let around = loop_on_wall(&cyl, points)?;
+    let around = (-2..=2)
+        .map(|k| {
+            let by = 2.0 * PI * f64::from(k);
+            around.iter().map(|p| (p.0 + by, p.1)).collect::<Chain>()
+        })
+        .max_by_key(|c| {
+            (
+                c.iter().filter(|p| within(p)).count(),
+                clips_corner(c, &band),
+            )
+        })?;
+
+    // The outline, against the clock, and where the loop crosses it.
+    let near = |p: &(f64, f64), q: &(f64, f64)| {
+        ((p.0 - q.0) * cyl.radius).abs() < 1e-7 && (p.1 - q.1).abs() < 1e-7
+    };
+    let mut outline: Chain = band.lo.clone();
+    outline.extend(band.hi.iter().rev());
+    outline.dedup_by(|a, b| near(a, b));
+    if near(&outline[0], &outline[outline.len() - 1]) {
+        outline.pop();
+    }
+    let (n, m) = (around.len(), outline.len());
+    let mut met: Vec<(f64, f64, (f64, f64))> = Vec::new();
+    for i in 0..n {
+        let (p, q) = (around[i], around[(i + 1) % n]);
+        for j in 0..m {
+            let (r, s) = (outline[j], outline[(j + 1) % m]);
+            let Some((t, k)) = crossing((p, q), (r, s)) else {
+                continue;
+            };
+            let at = (r.0 + k * (s.0 - r.0), r.1 + k * (s.1 - r.1));
+            let at = [r, s].into_iter().find(|c| near(c, &at)).unwrap_or(at);
+            if !met.iter().any(|x| near(&x.2, &at)) {
+                met.push((i as f64 + t, j as f64 + k, at));
+            }
+        }
+    }
+    let [first, second] = met[..] else {
+        return None;
+    };
+    // The part of the loop from one crossing to the other that lies inside.
+    let part = |from: (f64, f64, (f64, f64)), to: (f64, f64, (f64, f64))| -> Chain {
+        let end = if to.0 > from.0 { to.0 } else { to.0 + n as f64 };
+        let mut out = vec![from.2];
+        let mut i = from.0.floor() as usize + 1;
+        while (i as f64) < end {
+            let p = around[i % n];
+            if !near(&p, &from.2) && !near(&p, &to.2) {
+                out.push(p);
+            }
+            i += 1;
+        }
+        out.push(to.2);
+        out
+    };
+    let inner = |c: &Chain| {
+        let middle = |w: &[(f64, f64)]| (0.5 * (w[0].0 + w[1].0), 0.5 * (w[0].1 + w[1].1));
+        c[1..c.len() - 1].iter().all(within) && within(&middle(&c[..2]))
+    };
+    let outer = |c: &Chain| !c[1..c.len() - 1].iter().any(within);
+    let (one, two) = (part(first, second), part(second, first));
+    let (way, from, to) = if inner(&one) && outer(&two) {
+        (one, first, second)
+    } else if inner(&two) && outer(&one) {
+        (two, second, first)
+    } else {
+        return None;
+    };
+    // The outline from one crossing on to the other, both ends included.
+    let along = |from: (f64, f64, (f64, f64)), to: (f64, f64, (f64, f64))| -> Chain {
+        let end = if to.1 > from.1 { to.1 } else { to.1 + m as f64 };
+        let mut out = vec![from.2];
+        let mut j = from.1.floor() as usize + 1;
+        while (j as f64) < end {
+            let p = outline[j % m];
+            if !near(&p, &from.2) && !near(&p, &to.2) {
+                out.push(p);
+            }
+            j += 1;
+        }
+        out.push(to.2);
+        out
+    };
+    let backwards = |c: &Chain| c[1..c.len() - 1].iter().rev().copied().collect::<Chain>();
+    let mut left = along(to, from);
+    left.extend(&way[1..way.len() - 1]);
+    let mut right = along(from, to);
+    right.extend(backwards(&way));
+    let area = |c: &Chain| -> f64 {
+        let next = c.iter().cycle().skip(1);
+        0.5 * c
+            .iter()
+            .zip(next)
+            .map(|(p, q)| p.0 * q.1 - q.0 * p.1)
+            .sum::<f64>()
+    };
+    let (whole, pieces) = (area(&outline), [area(&left), area(&right)]);
+    if pieces.iter().any(|a| *a < 1e-9) || (pieces[0] + pieces[1] - whole).abs() > 1e-9 {
+        return None;
+    }
+    // Going against the clock along the loop, its inside is on the left.
+    let (cut_off, rest) = if area(&around) > 0.0 {
+        (left, right)
+    } else {
+        (right, left)
+    };
+
+    let mut polys = vec![rest];
+    let by_u = |i: &usize, j: &usize| around[*i].0.total_cmp(&around[*j].0);
+    let (start, end) = (around[(0..n).min_by(by_u)?], around[(0..n).max_by(by_u)?]);
+    let inside = &way[1..way.len() - 1];
+    let mut ties: Vec<[(f64, f64); 2]> = Vec::new();
+    for chain in [&band.lo, &band.hi] {
+        if inside.contains(&start) {
+            ties.push([start, *chain.iter().rfind(|p| p.0 <= start.0 + U_EPS)?]);
+        }
+        if inside.contains(&end) {
+            ties.push([end, *chain.iter().find(|p| p.0 >= end.0 - U_EPS)?]);
+        }
+    }
+    for [from, to] in ties {
+        let found = polys.iter().enumerate().find_map(|(k, poly)| {
+            let i = poly.iter().position(|p| near(p, &from))?;
+            let j = poly.iter().position(|p| near(p, &to))?;
+            Some((k, i.min(j), i.max(j)))
+        });
+        let (k, i, j) = found?;
+        let poly = polys.swap_remove(k);
+        if j - i < 2 || i + poly.len() - j < 2 {
+            // Next to each other already.
+            polys.push(poly);
+            continue;
+        }
+        polys.push(poly[i..=j].to_vec());
+        polys.push([&poly[j..], &poly[..=i]].concat());
+    }
+    polys.push(cut_off);
+    if polys.iter().any(|p| area(p) < 0.0) {
+        return None;
+    }
+    realize_polys(brep, face_id, &cyl, &polys)
 }
 
 /// Split a cylindrical band face by a closed, NON-winding loop that crosses
@@ -3252,7 +3548,9 @@ pub(crate) fn split_cylindrical_face_by_open_loop(
     let ia = (0..n).min_by(|&i, &j| pts[i].0.total_cmp(&pts[j].0))?;
     let ib = (0..n).max_by(|&i, &j| pts[i].0.total_cmp(&pts[j].0))?;
     let (ua, ub) = (pts[ia].0, pts[ib].0);
-    if ub - ua < 1e-6 || ub - ua >= PI {
+    // A bar as wide as a pocket that enters it off its middle goes more than half
+    // round. Beyond the loop the branches need some of the turn to come back.
+    if ub - ua < 1e-6 || ub - ua > 2.0 * PI - 0.1 {
         return None;
     }
     let walk = |step: isize| -> Chain {
@@ -3378,6 +3676,10 @@ pub(crate) fn split_cylindrical_face_by_open_loop(
         }
     }
     if !changed {
+        let by = |turns: f64| pts.iter().map(|p| (p.0 + turns * 2.0 * PI, p.1)).collect();
+        if !band.full_wrap && (-2..=2).any(|k| clips_corner(&by(f64::from(k)), &band)) {
+            return None;
+        }
         // The loop misses this face's interior.
         return Some(SplitResult {
             sub_faces: vec![face_id],
@@ -3400,4 +3702,47 @@ pub(crate) fn split_cylindrical_face_by_open_loop(
     }
     band_dbg!("open-loop split {face_id:?} → {} faces", sub_faces.len());
     Some(SplitResult { sub_faces })
+}
+
+#[cfg(test)]
+mod wide_loop_tests {
+    use super::*;
+    use vcad_kernel_primitives::make_cylinder;
+
+    /// A bar of radius 3 enters a pocket of radius 3.8 off its middle: its loop
+    /// goes 200 degrees round. An earlier cut has left only a strip of the
+    /// pocket's wall there, and the loop runs right across it.
+    #[test]
+    fn a_loop_more_than_half_round_cuts_a_strip() {
+        let mut pocket = make_cylinder(3.8, 6.01, 96);
+        crate::freeze::freeze_circle_loops(&mut pocket, 96);
+        let wall = pocket
+            .topology
+            .faces
+            .keys()
+            .find(|&f| parse_band(&pocket, f).is_some())
+            .expect("a round wall");
+        let (cyl, band) = parse_band(&pocket, wall).unwrap();
+        let (_, rest) = split_band_at_u(&band, 2.3).unwrap();
+        let (strip, end) = split_band_at_u(&rest, 4.5).unwrap();
+        let faces = realize_bands(&mut pocket, wall, &cyl, &[strip.clone(), end]);
+        // The bar runs along y, 2.34 beside the pocket's middle.
+        let widest = (0.66f64 / 3.8).acos();
+        let half = |up: f64| {
+            (0..=120).map(move |k| {
+                let u = widest + (2.0 * PI - 2.0 * widest) * k as f64 / 120.0;
+                let x = 3.8 * u.cos() + 2.34;
+                (u, 3.01 + up * (9.0 - x * x).max(0.0).sqrt())
+            })
+        };
+        let mut around: Vec<Point3> = half(-1.0).map(|(u, v)| point_at(&cyl, u, v)).collect();
+        around.extend(half(1.0).rev().skip(1).map(|(u, v)| point_at(&cyl, u, v)));
+        let cut = split_cylindrical_face_by_open_loop(&mut pocket, faces[0], &around)
+            .expect("the loop crosses the strip");
+        assert_eq!(cut.sub_faces.len(), 3);
+        let area: f64 = (cut.sub_faces.iter())
+            .map(|&f| band_area(&parse_band(&pocket, f).unwrap().1))
+            .sum();
+        assert!((area - band_area(&strip)).abs() < 1e-6, "{area}");
+    }
 }

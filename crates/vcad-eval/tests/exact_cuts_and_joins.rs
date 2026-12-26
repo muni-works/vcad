@@ -213,7 +213,9 @@ fn a_lofted_pocket_runs_out_through_a_round_wall() {
          [translate -45 0 0 [cube 90 19 45]]]]",
         outlines.join(" ")
     );
-    closed(&made(&part), &part, 54787.2, 0.5);
+    // The drawing's own volume, counted in slices: 54786.4. The mesh of the
+    // round wall holds 2.7 more, between its chords.
+    closed(&made(&part), &part, 54786.4, 3.0);
 }
 
 /// A bore and the keyway block that touches it along one line, joined and cut
@@ -227,4 +229,216 @@ fn a_keyway_block_touches_its_bore() {
         volume,
         10.0,
     );
+}
+
+/// A block or pocket with `n` flat sides that lean: an `n`-sided outline at
+/// `x`, `z`, corners `low` from its centre, lofted to one `high` at `z + h`.
+fn leaning_sides(n: usize, [x, z]: [f64; 2], [low, high]: [f64; 2], h: f64) -> String {
+    let outline = |z: f64, r: f64| {
+        let corner = |i: usize| {
+            let a = std::f64::consts::TAU * i as f64 / n as f64 + 0.1;
+            format!("{:.4} {:.4}", r * a.cos(), r * a.sin())
+        };
+        let corners = (0..n).map(corner).collect::<Vec<_>>().join("  ");
+        format!("[sketch {x} 0 {z} 1 0 0 0 1 0 #[[polygon #[{corners}]]]]")
+    };
+    format!("[loft #[{} {}]]", outline(z, low), outline(z + h, high))
+}
+
+// The volumes below are counted in slices from the drawing, not by vcad.
+
+/// The hole's wall meets leaning flat sides, two or more of them at each end.
+#[test]
+fn a_round_hole_across_leaning_flat_sides() {
+    for (n, volume) in [(6, 3421.79), (12, 3973.90)] {
+        let block = leaning_sides(n, [0.0, 0.0], [12.0, 9.5], 12.0);
+        let hole = "[translate 0 0 6 [rotate 0 90 0 [cylinder 2.5 40]]]";
+        exact(&format!("[difference {hole} {block}]"), volume, 0.3);
+    }
+}
+
+/// A round recess from above, half beside the block: its wall is cut along
+/// the outline of the leaning sides, and by the block's top.
+#[test]
+fn a_round_recess_over_the_edge_of_leaning_flat_sides() {
+    for (n, x, volume) in [(6, 11, 3553.11), (24, 11, 4230.70), (6, 9, 3469.16)] {
+        let block = leaning_sides(n, [0.0, 0.0], [12.0, 9.5], 12.0);
+        let recess = format!("[translate {x} 0 6 [cylinder 4 20]]");
+        exact(&format!("[difference {recess} {block}]"), volume, 0.3);
+    }
+}
+
+/// A pocket with 24 leaning sides runs out through a round wall and its rim.
+#[test]
+fn a_pocket_with_leaning_sides_runs_out_over_a_rim() {
+    let pocket = leaning_sides(24, [6.0, 5.0], [6.0, 8.0], 10.0);
+    exact(
+        &format!("[difference {pocket} [cylinder 10 12]]"),
+        2984.22,
+        0.8,
+    );
+}
+
+/// Pieces of a ring on a disc as wide as the ring, two of them higher than the
+/// third. The disc's top is left inside the ring and between the pieces, where
+/// it has the ring's inner circle on its edge already.
+#[test]
+fn pieces_of_a_ring_stand_on_a_disc() {
+    let piece = |from: f64, to: f64, height: f64| {
+        let at = |r: f64, turn: f64| {
+            let (sin, cos) = turn.to_radians().sin_cos();
+            format!("{:.9} {:.9}", r * cos, r * sin)
+        };
+        format!(
+            "[extrude 0 0 {height} [sketch 0 0 1 1 0 0 0 1 0 #[[line {} {}] \
+             [arc {} {} 0 0 true] [line {} {}] [arc {} {} 0 0 false]]]]",
+            at(20.0, from),
+            at(37.0, from),
+            at(37.0, from),
+            at(37.0, to),
+            at(37.0, to),
+            at(20.0, to),
+            at(20.0, to),
+            at(20.0, from),
+        )
+    };
+    let disc = "[cylinder 37 5.6]";
+    let volume =
+        |turns: f64, above: f64| std::f64::consts::PI * (1369.0 - 400.0) * turns / 360.0 * above;
+    let whole = std::f64::consts::PI * 1369.0 * 5.6;
+    let high = format!("[union {} {disc}]", piece(-11.0, 57.0, 10.4));
+    // The coarse arc of the drawing lies on the disc's rim, not inside it.
+    exact(&high, whole + volume(68.0, 5.8), 12.0);
+    let both = format!("[union {} {high}]", piece(123.0, 191.0, 10.4));
+    exact(&both, whole + volume(136.0, 5.8), 12.0);
+    // The low piece reaches from one of them into the other.
+    let all = format!("[union {} {both}]", piece(50.0, 130.0, 5.5));
+    exact(&all, whole + volume(136.0, 5.8) + volume(66.0, 0.9), 12.0);
+    let faces = made(&high)
+        .as_brep()
+        .expect("true surfaces")
+        .topology
+        .faces
+        .len();
+    assert!(faces < 14, "{faces} faces: slivers between the arcs");
+}
+
+/// A hole beside the middle of a recess with a slanted rim drops partly
+/// through its floor and partly through the slope.
+#[test]
+fn a_hole_drops_into_the_slanted_rim_of_a_recess() {
+    // The rim is 20 wide at the floor, z 8, and 22 at the top, z 10.
+    let recess = "[difference [translate 0 0 8 [cone 20 22.5 2.5]] \
+         [translate -30 -30 0 [cube 60 60 10]]]";
+    // What two discs `d` apart share.
+    let shared = |r: f64, s: f64, d: f64| {
+        if d >= r + s {
+            return 0.0;
+        }
+        if d <= (r - s).abs() {
+            return std::f64::consts::PI * r.min(s).powi(2);
+        }
+        let part = |r: f64, s: f64| {
+            let c = (d * d + r * r - s * s) / (2.0 * d);
+            r * r * (c / r).acos() - c * (r * r - c * c).sqrt()
+        };
+        part(r, s) + part(s, r)
+    };
+    let cut = |z: f64, r: f64, d: f64| std::f64::consts::PI * r * r - shared(20.0 + z, r, d);
+    let frustum = std::f64::consts::PI * 2.0 / 3.0 * (400.0 + 440.0 + 484.0);
+    // Through the floor's edge, through the whole slope, in the slope alone,
+    // over the upper edge, and with a floor of its own above the recess's.
+    for (r, d, turn, bottom) in [
+        (3.0, 18.0, 0.0_f64, -1.0),
+        (3.0, 18.0, 157.5, -1.0),
+        (3.0, 21.0, 40.0, -1.0),
+        (0.4, 21.0, 0.0, -1.0),
+        (2.5, 23.0, 0.0, -1.0),
+        (3.0, 18.0, 80.0, 2.0),
+    ] {
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let hole = format!(
+            "[translate {:.9} {:.9} {bottom} [cylinder {r} 15]]",
+            d * cos,
+            d * sin
+        );
+        let steps = 2000;
+        let step = 2.0 / f64::from(steps);
+        let slope: f64 = (0..steps)
+            .map(|k| cut((f64::from(k) + 0.5) * step, r, d) * step)
+            .sum();
+        let below = (8.0 - f64::max(bottom, 0.0)) * std::f64::consts::PI * r * r;
+        let volume = 36000.0 - frustum - below - slope;
+        exact(&format!("[difference {hole} {recess}]"), volume, 5.0);
+    }
+}
+
+/// A bar on the edge of a disc, both standing in a stack of cone rings. The
+/// bar's wall ends at the disc, and every ring crosses what is left of it.
+#[test]
+fn a_bar_on_a_disc_leaves_a_stack_of_cones() {
+    let stack = [
+        (25.0, -25.0),
+        (25.0, 4.0),
+        (24.732, 5.999),
+        (23.962, 7.857),
+        (22.735, 9.435),
+        (21.108, 10.608),
+        (19.213, 11.3),
+        (17.2, 11.5),
+    ];
+    let corners: String = stack.iter().map(|(r, z)| format!(" {r} {z}")).collect();
+    let part = format!(
+        "[union [union [translate 19 -8 -11 [cylinder 2.2 22]] [translate 0 0 -11 [cylinder 21 22]]] \
+         [revolve 0 0 0 0 0 1 360 [sketch 0 0 0 1 0 0 0 0 1 #[[polygon #[0 -25{corners} 0 11.5]]]]]]"
+    );
+    // The circle a stack of slices has beside the bar's.
+    let (bar, away) = (2.2_f64, 19.0_f64.hypot(8.0));
+    let slice = |z: f64| {
+        let ring = stack.windows(2).find(|w| (w[0].1..w[1].1).contains(&z));
+        let cone = ring.map_or(0.0, |w| {
+            w[0].0 + (z - w[0].1) / (w[1].1 - w[0].1) * (w[1].0 - w[0].0)
+        });
+        let in_disc = (-11.0..11.0).contains(&z);
+        let r: f64 = if in_disc { cone.max(21.0) } else { cone };
+        let whole = std::f64::consts::PI * r * r;
+        if !in_disc || away + bar <= r {
+            return whole;
+        }
+        let part_of = |r: f64, other: f64| {
+            let h = (away * away + r * r - other * other) / (2.0 * away);
+            r * r * (h / r).acos() - h * (r * r - h * h).sqrt()
+        };
+        whole + std::f64::consts::PI * bar * bar - part_of(r, bar) - part_of(bar, r)
+    };
+    let step = 36.5 / 73_000.0;
+    let volume: f64 = (0..73_000)
+        .map(|i| slice(-25.0 + (f64::from(i) + 0.5) * step) * step)
+        .sum();
+    exact(&part, volume, 20.0);
+}
+
+/// A block joined to a chamfered disc, with a hole that runs out through the
+/// chamfer where the block's side ends it.
+#[test]
+fn a_hole_over_the_end_of_a_piece_of_chamfer() {
+    let disc = "[union [translate 0 0 10.5 [cone 44.7 43.2 1.5]] [cylinder 44.7 10.5]]";
+    let block = "[intersection [cylinder 45.6 12] [translate 18 -18 -5 [cube 30 60 40]]]";
+    let joined = format!("[union {disc} {block}]");
+    let hole = "[translate 37.879 -15.69 10 [cylinder 3.35 10]]";
+    let whole = made(&joined).volume();
+    // What the hole takes away, from the pieces it goes through.
+    let taken = made(&format!("[intersection {joined} {hole}]")).volume();
+    assert!(taken > 55.0, "{taken} mm³ taken");
+    exact(&format!("[difference {hole} {joined}]"), whole - taken, 5.0);
+}
+
+/// A bar half in the slope of a cone, cut out of it and joined to it. The
+/// volumes are what two circles share, summed over the height.
+#[test]
+fn a_bar_in_the_slope_of_a_cone() {
+    let bar = "[translate 7 0 -5 [cylinder 5 30]]";
+    let cone = "[cone 9 3 20]";
+    exact(&format!("[difference {bar} {cone}]"), 1947.93, 2.0);
+    exact(&format!("[union {bar} {cone}]"), 4304.13, 3.0);
 }

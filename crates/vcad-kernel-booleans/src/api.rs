@@ -197,6 +197,12 @@ pub enum DegradeReason {
     /// boolean, which is exact on planar input and orders of magnitude
     /// faster than face-pair SSI at that face count.
     FacetedOperand,
+    /// An operand was a dense faceted polyhedron, and too many lines of the
+    /// other part cross a single face to cut it exactly.
+    CrowdedFace {
+        /// Pairs of faces that meet on the most crowded face.
+        lines: usize,
+    },
     /// The B-rep result had negative or non-finite volume — provably wrong,
     /// since a bounded solid always has positive volume.
     InvertedVolume,
@@ -228,6 +234,7 @@ impl DegradeReason {
         match self {
             DegradeReason::SoupOperand => "soup-operand",
             DegradeReason::FacetedOperand => "faceted-operand",
+            DegradeReason::CrowdedFace { .. } => "crowded-face",
             DegradeReason::InvertedVolume => "inverted-volume",
             DegradeReason::VolumeDisagreement => "volume-disagreement",
             DegradeReason::DifferenceRemovedNothing => "difference-removed-nothing",
@@ -241,6 +248,12 @@ impl DegradeReason {
 impl std::fmt::Display for DegradeReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = match self {
+            DegradeReason::CrowdedFace { lines } => {
+                return write!(
+                    f,
+                    "one face is crossed by {lines} lines, too many to cut it exactly"
+                );
+            }
             DegradeReason::SoupOperand => {
                 "an operand was already triangle soup from an earlier fallback"
             }
@@ -441,6 +454,52 @@ pub fn same_shape(a: &TriangleMesh, b: &TriangleMesh) -> bool {
         && mesh_surface_deviation(a, b).is_some_and(|apart| apart <= SAME_SURFACE)
 }
 
+/// Whether some edge of a result has only one face. The mesh made of it can
+/// still be closed, its own repair joins hairline seams.
+fn has_loose_seams(result: &BooleanResult) -> bool {
+    let BooleanResult::BRep(solid) = result;
+    let topo = &solid.topology;
+    let mut uses = vcad_kernel_math::hash::HashMap::default();
+    for face in topo.faces.values() {
+        for lp in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+            for he in topo.loop_half_edges(lp) {
+                let (p, q) = (topo.half_edges[he].origin, topo.half_edge_dest(he));
+                if p != q {
+                    *uses.entry((p.min(q), p.max(q))).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    uses.values().any(|n| n % 2 == 1)
+}
+
+/// A second try at a boolean whose round walls were cut facet by facet and whose
+/// seams don't match: with the walls cut along the outline of the facets. Only
+/// taken if it is closed without a loose seam and the same solid otherwise.
+fn recut_along_outlines(
+    solid_a: &BRepSolid,
+    solid_b: &BRepSolid,
+    op: BooleanOp,
+    segments: u32,
+    first_mesh: &TriangleMesh,
+) -> Option<(BooleanResult, TriangleMesh)> {
+    let mut refused = Refused::default();
+    let again = crate::pipeline::along_outlines(|| {
+        brep_boolean(solid_a, solid_b, op, segments, &mut refused)
+    })
+    .ok()?;
+    crate::split::take_refused_beside_hole();
+    if refused.sphere || refused.facets || has_loose_seams(&again) {
+        return None;
+    }
+    let mesh = again.to_mesh(segments);
+    let volume = closed_volume(&mesh)?;
+    let before = crate::validate::mesh_signed_volume(first_mesh);
+    let same = (volume - before).abs() <= SAME_VOLUME * before.abs()
+        && mesh_surface_deviation(first_mesh, &mesh).is_some_and(|apart| apart <= SAME_SURFACE);
+    same.then_some((again, mesh))
+}
+
 /// What [`recut_beside_holes`] found out about the first result.
 enum Recut {
     /// It stands.
@@ -575,19 +634,43 @@ fn recut_beside_holes(
 ///
 /// A swept tool cutting a corner off a machined part is such a case, and so is
 /// joining it with the next tool: once either is triangles, so is the part.
-/// The time goes with the pairs of faces, so the limit is on those.
-fn facets_meet_few_faces(a: &BRepSolid, b: &BRepSolid, segments: u32) -> bool {
-    const MOST_FACES: usize = 2000;
-    const MOST_PAIRS: usize = 1000;
-    if a.topology.faces.len().max(b.topology.faces.len()) > MOST_FACES {
-        return false;
+/// The time goes with the pairs of faces, and each pair costs more in a larger
+/// part, so the limit is on both together. And where hundreds of lines cross one
+/// flat face, as with two outlines of hundreds of corners on one plane, they cut
+/// it into thousands of pieces, which takes minutes and comes to nothing.
+///
+/// `MOST_ON_ONE` was measured on real parts: at most 226 on one face in those
+/// that become exact, 360 and 376 in the two that end as triangles either way.
+///
+/// The error is the reason to go to triangles.
+fn facets_meet_few_faces(a: &BRepSolid, b: &BRepSolid, segments: u32) -> Result<(), DegradeReason> {
+    const MOST_FACES: usize = 4000;
+    const MOST_PAIRS: usize = 2000;
+    const MOST_WORK: usize = 2_500_000;
+    const MOST_ON_ONE: usize = 300;
+    let faces = a.topology.faces.len().max(b.topology.faces.len());
+    if faces > MOST_FACES {
+        return Err(DegradeReason::FacetedOperand);
     }
     // Counted the way the pipeline does, with full circles as polylines: the
     // box around a round face with a single corner is no box at all.
     let (mut a, mut b) = (a.clone(), b.clone());
     crate::freeze::freeze_circle_loops(&mut a, segments);
     crate::freeze::freeze_circle_loops(&mut b, segments);
-    bbox::find_candidate_face_pairs(&a, &b).len() <= MOST_PAIRS
+    let pairs = bbox::find_candidate_face_pairs(&a, &b);
+    if pairs.len() > MOST_PAIRS || pairs.len() * faces > MOST_WORK {
+        return Err(DegradeReason::FacetedOperand);
+    }
+    let mut on_one = vcad_kernel_math::hash::HashMap::<_, usize>::default();
+    for (fa, fb) in pairs {
+        for face in [(true, fa), (false, fb)] {
+            *on_one.entry(face).or_insert(0) += 1;
+        }
+    }
+    match on_one.into_values().max() {
+        Some(lines) if lines > MOST_ON_ONE => Err(DegradeReason::CrowdedFace { lines }),
+        _ => Ok(()),
+    }
 }
 
 fn boolean_op_reported_untimed(
@@ -637,18 +720,17 @@ fn boolean_op_reported_untimed(
     // field file, while the BSP result on clean planar input is closed.
     // Not where only a small patch of the facets is near the other part: that
     // is quick, and the part stays exact.
-    let on_triangles = || {
+    let on_triangles = |reason| {
         let mesh_a = tessellate_brep(solid_a, segments);
         let mesh_b = tessellate_brep(solid_b, segments);
         let result = mesh_fallback(&mesh_a, &mesh_b, op, &quadrics, false)?;
-        let report =
-            BooleanReport::degraded(op, DegradeReason::FacetedOperand).with_result(&result);
+        let report = BooleanReport::degraded(op, reason).with_result(&result);
         Ok((result, report))
     };
-    if (crate::mesh::is_dense_faceted(solid_a) || crate::mesh::is_dense_faceted(solid_b))
-        && !facets_meet_few_faces(solid_a, solid_b, segments)
-    {
-        return on_triangles();
+    if crate::mesh::is_dense_faceted(solid_a) || crate::mesh::is_dense_faceted(solid_b) {
+        if let Err(reason) = facets_meet_few_faces(solid_a, solid_b, segments) {
+            return on_triangles(reason);
+        }
     }
 
     // Flag arrangements the splitters provably cannot represent. This is a
@@ -667,7 +749,7 @@ fn boolean_op_reported_untimed(
     crate::split::take_refused_beside_hole();
     let mut result = brep_boolean(solid_a, solid_b, op, segments, &mut refused)?;
     if refused.facets {
-        return on_triangles();
+        return on_triangles(DegradeReason::FacetedOperand);
     }
     let sphere_unrepresentable = refused.sphere;
     let mut result_mesh = result.to_mesh(segments);
@@ -680,6 +762,12 @@ fn boolean_op_reported_untimed(
                     .with_result(&result);
                 return Ok((result, report));
             }
+        }
+    }
+
+    if refused.few_facets && has_loose_seams(&result) {
+        if let Some(again) = recut_along_outlines(solid_a, solid_b, op, segments, &result_mesh) {
+            (result, result_mesh) = again;
         }
     }
 
@@ -1339,6 +1427,31 @@ fn closed_mesh_fallback(
     refined
 }
 
+/// The conforming boolean of two operands of which one isn't a closed
+/// manifold yet, for where the BSP boolean left `open` edges. An earlier
+/// fallback's result closes only once its seams are repaired, which every
+/// export does last; a cut into it before that has nothing closed to cut.
+/// Kept if it closes and holds the same volume as the open result.
+fn conformed_after_repair(
+    mesh_a: &TriangleMesh,
+    mesh_b: &TriangleMesh,
+    op: BooleanOp,
+    open: &TriangleMesh,
+) -> Option<TriangleMesh> {
+    if std::env::var_os("VCAD_NO_CONFORMING_BOOLEAN").is_some() {
+        return None;
+    }
+    let repaired = |mesh: &TriangleMesh| {
+        let mut mesh = mesh.clone();
+        vcad_kernel_tessellate::repair_watertightness(&mut mesh);
+        mesh
+    };
+    let out = crate::mesh::conform::conforming_csg(&repaired(mesh_a), &repaired(mesh_b), op)?;
+    let volume = crate::validate::mesh_signed_volume;
+    let (new, old) = (volume(&out), volume(open));
+    (validate_boolean_result(&out).is_ok() && (new - old).abs() <= 1e-3 * old.abs()).then_some(out)
+}
+
 /// Mesh-CSG fallback: combine the operand tessellations with the BSP
 /// boolean and wrap the result as a triangle-soup B-rep. The fallback is
 /// itself held to the validity oracle — if even the mesh boolean cannot
@@ -1392,6 +1505,11 @@ fn mesh_fallback_untimed(
             // normals, so it must be decided before any repair deletes or
             // moves anything.
             quadrics.project_mesh(&mut out);
+            if !refine && !out.boundary_edges().is_empty() {
+                if let Some(closed) = conformed_after_repair(mesh_a, mesh_b, op, &out) {
+                    out = closed;
+                }
+            }
             out
         }
     };
@@ -1906,6 +2024,52 @@ mod tests {
         let part = block([0.0; 3], [10.0; 3]);
         let tool = block([10.0, 0.0, 0.0], [20.0, 10.0, 10.0]);
         assert!(!difference_left_tool_material(&part, &part, &tool));
+    }
+
+    /// One triangle of a block, split at an edge its neighbour keeps whole,
+    /// the new corner 0.01 mm beside that edge: the kind of seam an earlier
+    /// cut leaves until the export repairs it. The next cut has to end closed.
+    #[test]
+    fn a_cut_into_triangles_with_an_unpaired_seam_is_closed() {
+        let mut part = block([0.0; 3], [20.0, 10.0, 10.0]);
+        let [a, b, c] = [part.indices[12], part.indices[13], part.indices[14]];
+        let at = |v: u32| part.vertices[3 * v as usize..][..3].to_vec();
+        let (pa, pb, pc) = (at(a), at(b), at(c));
+        let middle: Vec<f32> = (0..3).map(|k| 0.5 * (pa[k] + pb[k])).collect();
+        let to_c = (0..3)
+            .map(|k| (pc[k] - middle[k]).powi(2))
+            .sum::<f32>()
+            .sqrt();
+        let new = (part.vertices.len() / 3) as u32;
+        (part.vertices).extend((0..3).map(|k| middle[k] + 0.01 * (pc[k] - middle[k]) / to_c));
+        part.indices.splice(12..15, [a, new, c, new, b, c]);
+
+        let tool = block([5.0, 3.0, -1.0], [9.0, 7.0, 11.0]);
+        let quadrics = QuadricCtx {
+            spheres: vec![],
+            cylinders: vec![],
+            planes: vec![],
+        };
+        let cut = mesh_fallback(&part, &tool, BooleanOp::Difference, &quadrics, false)
+            .unwrap()
+            .to_mesh(32);
+        assert_eq!(crate::mesh_report(&cut).open_edges, 0);
+        let volume = crate::validate::mesh_signed_volume(&cut);
+        assert!((volume - 1840.0).abs() < 0.5, "volume {volume}");
+    }
+
+    /// Two outlines on one plane: with 400 corners each, their lines would cut
+    /// each other's flat face into thousands of pieces.
+    #[test]
+    fn hundreds_of_lines_on_one_face_are_not_cut_exactly() {
+        let prism = vcad_kernel_primitives::make_prism;
+        let few = facets_meet_few_faces(&prism(90, 20.0, 5.0), &prism(80, 21.0, 5.0), 32);
+        assert_eq!(few, Ok(()));
+        let (a, b) = (prism(400, 20.0, 5.0), prism(390, 21.0, 5.0));
+        let (_, report) = boolean_op_reported(&a, &b, BooleanOp::Union, 32).unwrap();
+        let reason = report.reason.expect("made on triangles");
+        assert!(matches!(reason, DegradeReason::CrowdedFace { lines } if lines > 300));
+        assert!(reason.to_string().contains("one face is crossed by"));
     }
 
     /// Wall r 20 around Z. Corners are given as (radius, angle in degrees),

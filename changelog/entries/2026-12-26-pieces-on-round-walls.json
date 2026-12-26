@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-26-pieces-on-round-walls",
+  "version": "0.11.0",
+  "date": "2026-12-26",
+  "category": "fix",
+  "title": "Pieces of rings joined to a disc stay exact",
+  "summary": "Ring segments that stand on a disc of the same radius, and walls that are already cut into pieces, keep their true round and conical faces in exact exports.",
+  "features": ["booleans", "export"]
+}
