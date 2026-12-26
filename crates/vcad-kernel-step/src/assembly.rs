@@ -10,7 +10,8 @@ use vcad_kernel_math::hash::{HashMap, HashSet};
 use crate::entities::{parse_any_axis_placement, EntityArgs};
 use crate::error::StepError;
 use crate::reader::read_solid_from_file;
-use stepperoni::{Parser, StepFile};
+use stepperoni::{Parser, StepFile, StepValue};
+use vcad_kernel_math::Vec3;
 use vcad_kernel_primitives::BRepSolid;
 
 // ---------------------------------------------------------------------------
@@ -72,6 +73,83 @@ impl StepPlacement {
             [o[0], o[1], o[2], 1.0],
         ]
     }
+
+    /// The placement an `AXIS2_PLACEMENT_3D` describes, its X axis made
+    /// square to Z (the file may give only roughly where it points).
+    fn read(file: &StepFile, id: u64) -> Option<Self> {
+        let placement = parse_any_axis_placement(file, id).ok()?;
+        let z = *placement.z_axis().as_ref();
+        let x = *placement.x_axis().as_ref();
+        let x = x - z * x.dot(z);
+        let x = if x.norm() > 1e-9 {
+            x / x.norm()
+        } else {
+            let other = if z.x.abs() < 0.9 {
+                Vec3::x()
+            } else {
+                Vec3::y()
+            };
+            (other - z * other.dot(z)).normalize()
+        };
+        let o = placement.location;
+        Some(Self {
+            origin: [o.x, o.y, o.z],
+            x_axis: [x.x, x.y, x.z],
+            z_axis: [z.x, z.y, z.z],
+        })
+    }
+
+    /// The motion that takes the frame `from` onto the frame `to`.
+    fn between(from: &Self, to: &Self) -> Self {
+        // A direction or offset's parts along `from`'s axes, laid out along `to`'s.
+        let turn = |v: [f64; 3]| -> [f64; 3] {
+            let along = |a: [f64; 3]| a[0] * v[0] + a[1] * v[1] + a[2] * v[2];
+            let (a, b, c) = (along(from.x_axis), along(from.y_axis()), along(from.z_axis));
+            let (x, y, z) = (to.x_axis, to.y_axis(), to.z_axis);
+            [0, 1, 2].map(|i| a * x[i] + b * y[i] + c * z[i])
+        };
+        let moved = turn(from.origin);
+        Self {
+            origin: [0, 1, 2].map(|i| to.origin[i] - moved[i]),
+            x_axis: turn([1.0, 0.0, 0.0]),
+            z_axis: turn([0.0, 0.0, 1.0]),
+        }
+    }
+}
+
+/// A `REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION`: `frames[k]`, given in
+/// the shape representation `reps[k]`, are the same place in the assembly.
+struct Relationship {
+    id: u64,
+    reps: [u64; 2],
+    frames: [StepPlacement; 2],
+}
+
+impl Relationship {
+    /// Where the child goes in its parent. Writers name the two in either
+    /// order, so whose representation is whose decides; the child is first
+    /// when that doesn't tell (the recommended order).
+    fn child_in_parent(&self, parent_reps: &[u64], child_reps: &[u64]) -> StepPlacement {
+        let [first, second] = self.reps;
+        let parent_first = if parent_reps.contains(&first) != parent_reps.contains(&second) {
+            parent_reps.contains(&first)
+        } else {
+            child_reps.contains(&second) && !child_reps.contains(&first)
+        };
+        let [a, b] = &self.frames;
+        if parent_first {
+            StepPlacement::between(b, a)
+        } else {
+            StepPlacement::between(a, b)
+        }
+    }
+
+    /// Does it join these two, in either order?
+    fn joins(&self, parent_reps: &[u64], child_reps: &[u64]) -> bool {
+        let [a, b] = self.reps;
+        (parent_reps.contains(&a) && child_reps.contains(&b))
+            || (parent_reps.contains(&b) && child_reps.contains(&a))
+    }
 }
 
 /// A geometry part extracted from a STEP assembly.
@@ -105,9 +183,8 @@ pub struct StepInstance {
     pub parent_id: Option<String>,
     /// Local-to-parent placement transform.
     ///
-    /// When `ITEM_DEFINED_TRANSFORMATION` has a non-identity `transform_item_2`
-    /// (child-frame reference), the effective transform is `placement * child_frame^{-1}`.
-    /// Most industrial STEP files use an identity child frame.
+    /// It takes the frame given in the child onto the frame given in the
+    /// parent: `parent_frame * child_frame^{-1}`.
     pub transform: StepPlacement,
 }
 
@@ -440,24 +517,29 @@ impl<'a> AssemblyReader<'a> {
         for next in rep_links.values_mut() {
             next.sort_unstable();
         }
-        let linked_solids = |reps: &[u64]| -> Vec<u64> {
+        let linked_reps = |reps: &[u64]| -> Vec<u64> {
             let mut seen: Vec<u64> = Vec::new();
             let mut queue: Vec<u64> = reps.to_vec();
-            let mut solids: Vec<u64> = Vec::new();
             while let Some(rep) = queue.pop() {
                 if seen.contains(&rep) {
                     continue;
                 }
                 seen.push(rep);
+                if let Some(next) = rep_links.get(&rep) {
+                    queue.extend(next.iter().copied());
+                }
+            }
+            seen
+        };
+        let linked_solids = |reps: &[u64]| -> Vec<u64> {
+            let mut solids: Vec<u64> = Vec::new();
+            for rep in linked_reps(reps) {
                 if let Some(found) = shape_rep_to_solids.get(&rep) {
                     for s in found {
                         if !solids.contains(s) {
                             solids.push(*s);
                         }
                     }
-                }
-                if let Some(next) = rep_links.get(&rep) {
-                    queue.extend(next.iter().copied());
                 }
             }
             solids
@@ -476,7 +558,9 @@ impl<'a> AssemblyReader<'a> {
 
         if has_pd_hierarchy {
             // Build one part per PD that has solid geometry
-            for (&pd_id, name) in &pd_name {
+            let mut pds: Vec<(&u64, &String)> = pd_name.iter().collect();
+            pds.sort_unstable();
+            for (&pd_id, name) in pds {
                 let shape_reps = pd_to_shape_reps.get(&pd_id).cloned().unwrap_or_default();
                 let solid_ids: Vec<u64> = linked_solids(&shape_reps);
 
@@ -553,37 +637,78 @@ impl<'a> AssemblyReader<'a> {
         }
 
         // ---------------------------------------------------------------
-        // Step 8: parse transforms
-        //
-        // ITEM_DEFINED_TRANSFORMATION(name, description, axis1_ref, axis2_ref)
-        //   axis1 = placement in parent frame
-        //   axis2 = placement in child frame (usually identity → we ignore it)
+        // Step 8: the placements
         //
         // REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(name, desc, rep1, rep2, transform)
-        //   rep1 = parent shape rep
-        //   rep2 = child shape rep
-        //   transform = ITEM_DEFINED_TRANSFORMATION ref
+        // ITEM_DEFINED_TRANSFORMATION(name, description, frame in rep1, frame in rep2)
+        //
+        // Most writers use a *complex* entity instead,
+        // `(REPRESENTATION_RELATIONSHIP(...)
+        // REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#xf)
+        // SHAPE_REPRESENTATION_RELATIONSHIP())`, which the parser names after
+        // its first component, with the others as typed values behind.
         // ---------------------------------------------------------------
-        let mut transform_map: HashMap<u64, StepPlacement> = HashMap::default();
-        for e in self.file.entities_of_type("ITEM_DEFINED_TRANSFORMATION") {
-            if let Ok(axis1_id) = e.entity_ref(2) {
-                if let Ok(placement) = parse_any_axis_placement(self.file, axis1_id) {
-                    let x = placement.x_axis();
-                    let z = placement.z_axis();
-                    transform_map.insert(
-                        e.id,
-                        StepPlacement {
-                            origin: [
-                                placement.location.x,
-                                placement.location.y,
-                                placement.location.z,
-                            ],
-                            x_axis: [x.as_ref().x, x.as_ref().y, x.as_ref().z],
-                            z_axis: [z.as_ref().x, z.as_ref().y, z.as_ref().z],
-                        },
-                    );
-                }
+        let frames = |transform: u64| -> Option<[StepPlacement; 2]> {
+            let e = self.file.get(transform)?;
+            let frame = |k| StepPlacement::read(self.file, e.entity_ref(k).ok()?);
+            (e.type_name == "ITEM_DEFINED_TRANSFORMATION").then_some([frame(2)?, frame(3)?])
+        };
+        let simple = self
+            .file
+            .entities_of_type("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION");
+        let complex = self.file.entities_of_type("REPRESENTATION_RELATIONSHIP");
+        let relationships: Vec<Relationship> = simple
+            .into_iter()
+            .chain(complex)
+            .filter_map(|e| {
+                let transform = e.entity_ref(4).ok().or_else(|| {
+                    e.args.iter().find_map(|a| match a {
+                        StepValue::Typed { type_name, args }
+                            if type_name == "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" =>
+                        {
+                            args.iter().find_map(|v| match v {
+                                StepValue::EntityRef(id) => Some(*id),
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    })
+                })?;
+                Some(Relationship {
+                    id: e.id,
+                    reps: [e.entity_ref(2).ok()?, e.entity_ref(3).ok()?],
+                    frames: frames(transform)?,
+                })
+            })
+            .collect();
+
+        // Which of them places which occurrence. Copies of one part in one
+        // assembly have the same two representations, so only this tells
+        // them apart.
+        //
+        // CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(relationship, shape)
+        // PRODUCT_DEFINITION_SHAPE(name, description, occurrence)
+        let by_id: HashMap<u64, usize> = relationships
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id, i))
+            .collect();
+        let mut placed_by: HashMap<u64, usize> = HashMap::default();
+        for e in self
+            .file
+            .entities_of_type("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
+        {
+            let (Ok(relationship), Ok(shape)) = (e.entity_ref(0), e.entity_ref(1)) else {
+                continue;
+            };
+            let occurrence = self.file.get(shape).and_then(|s| s.entity_ref(2).ok());
+            if let (Some(occurrence), Some(&i)) = (occurrence, by_id.get(&relationship)) {
+                placed_by.entry(occurrence).or_insert(i);
             }
+        }
+        let mut used: Vec<bool> = vec![false; relationships.len()];
+        for &i in placed_by.values() {
+            used[i] = true;
         }
 
         // ---------------------------------------------------------------
@@ -597,56 +722,6 @@ impl<'a> AssemblyReader<'a> {
         // ---------------------------------------------------------------
         let mut instances: Vec<StepInstance> = Vec::new();
         let mut nauo_counter = 0u64;
-
-        // Build RRWT lookup: (parent_rep_id, child_rep_id) → transform_id
-        let mut rrwt_transforms: HashMap<(u64, u64), u64> = HashMap::default();
-        for e in self
-            .file
-            .entities_of_type("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
-        {
-            if let (Ok(rep1), Ok(rep2), Ok(xf_id)) =
-                (e.entity_ref(2), e.entity_ref(3), e.entity_ref(4))
-            {
-                rrwt_transforms.insert((rep1, rep2), xf_id);
-            }
-        }
-        // Creo, SolidWorks and NX write the same relationship as a *complex*
-        // entity — `(REPRESENTATION_RELATIONSHIP(...)
-        // REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#xf)
-        // SHAPE_REPRESENTATION_RELATIONSHIP())`. The parser names such an
-        // entity after its first component, so the loop above never sees it and
-        // every instance silently lands at the identity transform (the whole
-        // assembly collapsed onto one another's frames). Pick the transform out
-        // of the trailing typed component instead.
-        for e in self.file.entities_of_type("REPRESENTATION_RELATIONSHIP") {
-            let (Ok(rep1), Ok(rep2)) = (e.entity_ref(2), e.entity_ref(3)) else {
-                continue;
-            };
-            let xf_id = e.args.iter().find_map(|a| match a {
-                stepperoni::StepValue::Typed { type_name, args }
-                    if type_name == "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" =>
-                {
-                    args.iter().find_map(|v| match v {
-                        stepperoni::StepValue::EntityRef(id) => Some(*id),
-                        _ => None,
-                    })
-                }
-                _ => None,
-            });
-            if let Some(xf_id) = xf_id {
-                rrwt_transforms.entry((rep1, rep2)).or_insert(xf_id);
-            }
-        }
-        // Also handle SHAPE_REPRESENTATION_RELATIONSHIP (identity transform)
-        let mut srr_pairs: Vec<(u64, u64)> = Vec::new();
-        for e in self
-            .file
-            .entities_of_type("SHAPE_REPRESENTATION_RELATIONSHIP")
-        {
-            if let (Ok(rep1), Ok(rep2)) = (e.entity_ref(2), e.entity_ref(3)) {
-                srr_pairs.push((rep1, rep2));
-            }
-        }
 
         if has_pd_hierarchy {
             for e in self.file.entities_of_type("NEXT_ASSEMBLY_USAGE_OCCURRENCE") {
@@ -673,20 +748,20 @@ impl<'a> AssemblyReader<'a> {
                     None => continue, // child has no geometry
                 };
 
-                // Find a transform by looking for RRWT connecting parent and child shape reps
-                let parent_reps = pd_to_shape_reps
-                    .get(&parent_pd)
-                    .cloned()
-                    .unwrap_or_default();
-                let child_reps = pd_to_shape_reps.get(&child_pd).cloned().unwrap_or_default();
-
-                let transform = self.find_transform(
-                    &parent_reps,
-                    &child_reps,
-                    &rrwt_transforms,
-                    &srr_pairs,
-                    &transform_map,
-                );
+                let reps_of =
+                    |pd: u64| linked_reps(pd_to_shape_reps.get(&pd).map_or(&[][..], Vec::as_slice));
+                let (parent_reps, child_reps) = (reps_of(parent_pd), reps_of(child_pd));
+                // A file that doesn't say which relationship places this copy
+                // still lists one per copy: take the next one nobody has.
+                let relationship = placed_by.get(&e.id).copied().or_else(|| {
+                    let mut fits = (0..relationships.len())
+                        .filter(|&i| relationships[i].joins(&parent_reps, &child_reps));
+                    fits.clone().find(|&i| !used[i]).or_else(|| fits.next())
+                });
+                let transform = relationship.map_or_else(StepPlacement::default, |i| {
+                    used[i] = true;
+                    relationships[i].child_in_parent(&parent_reps, &child_reps)
+                });
 
                 let instance_id = format!("{}", e.id);
                 instances.push(StepInstance {
@@ -717,39 +792,6 @@ impl<'a> AssemblyReader<'a> {
         let _ = nauo_counter;
 
         Ok((StepAssembly { parts, instances }, part_solid_ids))
-    }
-
-    /// Search for a transform between parent and child shape representations.
-    ///
-    /// Looks in `rrwt_transforms` for an entry where `parent_reps` × `child_reps` matches,
-    /// then resolves the `ITEM_DEFINED_TRANSFORMATION` to a placement.
-    ///
-    /// Falls back to identity if nothing is found.
-    fn find_transform(
-        &self,
-        parent_reps: &[u64],
-        child_reps: &[u64],
-        rrwt_transforms: &HashMap<(u64, u64), u64>,
-        srr_pairs: &[(u64, u64)],
-        transform_map: &HashMap<u64, StepPlacement>,
-    ) -> StepPlacement {
-        // Try RRWT first
-        for &parent_rep in parent_reps {
-            for &child_rep in child_reps {
-                if let Some(&xf_id) = rrwt_transforms.get(&(parent_rep, child_rep)) {
-                    if let Some(placement) = transform_map.get(&xf_id) {
-                        return placement.clone();
-                    }
-                }
-            }
-        }
-        // SRR = identity transform
-        for &(rep1, rep2) in srr_pairs {
-            if parent_reps.contains(&rep1) && child_reps.contains(&rep2) {
-                return StepPlacement::default();
-            }
-        }
-        StepPlacement::default()
     }
 }
 
@@ -982,6 +1024,191 @@ END-ISO-10303-21;
         assert!(occ.iter().all(|o| o.solid_id == 280));
         let names: Vec<&str> = occ.iter().map(|o| o.instance_name.as_str()).collect();
         assert!(names.contains(&"child_instance") && names.contains(&"second"));
+    }
+
+    /// How a writer lays out its placements.
+    #[derive(Debug, Clone, Copy)]
+    struct Style {
+        /// Names the assembly's representation before the part's.
+        parent_first: bool,
+        /// Says which relationship places which copy.
+        says_which: bool,
+        /// Writes the relationship as one complex entity.
+        complex: bool,
+        /// The part's own frame, not at its origin.
+        child_frame: ([f64; 3], [f64; 3], [f64; 3]),
+    }
+
+    /// The child box of [`ASSEMBLY_STEP`], six times in a sub-assembly that
+    /// is itself placed twice, the second time turned a quarter about Z.
+    /// Returns the file and where the twelve boxes' corners belong.
+    fn nested(style: Style) -> (String, Vec<[f64; 3]>) {
+        use std::fmt::Write;
+        let cut = ASSEMBLY_STEP
+            .find("/* ---- Transform: child placed")
+            .unwrap();
+        // The parent in there becomes the sub-assembly.
+        let mut out = ASSEMBLY_STEP[..cut].to_string();
+        out.push_str(
+            "#3 = PRODUCT('Top', 'P3', '', (#10));\n\
+#22 = PRODUCT_DEFINITION_FORMATION('', '', #3);\n\
+#33 = PRODUCT_DEFINITION('', '', #22, #30);\n\
+#42 = PRODUCT_DEFINITION_SHAPE('', '', #33);\n\
+#295 = SHAPE_REPRESENTATION('', (), #290);\n\
+#296 = SHAPE_DEFINITION_REPRESENTATION(#42, #295);\n",
+        );
+        let mut id = 1000;
+        let mut place = |(parent, parent_rep): (u64, u64),
+                         (child, child_rep): (u64, u64),
+                         origin: [f64; 3],
+                         x: [f64; 3]| {
+            let frame = |out: &mut String, id: u64, o: [f64; 3], z: [f64; 3], x: [f64; 3]| {
+                let _ = writeln!(
+                    out,
+                    "#{} = CARTESIAN_POINT('', ({:?}, {:?}, {:?}));",
+                    id, o[0], o[1], o[2]
+                );
+                let _ = writeln!(
+                    out,
+                    "#{} = DIRECTION('', ({:?}, {:?}, {:?}));",
+                    id + 1,
+                    z[0],
+                    z[1],
+                    z[2]
+                );
+                let _ = writeln!(
+                    out,
+                    "#{} = DIRECTION('', ({:?}, {:?}, {:?}));",
+                    id + 2,
+                    x[0],
+                    x[1],
+                    x[2]
+                );
+                let _ = writeln!(
+                    out,
+                    "#{} = AXIS2_PLACEMENT_3D('', #{}, #{}, #{});",
+                    id + 3,
+                    id,
+                    id + 1,
+                    id + 2
+                );
+            };
+            // Both frames describe the same place: the child's own frame, and
+            // where the wanted motion takes it.
+            let (o, z, cx) = style.child_frame;
+            let y = [-x[1], x[0], 0.0];
+            let turn = |v: [f64; 3]| [v[0] * x[0] + v[1] * y[0], v[0] * x[1] + v[1] * y[1], v[2]];
+            let moved = turn(o);
+            let there = [0, 1, 2].map(|i| origin[i] + moved[i]);
+            frame(&mut out, id, there, turn(z), turn(cx));
+            frame(&mut out, id + 4, o, z, cx);
+            let (parent_axis, child_axis) = (id + 3, id + 7);
+            let ((r1, a1), (r2, a2)) = if style.parent_first {
+                ((parent_rep, parent_axis), (child_rep, child_axis))
+            } else {
+                ((child_rep, child_axis), (parent_rep, parent_axis))
+            };
+            let _ = writeln!(
+                out,
+                "#{} = ITEM_DEFINED_TRANSFORMATION('', '', #{a1}, #{a2});",
+                id + 8
+            );
+            let _ = if style.complex {
+                writeln!(out, "#{} = (REPRESENTATION_RELATIONSHIP('', '', #{r1}, #{r2}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{}) SHAPE_REPRESENTATION_RELATIONSHIP());", id + 9, id + 8)
+            } else {
+                writeln!(out, "#{} = REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION('', '', #{r1}, #{r2}, #{});", id + 9, id + 8)
+            };
+            let _ = writeln!(
+                out,
+                "#{} = NEXT_ASSEMBLY_USAGE_OCCURRENCE('', 'copy', '', #{parent}, #{child}, $);",
+                id + 10
+            );
+            if style.says_which {
+                let _ = writeln!(
+                    out,
+                    "#{} = PRODUCT_DEFINITION_SHAPE('', '', #{});",
+                    id + 11,
+                    id + 10
+                );
+                let _ = writeln!(
+                    out,
+                    "#{} = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{}, #{});",
+                    id + 12,
+                    id + 9,
+                    id + 11
+                );
+            }
+            id += 20;
+        };
+        let (top, sub, part) = ((33, 295), (31, 293), (32, 291));
+        let spots = [0, 1, 2, 3, 4, 5].map(|k| [20.0 * k as f64, (k * k) as f64, 3.0 * k as f64]);
+        for spot in spots {
+            place(sub, part, spot, [1.0, 0.0, 0.0]);
+        }
+        place(top, sub, [0.0, 0.0, 100.0], [1.0, 0.0, 0.0]);
+        place(top, sub, [500.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        out.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+        let mut want: Vec<[f64; 3]> = spots.map(|[x, y, z]| [x, y, z + 100.0]).to_vec();
+        want.extend(spots.map(|[x, y, z]| [500.0 - y, x, z]));
+        (out, want)
+    }
+
+    /// Copies of one part have the same two representations, so a transform
+    /// looked up by those put every copy where one of them belongs, a
+    /// different one on every import.
+    #[test]
+    fn every_copy_of_a_part_gets_its_own_place() {
+        let plain = ([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let moved = ([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [0.6, 0.0, 0.8]);
+        for bits in 0..16 {
+            let style = Style {
+                parent_first: bits & 1 > 0,
+                says_which: bits & 2 > 0,
+                complex: bits & 4 > 0,
+                child_frame: if bits & 8 > 0 { moved } else { plain },
+            };
+            let (step, want) = nested(style);
+            for _ in 0..5 {
+                let file = Parser::parse(step.as_bytes()).unwrap();
+                let got = solid_occurrences(&file).unwrap();
+                assert_eq!(got.len(), 12, "{style:?}");
+                for (n, w) in want.iter().enumerate() {
+                    let quarter = if n < 6 { 0.0 } else { 1.0 };
+                    let here = got.iter().filter(|o| {
+                        let t = &o.transform;
+                        (0..3).all(|r| (t[r][3] - w[r]).abs() < 1e-9)
+                            && (t[1][0] - quarter).abs() < 1e-9
+                            && (t[2][2] - 1.0).abs() < 1e-9
+                    });
+                    assert_eq!(here.count(), 1, "{style:?}: {w:?} in {got:?}");
+                }
+            }
+        }
+    }
+
+    /// The file may list the copies in one order and their places in another.
+    #[test]
+    fn the_file_says_which_place_is_whose() {
+        let extra = "#400 = CARTESIAN_POINT('', (0.0, 30.0, 0.0));\n\
+#403 = AXIS2_PLACEMENT_3D('', #400, #301, #302);\n\
+#410 = ITEM_DEFINED_TRANSFORMATION('', '', #403, #307);\n\
+#420 = REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION('', '', #293, #291, #410);\n\
+#430 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('U2', 'second', '', #31, #32, $);\n\
+#500 = PRODUCT_DEFINITION_SHAPE('', '', #330);\n\
+#501 = PRODUCT_DEFINITION_SHAPE('', '', #430);\n\
+#502 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#420, #500);\n\
+#503 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#320, #501);\n";
+        let two = ASSEMBLY_STEP.replace("ENDSEC;\nEND-ISO", &format!("{extra}ENDSEC;\nEND-ISO"));
+        let file = Parser::parse(two.as_bytes()).unwrap();
+        for o in solid_occurrences(&file).unwrap() {
+            let at = [o.transform[0][3], o.transform[1][3]];
+            let want = if o.instance_name == "second" {
+                [20.0, 0.0]
+            } else {
+                [0.0, 30.0]
+            };
+            assert_eq!(at, want, "{}", o.instance_name);
+        }
     }
 
     #[test]

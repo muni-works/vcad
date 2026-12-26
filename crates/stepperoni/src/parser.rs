@@ -123,12 +123,15 @@ impl StepFile {
         self.entities.get(&id)
     }
 
-    /// Get all entities of a given type.
+    /// Get all entities of a given type, in the order of their numbers.
     pub fn entities_of_type(&self, type_name: &str) -> Vec<&StepEntity> {
-        self.entities
+        let mut found: Vec<&StepEntity> = self
+            .entities
             .values()
             .filter(|e| e.type_name == type_name)
-            .collect()
+            .collect();
+        found.sort_unstable_by_key(|e| e.id);
+        found
     }
 }
 
