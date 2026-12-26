@@ -3526,7 +3526,9 @@ pub(crate) fn split_cylindrical_face_by_open_loop(
     let ia = (0..n).min_by(|&i, &j| pts[i].0.total_cmp(&pts[j].0))?;
     let ib = (0..n).max_by(|&i, &j| pts[i].0.total_cmp(&pts[j].0))?;
     let (ua, ub) = (pts[ia].0, pts[ib].0);
-    if ub - ua < 1e-6 || ub - ua >= PI {
+    // A bar as wide as a pocket that enters it off its middle goes more than half
+    // round. Beyond the loop the branches need some of the turn to come back.
+    if ub - ua < 1e-6 || ub - ua > 2.0 * PI - 0.1 {
         return None;
     }
     let walk = |step: isize| -> Chain {
@@ -3678,4 +3680,47 @@ pub(crate) fn split_cylindrical_face_by_open_loop(
     }
     band_dbg!("open-loop split {face_id:?} → {} faces", sub_faces.len());
     Some(SplitResult { sub_faces })
+}
+
+#[cfg(test)]
+mod wide_loop_tests {
+    use super::*;
+    use vcad_kernel_primitives::make_cylinder;
+
+    /// A bar of radius 3 enters a pocket of radius 3.8 off its middle: its loop
+    /// goes 200 degrees round. An earlier cut has left only a strip of the
+    /// pocket's wall there, and the loop runs right across it.
+    #[test]
+    fn a_loop_more_than_half_round_cuts_a_strip() {
+        let mut pocket = make_cylinder(3.8, 6.01, 96);
+        crate::freeze::freeze_circle_loops(&mut pocket, 96);
+        let wall = pocket
+            .topology
+            .faces
+            .keys()
+            .find(|&f| parse_band(&pocket, f).is_some())
+            .expect("a round wall");
+        let (cyl, band) = parse_band(&pocket, wall).unwrap();
+        let (_, rest) = split_band_at_u(&band, 2.3).unwrap();
+        let (strip, end) = split_band_at_u(&rest, 4.5).unwrap();
+        let faces = realize_bands(&mut pocket, wall, &cyl, &[strip.clone(), end]);
+        // The bar runs along y, 2.34 beside the pocket's middle.
+        let widest = (0.66f64 / 3.8).acos();
+        let half = |up: f64| {
+            (0..=120).map(move |k| {
+                let u = widest + (2.0 * PI - 2.0 * widest) * k as f64 / 120.0;
+                let x = 3.8 * u.cos() + 2.34;
+                (u, 3.01 + up * (9.0 - x * x).max(0.0).sqrt())
+            })
+        };
+        let mut around: Vec<Point3> = half(-1.0).map(|(u, v)| point_at(&cyl, u, v)).collect();
+        around.extend(half(1.0).rev().skip(1).map(|(u, v)| point_at(&cyl, u, v)));
+        let cut = split_cylindrical_face_by_open_loop(&mut pocket, faces[0], &around)
+            .expect("the loop crosses the strip");
+        assert_eq!(cut.sub_faces.len(), 3);
+        let area: f64 = (cut.sub_faces.iter())
+            .map(|&f| band_area(&parse_band(&pocket, f).unwrap().1))
+            .sum();
+        assert!((area - band_area(&strip)).abs() < 1e-6, "{area}");
+    }
 }

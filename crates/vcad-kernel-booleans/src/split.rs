@@ -2677,6 +2677,13 @@ pub fn split_ruled_wall_at_plane(
     }
     let chain_a: Vec<Point3> = (0..m).map(|j| verts[(first + 1 + j) % n]).collect();
     let chain_b: Vec<Point3> = (0..m).map(|j| verts[(second + 1 + j) % n]).collect();
+    // Two corners not above each other are no ruling, as where the wall ends
+    // on a slope: a point between them isn't on the wall.
+    let along = normal.normalize();
+    let ruling = |(p, q): (&Point3, &Point3)| (*q - *p).cross(along).norm() < 1e-6;
+    if !chain_a.iter().zip(chain_b.iter().rev()).all(ruling) {
+        return None;
+    }
     let cut = |p: Point3, q: Point3| {
         let (dp, dq) = ((p - origin).dot(normal), (q - origin).dot(normal));
         p + (q - p) * (dp / (dp - dq))
@@ -4077,7 +4084,74 @@ fn split_planar_face_by_multi_arc(
         on_circle(p) && on_circle(q) && (p.0 - q.0).hypot(p.1 - q.1) < 1.5 * step * circle.radius
     });
     if !all_crossings && cut_before {
-        return unchanged;
+        // Unless it also crosses the face where nothing runs along it yet, as
+        // between two pieces of a ring that stand on a disc. That stretch goes
+        // from one contact to the next and parts the face in two.
+        const CLEAR: f64 = 0.05;
+        let free = (0..m).find_map(|from| {
+            let to = (from + 1) % m;
+            let start = intersections[from].angle;
+            let span = (intersections[to].angle - start).rem_euclid(2.0 * std::f64::consts::PI);
+            let clear = [0.25, 0.5, 0.75].iter().all(|t| {
+                let (sin, cos) = (start + t * span).sin_cos();
+                let p = (cx + circle.radius * cos, cy + circle.radius * sin);
+                let off = |i: usize| {
+                    let (a, b) = (poly_2d[i], poly_2d[(i + 1) % n]);
+                    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                    let along = (p.0 - a.0) * dx + (p.1 - a.1) * dy;
+                    let t = (along / (dx * dx + dy * dy).max(1e-18)).clamp(0.0, 1.0);
+                    (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+                };
+                (0..n).all(|i| off(i) > CLEAR) && point_in_polygon_2d(p.0, p.1, poly_2d)
+            });
+            clear.then_some((from, to))
+        });
+        let Some((from, to)) = free else {
+            return unchanged;
+        };
+        let along = u_axis
+            .cross(v_axis)
+            .dot(circle.x_dir.into_inner().cross(circle.y_dir.into_inner()))
+            > 0.0;
+        let (p, q) = (intersections[from].point, intersections[to].point);
+        let arc = planar_split_arc_points(circle, p, q, along, segments, canonical);
+        let walk = |a: usize, b: usize| {
+            let mut points = vec![intersections[a].point];
+            let mut k = (seq_pos[a] + 1) % seq_len;
+            while k != seq_pos[b] {
+                if let Node::Vert(vi) = seq[k].1 {
+                    points.push(loop_verts[vi]);
+                }
+                k = (k + 1) % seq_len;
+            }
+            points.push(intersections[b].point);
+            points
+        };
+        let inner = &arc[1..arc.len() - 1];
+        let mut one = walk(to, from);
+        one.extend(inner);
+        let mut two = walk(from, to);
+        two.extend(inner.iter().rev());
+        let regions = [one, two].map(|points| remove_consecutive_duplicates(&points, 1e-6));
+        if regions.iter().any(|points| points.len() < 3) {
+            return unchanged;
+        }
+        let halves = finish_planar_regions(
+            brep,
+            face_id,
+            circle,
+            regions.into(),
+            origin,
+            u_axis,
+            v_axis,
+        );
+        // Another such stretch lies in one of the two.
+        let sub_faces = halves
+            .sub_faces
+            .into_iter()
+            .flat_map(|f| split_planar_face_by_arc(brep, f, circle, segments, canonical).sub_faces)
+            .collect();
+        return SplitResult { sub_faces };
     }
     // What is left may mix crossings with touches. A touch from outside splits
     // the face outside the disk at that point and the disk not at all; a touch
