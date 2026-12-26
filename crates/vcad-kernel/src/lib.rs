@@ -656,6 +656,16 @@ impl Solid {
         self.try_boolean(other, BooleanOp::Difference)
     }
 
+    /// Boolean difference, if it has an exact result: [`SolidFidelity::Analytic`].
+    ///
+    /// Quicker than looking at the fidelity of [`Solid::difference`], which works
+    /// out the mesh boolean first where the exact cut comes out wrong.
+    pub fn exact_difference(&self, other: &Solid) -> Option<Solid> {
+        vcad_kernel_booleans::exact_only(|| self.try_difference(other))
+            .ok()
+            .filter(|cut| cut.fidelity() == SolidFidelity::Analytic)
+    }
+
     /// Fallible boolean intersection — surfaces kernel errors instead of
     /// degrading. See [`Solid::try_union`] on what `Ok` does and does not
     /// guarantee.
@@ -3514,6 +3524,25 @@ mod tests {
         assert!(!cube.is_empty());
         let mesh = cube.to_mesh(32);
         assert!(mesh.num_triangles() >= 12);
+    }
+
+    /// It gives what [`Solid::difference`] gives where that is exact, and
+    /// nothing where that is triangles.
+    #[test]
+    fn exact_difference_is_the_exact_ones() {
+        let block = Solid::cube(20.0, 20.0, 10.0);
+        let hole = Solid::cylinder(4.0, 14.0, 32).translate(10.0, 10.0, -2.0);
+        let whole = block.difference(&hole);
+        let exact = block.exact_difference(&hole).expect("a plain hole");
+        assert_eq!(exact.fidelity(), SolidFidelity::Analytic);
+        assert_eq!(exact.volume(), whole.volume());
+        // An earlier loss stays: a cut of triangles is triangles.
+        let mut soup = block.clone();
+        soup.provenance.push(DegradeEvent::new(
+            "union",
+            LossKind::BooleanFallback(DegradeReason::SoupOperand),
+        ));
+        assert!(soup.exact_difference(&hole).is_none());
     }
 
     #[test]

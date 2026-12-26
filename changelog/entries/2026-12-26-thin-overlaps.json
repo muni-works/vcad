@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-26-thin-overlaps",
+  "version": "0.11.0",
+  "date": "2026-12-26",
+  "category": "fix",
+  "title": "Joined parts with a thin overlap keep their true surfaces",
+  "summary": "A flange let a millimetre into the part below was taken for a wrong result and turned into triangles. Parts whose cuts have to be made one by one are also ready sooner.",
+  "features": ["kernel", "export"]
+}
