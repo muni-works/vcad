@@ -220,6 +220,11 @@ pub extern "C" fn vcad_import_step_finish(job: *mut VcadStepImportJob) -> *mut c
         return ptr::null_mut();
     };
     match handle.join() {
+        // The cancel can come after the last face was read.
+        Ok(Ok(_)) if j.progress.is_cancelled() => {
+            err::set_error("import step: cancelled");
+            ptr::null_mut()
+        }
         Ok(Ok(json)) => into_c(json),
         Ok(Err(e)) => {
             err::set_error(format!("import step: {e}"));
@@ -411,6 +416,20 @@ mod tests {
         let path = repo("examples/tuning-fork/tuning-fork-440hz.step");
         let (v, _) = run_job(&path, true);
         assert!(v.is_none());
+        let msg = crate::err::last_error_string().unwrap_or_default();
+        assert!(msg.contains("cancelled"), "{msg}");
+    }
+
+    /// Cancelled only after everything was read: still no document.
+    #[test]
+    fn step_import_job_cancelled_at_the_end_is_cancelled() {
+        let c = CString::new(repo("examples/tuning-fork/tuning-fork-440hz.step")).unwrap();
+        let job = vcad_import_step_start(c.as_ptr());
+        while !vcad_import_step_poll(job, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        vcad_import_step_cancel(job);
+        assert!(vcad_import_step_finish(job).is_null());
         let msg = crate::err::last_error_string().unwrap_or_default();
         assert!(msg.contains("cancelled"), "{msg}");
     }

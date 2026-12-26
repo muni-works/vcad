@@ -114,6 +114,16 @@ struct Record {
 }
 
 impl Record {
+    /// Whether the task ended by a cancel. The tool can see the flag and return
+    /// before the cancel gets to set the status.
+    fn end_cancelled(&mut self) -> bool {
+        if self.status != "cancelled" && self.cancel.load(Ordering::Relaxed) {
+            self.status = "cancelled";
+            self.status_message = Some("cancelled by client".into());
+        }
+        self.status == "cancelled"
+    }
+
     fn detailed(&self, id: &str) -> Value {
         let mut v = json!({
             "taskId": id,
@@ -224,7 +234,7 @@ impl TaskStore {
     pub fn complete(&self, id: &str, mut result: Value) {
         result["resultType"] = json!("complete");
         self.touch(id, |r| {
-            if r.status == "cancelled" {
+            if r.end_cancelled() {
                 return;
             }
             let name = r.tool_name.clone();
@@ -237,7 +247,7 @@ impl TaskStore {
     /// The task failed with a JSON-RPC error object.
     pub fn fail(&self, id: &str, error: Value) {
         self.touch(id, |r| {
-            if r.status == "cancelled" {
+            if r.end_cancelled() {
                 return;
             }
             r.status = "failed";
@@ -380,6 +390,24 @@ mod tests {
         assert!(store
             .handle("tasks/get", &json!({"taskId": "nope"}))
             .is_err());
+    }
+
+    /// The app's cancel sets the flag before the task's status. A tool that
+    /// returns in between must not turn the cancel into a finished task.
+    #[test]
+    fn a_tool_returning_on_the_cancel_flag_ends_cancelled() {
+        for fails in [false, true] {
+            let store = TaskStore::new(Arc::new(Bus::default()));
+            let (id, cancel, _) = store.create("x", Map::new());
+            cancel.store(true, Ordering::Relaxed);
+            if fails {
+                store.fail(&id, json!({"message": "stopped"}));
+            } else {
+                store.complete(&id, json!({"content": []}));
+            }
+            let got = store.handle("tasks/get", &json!({"taskId": id})).unwrap();
+            assert_eq!(got["status"], "cancelled");
+        }
     }
 
     /// A tool that finishes the instant its elicitation is answered must end
