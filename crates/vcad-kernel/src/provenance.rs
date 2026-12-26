@@ -200,6 +200,10 @@ pub struct DegradeEvent {
     /// attributed it via [`Solid::attribute_to`](crate::Solid::attribute_to).
     /// This is the field a caller restructuring a model actually needs.
     pub node: Option<String>,
+    /// The two shapes that met, each with its faces, its size and its place at
+    /// that step, in mm. `None` when the operation had no two operands, or
+    /// when an operand had lost its exact form before.
+    pub between: Option<(String, String)>,
     /// What was lost.
     pub kind: LossKind,
 }
@@ -210,6 +214,7 @@ impl DegradeEvent {
         Self {
             op: op.into(),
             node: None,
+            between: None,
             kind,
         }
     }
@@ -217,11 +222,72 @@ impl DegradeEvent {
 
 impl std::fmt::Display for DegradeEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.node {
-            Some(n) => write!(f, "`{}` (node {}): {}", self.op, n, self.kind),
-            None => write!(f, "`{}`: {}", self.op, self.kind),
+        write!(f, "`{}`", self.op)?;
+        if let Some(n) = &self.node {
+            write!(f, " (node {n})")?;
         }
+        if let Some((a, b)) = &self.between {
+            write!(f, " of {a} and {b}")?;
+        }
+        write!(f, ": {}", self.kind)
     }
+}
+
+/// A solid in a few words, for a person looking for it in their model: "a ball
+/// of radius 8 around (20, 20, 10)", "a body with 6 flat faces, 4 x 4 x 20 mm
+/// from (18, 18, 12)".
+pub(crate) fn describe(solid: &crate::Solid) -> String {
+    use vcad_kernel_geom::{SphereSurface, SurfaceKind};
+    let num = |v: f64| {
+        let r = (v * 100.0).round() / 100.0;
+        // No "-0".
+        format!("{}", if r == 0.0 { 0.0 } else { r })
+    };
+    let at = |p: [f64; 3]| format!("({}, {}, {})", num(p[0]), num(p[1]), num(p[2]));
+
+    let mut counts = [0usize; 6];
+    let mut faces = String::from("a body");
+    if let Some(brep) = solid.as_brep() {
+        let surfaces = || {
+            let faces = brep.topology.faces.values();
+            faces.map(|f| &brep.geometry.surfaces[f.surface_index])
+        };
+        let mut all = surfaces();
+        if let (Some(only), None) = (all.next(), all.next()) {
+            if let Some(ball) = only.as_any().downcast_ref::<SphereSurface>() {
+                let c = ball.center;
+                return format!(
+                    "a ball of radius {} around {}",
+                    num(ball.radius),
+                    at([c.x, c.y, c.z])
+                );
+            }
+        }
+        for s in surfaces() {
+            counts[match s.surface_type() {
+                SurfaceKind::Plane => 0,
+                SurfaceKind::Cylinder => 1,
+                SurfaceKind::Cone => 2,
+                SurfaceKind::Sphere => 3,
+                SurfaceKind::Torus => 4,
+                SurfaceKind::BSpline | SurfaceKind::Bilinear => 5,
+            }] += 1;
+        }
+        let kinds = ["flat", "cylinder", "cone", "ball", "ring", "free-form"];
+        let parts: Vec<String> = (counts.iter().zip(kinds))
+            .filter(|(n, _)| **n > 0)
+            .map(|(n, kind)| format!("{n} {kind} face{}", if *n == 1 { "" } else { "s" }))
+            .collect();
+        faces = format!("a body with {}", parts.join(", "));
+    }
+    let (lo, hi) = solid.bounding_box();
+    format!(
+        "{faces}, {} x {} x {} mm from {}",
+        num(hi[0] - lo[0]),
+        num(hi[1] - lo[1]),
+        num(hi[2] - lo[2]),
+        at(lo)
+    )
 }
 
 /// Build a `LossKind` for a failed boolean, distinguishing the union path

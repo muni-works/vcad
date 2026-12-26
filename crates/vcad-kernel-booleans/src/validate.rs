@@ -516,10 +516,11 @@ enum Depth {
     /// other body, down in a narrow notch, has all sample points around it on
     /// one side. A result shares stretches with its operands all the time.
     Measured,
-    /// Like `Measured`, and an edge with both ends on the other body's surface
-    /// has to run deeper than `steps`: it can be a step along the curve where
-    /// the bodies meet. Edges across a piece that was left in go deeper: one of
-    /// them passes within half the piece's radius of its middle.
+    /// Like `Measured`, and an edge with both ends on the other body's surface,
+    /// as near as the two meshes can tell, has to run deeper than `steps`: it
+    /// can be a step along the curve where the bodies meet. Edges across a piece
+    /// that was left in go deeper: one of them passes within half the piece's
+    /// radius of its middle.
     Curve { steps: f64 },
 }
 
@@ -604,7 +605,7 @@ fn surface_runs(
         Depth::Curve { steps } => {
             let deep = distance_to(&m, &tris);
             deep >= 0.99 * skin
-                && (deep >= steps || [p, q].iter().any(|e| distance_to(e, &tris) >= skin))
+                && (deep >= steps || [p, q].iter().any(|e| distance_to(e, &tris) >= 2.0 * skin))
         }
     };
     let clear = |m: Point3, p: &Point3, q: &Point3| {

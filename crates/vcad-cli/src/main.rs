@@ -3578,7 +3578,10 @@ fn write_step_checked(
             for event in solid.degradations() {
                 eprintln!("  - {event}");
             }
-            degraded_roots.push(label);
+            degraded_roots.push(match solid.degradations().first() {
+                Some(cause) => format!("{label}, from {cause}"),
+                None => label,
+            });
         } else {
             // Wrong-geometry events do not degrade the *representation*,
             // but they mean a cut was skipped: still worth saying.
@@ -3592,7 +3595,7 @@ fn write_step_checked(
             "--strict-brep: {} of {} root(s) would be written as tessellated facets: {}",
             degraded_roots.len(),
             roots.len(),
-            degraded_roots.join(", ")
+            degraded_roots.join("; ")
         );
     }
 

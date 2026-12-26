@@ -1366,9 +1366,11 @@ fn evaluate_op_timed(
                 // 1. As authored. If every union stays analytic this IS the
                 //    result, bit for bit what the chain always produced.
                 let mut authored = Vec::with_capacity(operand_ids.len());
-                for id in &operand_ids {
+                let mut joins = Vec::with_capacity(operand_ids.len());
+                for (id, join) in operand_ids.iter().zip(union_chain_joins(*left, nodes)) {
                     if let Some(s) = eval_child(*id, cache)? {
                         authored.push(s);
+                        joins.push(join);
                     }
                 }
                 if authored.len() < 2 {
@@ -1422,7 +1424,7 @@ fn evaluate_op_timed(
                 }
                 // 3. Nothing clean exists within budget: the authored fold, to
                 //    completion, exactly as before.
-                return Ok(Some(union_fold(authored)));
+                return Ok(Some(union_chain(authored, &joins)));
             }
             let l = eval_child(*left, cache)?;
             let r = eval_child(*right, cache)?;
@@ -2941,6 +2943,21 @@ fn collect_union_chain(
     operands
 }
 
+/// The union node that adds each operand of [`collect_union_chain`], in the
+/// same order. `None` for the last one, which the chain's own node adds, and for
+/// the first, which nothing is added to.
+fn union_chain_joins(left: NodeId, nodes: &HashMap<NodeId, vcad_ir::Node>) -> Vec<Option<NodeId>> {
+    let mut joins = vec![None];
+    let mut base = left;
+    while let Some(CsgOp::Union { left: l, .. }) = nodes.get(&base).map(|n| &n.op) {
+        joins.push(Some(base));
+        base = *l;
+    }
+    joins.push(None);
+    joins.reverse();
+    joins
+}
+
 /// One operand of a union chain after rotation hoisting.
 enum UnionOperand {
     /// Evaluate this node as authored.
@@ -3111,6 +3128,20 @@ fn union_fold(operands: Vec<Solid>) -> Solid {
     let mut acc = it.next().expect("union_fold needs at least one operand");
     for s in it {
         acc = acc.union(&s);
+    }
+    acc
+}
+
+/// [`union_fold`] for a chain as authored: a union that loses the exact form is
+/// recorded with its own node, not with the last one of the chain.
+fn union_chain(operands: Vec<Solid>, joins: &[Option<NodeId>]) -> Solid {
+    let mut it = operands.into_iter().zip(joins);
+    let (mut acc, _) = it.next().expect("union_chain needs at least one operand");
+    for (s, join) in it {
+        acc = acc.union(&s);
+        if let Some(join) = join {
+            acc.attribute_to(join.to_string());
+        }
     }
     acc
 }
