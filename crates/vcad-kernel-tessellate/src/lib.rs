@@ -6434,6 +6434,11 @@ fn tessellate_spherical_region(
             })
             .collect();
         seeds.sort_by(|a, b| (*b - center).dot(q).total_cmp(&(*a - center).dot(q)));
+        // The seed furthest in moves onto the pole itself: a ball cut square
+        // to an axis then measures its full height.
+        if let Some(last) = seeds.last_mut() {
+            *last = center - radius * q;
+        }
         for p in seeds {
             if pts[..n_boundary]
                 .iter()
@@ -6666,15 +6671,15 @@ fn tessellate_spherical_cap(
         .fold(f64::INFINITY, f64::min);
     let avg_angle = boundary_angles.iter().sum::<f64>() / boundary_angles.len() as f64;
 
-    // Use the small-cap path whenever the boundary stays clear of the
-    // antipode of the cap pole (phi < ~0.85·π, ≈153°). The small-cap
-    // slerp `(cap_dir·sin((1-t)·phi) + b_dir·sin(t·phi))/sin(phi)` is
-    // numerically robust through this range, including the hemispherical
-    // phi = π/2 case where the previous `> π/2` threshold flipped on
-    // floating-point noise. The large-cap path is reserved for caps
-    // that genuinely wrap toward the antipode (e.g. big-sphere minus
-    // small-bite from a Difference op).
-    let is_large_cap = avg_angle > 0.85 * PI;
+    // Use the small-cap path for caps up to a little over a half sphere
+    // (phi < ~0.6·π, 108°). Its rings all have as many points as the
+    // boundary, so past the equator the widest part of the ball gets no
+    // more points than the smaller circle it was cut at. The threshold
+    // sits clear of the hemispherical phi = π/2 case, which would flip on
+    // floating-point noise. A corner patch of 3 or 4 points stays on the
+    // small-cap path up to ~0.85·π: only that path fills in its boundary
+    // the way the neighbouring blends do.
+    let is_large_cap = avg_angle > 0.85 * PI || (avg_angle > 0.6 * PI && loop_verts.len() > 4);
 
     if is_large_cap {
         // A cap that wraps toward the antipode — a ball with a bite out of
@@ -6825,7 +6830,6 @@ fn tessellate_small_spherical_cap(
     // walk the cap inward following the boundary's parameterization
     // instead of imposing a constant-latitude grid that has to be
     // reconciled with the outline.
-    let n_rings = ((params.latitude_segments as usize) / 2).max(3);
 
     // Boundary directions and their angular distance from the pole.
     let boundary_dirs: Vec<vcad_kernel_math::Vec3> = loop_verts
@@ -6836,6 +6840,14 @@ fn tessellate_small_spherical_cap(
         .iter()
         .map(|d| d.dot(cap_dir).clamp(-1.0, 1.0).acos())
         .collect();
+
+    // At least as many rings as a whole ball of this radius has over the
+    // same angle.
+    let reach = boundary_phis.iter().cloned().fold(0.0, f64::max);
+    let ball_rings = params.latitude_segments_for_radius(radius) as f64 * reach / PI;
+    let n_rings = ((params.latitude_segments as usize) / 2)
+        .max(3)
+        .max((ball_rings - 1e-9).ceil() as usize);
 
     let pole_idx = 0u32;
     let stride = boundary_count as u32;
@@ -11551,6 +11563,58 @@ mod tests {
         );
         closed_against(&mesh, 32);
         closed_against(&mesh, 32);
+    }
+
+    /// A ball with its top cut off is as fine as a whole ball: the rings
+    /// between its pole and the cut follow the angle they span, and the
+    /// equator is not held to the point count of the smaller cut circle.
+    #[test]
+    fn ball_past_its_equator_is_as_fine_as_a_whole_ball() {
+        let r = 30.0;
+        let sphere = vcad_kernel_geom::SphereSurface::new(r);
+        let params = TessellationParams::from_segments(32);
+        // Farthest a triangle's middle or an edge's middle lies inside the ball.
+        let depth = |mesh: &TriangleMesh| -> f64 {
+            let p = |i: u32| {
+                let i = i as usize * 3;
+                Vec3::new(
+                    mesh.vertices[i] as f64,
+                    mesh.vertices[i + 1] as f64,
+                    mesh.vertices[i + 2] as f64,
+                )
+            };
+            mesh.indices.chunks(3).fold(0.0, |d: f64, t| {
+                let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+                [
+                    (a + b) / 2.0,
+                    (b + c) / 2.0,
+                    (c + a) / 2.0,
+                    (a + b + c) / 3.0,
+                ]
+                .iter()
+                .fold(d, |d, m| d.max(r - m.norm()))
+            })
+        };
+        let whole = depth(&tessellate_brep(&make_sphere(r, 32), 32));
+        for degrees in [100.0f64, 120.0, 135.0, 150.0] {
+            let phi = degrees.to_radians();
+            // Circle at angle phi from the lower pole, wound around it.
+            let ring: Vec<Point3> = (0..32)
+                .map(|i| {
+                    let t = 2.0 * PI * i as f64 / 32.0;
+                    let rho = r * phi.sin();
+                    Point3::new(rho * t.cos(), -rho * t.sin(), -r * phi.cos())
+                })
+                .collect();
+            let mesh = tessellate_spherical_cap(&sphere, &ring, &params, false);
+            let d = depth(&mesh);
+            assert!(
+                d <= 1.05 * whole,
+                "{degrees}: {d:.3} deep, a whole ball {whole:.3}"
+            );
+            let low = mesh.vertices.chunks(3).fold(f32::MAX, |m, v| m.min(v[2]));
+            assert!((low as f64 + r).abs() < 1e-4, "{degrees}: lowest {low}");
+        }
     }
 
     #[test]
