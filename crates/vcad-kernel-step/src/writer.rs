@@ -19,6 +19,7 @@ use crate::reconstruct::{
     canonical_split, classify_chain, fit_tol, plan_edge_merges, ChainGeom, ChainPlan,
     EdgeMergePlan, SegEnd,
 };
+use crate::short_edges::without_short_edges;
 
 use vcad_kernel_geom::{
     BilinearSurface, ConeSurface, CylinderSurface, Plane, SphereSurface, SurfaceKind, TorusSurface,
@@ -90,7 +91,8 @@ pub fn write_step_solids_styled_to_buffer(
     let mut next_id = 1;
     let mut solid_ids: Vec<u64> = Vec::new();
     for (solid, name, _) in solids {
-        let mut writer = StepWriter::with_start_id(solid, next_id);
+        let solid = without_short_edges(solid);
+        let mut writer = StepWriter::with_start_id(&solid, next_id);
         solid_ids.push(writer.write_entities(name)?);
         next_id = writer.next_id;
         entities.extend(writer.output);

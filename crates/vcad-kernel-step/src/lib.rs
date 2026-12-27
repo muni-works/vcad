@@ -52,6 +52,7 @@ mod outline;
 mod pmi;
 mod reader;
 mod reconstruct;
+mod short_edges;
 mod style;
 mod units;
 mod writer;

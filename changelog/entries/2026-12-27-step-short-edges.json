@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-27-step-short-edges",
+  "version": "0.11.0",
+  "date": "2026-12-27",
+  "category": "fix",
+  "title": "STEP files without edges too short to read",
+  "summary": "A boolean could leave edges a few millionths of a millimetre long, and some CAD programs drop the faces next to them. STEP export now joins the ends of edges shorter than 0.0001 mm.",
+  "features": ["step", "export"],
+  "mcpTools": ["export_cad"]
+}
