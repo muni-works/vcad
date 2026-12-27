@@ -169,6 +169,45 @@ fn outline_normal(vertices: &[Point3]) -> Vec3 {
         .fold(Vec3::zeros(), |sum, n| sum + n)
 }
 
+/// `middle`, given as angle and height on a round wall, if it lies within the
+/// wall piece with this outline, otherwise a point that does.
+///
+/// The middle of the angles and heights of a piece can lie beside it, and
+/// angles that are too close together to tell apart have no middle at all.
+/// `width` is what one radian measures there. A piece that goes all the way
+/// round has no outline to be inside of and keeps its middle.
+fn within_wall_piece(
+    outline: &[(f64, f64)],
+    middle: Option<(f64, f64)>,
+    width: f64,
+) -> Option<(f64, f64)> {
+    use std::f64::consts::PI;
+    let step = |from: f64, to: f64| (to - from + PI).rem_euclid(2.0 * PI) - PI;
+    let Some(&(first, _)) = outline.first() else {
+        return middle;
+    };
+    let mut flat = Vec::with_capacity(outline.len());
+    let mut turned = 0.0;
+    for (i, &(u, v)) in outline.iter().enumerate() {
+        flat.push((turned * width, v));
+        turned += step(u, outline[(i + 1) % outline.len()].0);
+    }
+    if flat.len() < 3 || turned.abs() > PI {
+        return middle;
+    }
+    let inside = middle.is_some_and(|(u, v)| {
+        [-2.0 * PI, 0.0, 2.0 * PI]
+            .iter()
+            .any(|turn| in_polygon_2d((step(first, u) + turn) * width, v, &flat))
+    });
+    if inside {
+        return middle;
+    }
+    interior_point_2d(&flat)
+        .map(|(x, v)| (first + x / width, v))
+        .or(middle)
+}
+
 /// Compute a sample point in the interior of a face.
 ///
 /// Returns a 3D point that lies on the face's surface, inside its boundary
@@ -678,22 +717,22 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
                 let y_dir = cyl.y_dir();
 
                 // Compute U angles for each boundary vertex
-                let mut u_angles: Vec<f64> = vertices
+                let outline: Vec<(f64, f64)> = vertices
                     .iter()
                     .map(|v| {
                         let d = *v - cyl.center;
                         let u = d.dot(y_dir).atan2(d.dot(ref_dir));
-                        if u < 0.0 {
-                            u + 2.0 * PI
-                        } else {
-                            u
-                        }
+                        (u.rem_euclid(2.0 * PI), d.dot(cyl.axis.as_ref()))
                     })
                     .collect();
+                let mut u_angles: Vec<f64> = outline.iter().map(|p| p.0).collect();
                 u_angles.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 u_angles.dedup_by(|a, b| (*a - *b).abs() < 0.01);
 
-                if u_angles.len() >= 2 {
+                // Compute V (height) at centroid
+                let v_mid = (centroid - cyl.center).dot(cyl.axis.as_ref());
+
+                let middle = (u_angles.len() >= 2).then(|| {
                     // The face occupies the complement of the LARGEST angular
                     // gap between consecutive boundary angles — the same rule
                     // the cylindrical tessellator uses to recover a band's
@@ -732,11 +771,10 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
                         // gap, through 2π, round to just before it.
                         (u_angles[gap_idx + 1], u_angles[gap_idx] + 2.0 * PI)
                     };
-                    let u_mid = (0.5 * (u_lo + u_hi)).rem_euclid(2.0 * PI);
+                    ((0.5 * (u_lo + u_hi)).rem_euclid(2.0 * PI), v_mid)
+                });
 
-                    // Compute V (height) at centroid
-                    let v_mid = (centroid - cyl.center).dot(cyl.axis.as_ref());
-
+                if let Some((u_mid, v_mid)) = within_wall_piece(&outline, middle, cyl.radius) {
                     // Evaluate point on cylinder surface
                     let sin_u = u_mid.sin();
                     let cos_u = u_mid.cos();
@@ -1038,7 +1076,7 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
                 let sa = cone.half_angle.sin();
 
                 // Compute U angles for each boundary vertex
-                let mut u_angles: Vec<f64> = vertices
+                let outline: Vec<(f64, f64)> = vertices
                     .iter()
                     .filter_map(|v| {
                         let d = *v - cone.apex;
@@ -1049,9 +1087,10 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
                             return None; // apex vertex, skip
                         }
                         let u = d_perp.dot(y_dir).atan2(d_perp.dot(ref_dir));
-                        Some(if u < 0.0 { u + 2.0 * PI } else { u })
+                        Some((u.rem_euclid(2.0 * PI), d.dot(cone.axis.as_ref()) / ca))
                     })
                     .collect();
+                let mut u_angles: Vec<f64> = outline.iter().map(|p| p.0).collect();
                 u_angles.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 u_angles.dedup_by(|a, b| (*a - *b).abs() < 0.01);
 
@@ -1087,6 +1126,9 @@ pub fn face_sample_point(brep: &BRepSolid, face_id: FaceId) -> Point3 {
                 } else {
                     0.0
                 };
+                let width = (v_mid * sa).abs().max(f64::MIN_POSITIVE);
+                let (u_mid, v_mid) = within_wall_piece(&outline, Some((u_mid, v_mid)), width)
+                    .unwrap_or((u_mid, v_mid));
 
                 // Evaluate cone surface at (u_mid, v_mid)
                 let (sin_u, cos_u) = u_mid.sin_cos();
@@ -2037,5 +2079,80 @@ mod tests {
         let classes_b: Vec<(FaceId, FaceClassification)> = vec![];
         let (_, _, reverse_b) = select_faces(BooleanOp::Difference, &classes_a, &classes_b);
         assert!(reverse_b);
+    }
+
+    /// One face on a round surface, with this outline.
+    fn round_face(
+        surface: Box<dyn vcad_kernel_geom::Surface>,
+        outline: &[Point3],
+    ) -> (BRepSolid, FaceId) {
+        use vcad_kernel_topo::{Orientation, ShellType, Topology};
+        let mut topology = Topology::new();
+        let edges: Vec<_> = outline
+            .iter()
+            .map(|p| {
+                let v = topology.add_vertex(*p);
+                topology.add_half_edge(v)
+            })
+            .collect();
+        let outer = topology.add_loop(&edges);
+        let mut geometry = vcad_kernel_geom::GeometryStore::new();
+        let surface = geometry.add_surface(surface);
+        let face = topology.add_face(outer, surface, Orientation::Forward);
+        let shell = topology.add_shell(vec![face], ShellType::Outer);
+        let solid_id = topology.add_solid(shell);
+        let solid = BRepSolid {
+            topology,
+            geometry,
+            solid_id,
+        };
+        (solid, face)
+    }
+
+    /// A triangle of 0.02 mm on a wall 30 mm from its axis spans far less than
+    /// a hundredth of a radian.
+    #[test]
+    fn a_tiny_piece_of_a_round_wall_is_sampled_on_itself() {
+        let turn = 0.02 / 30.0;
+        let corners = [(2.0, 30.0), (2.0 + turn, 30.0), (2.0 + turn, 30.02)];
+        let middle = |outline: &[Point3]| {
+            outline
+                .iter()
+                .fold(Vec3::zeros(), |sum, p| sum + (*p - Point3::origin()))
+                / 3.0
+        };
+        let on_cone = corners.map(|(u, z): (f64, f64)| Point3::new(z * u.cos(), z * u.sin(), z));
+        let cone = vcad_kernel_geom::ConeSurface::new(std::f64::consts::FRAC_PI_4);
+        let (solid, face) = round_face(Box::new(cone), &on_cone);
+        let at = face_sample_point(&solid, face) - Point3::origin();
+        assert!((at - middle(&on_cone)).norm() < 0.02, "{at:?}");
+
+        let on_wall =
+            corners.map(|(u, z): (f64, f64)| Point3::new(30.0 * u.cos(), 30.0 * u.sin(), z));
+        let wall = vcad_kernel_geom::CylinderSurface::new(30.0);
+        let (solid, face) = round_face(Box::new(wall), &on_wall);
+        let at = face_sample_point(&solid, face) - Point3::origin();
+        assert!((at - middle(&on_wall)).norm() < 0.02, "{at:?}");
+    }
+
+    /// The middle of the angles and heights of an L lies in its notch.
+    #[test]
+    fn a_bent_piece_of_a_round_wall_is_sampled_on_itself() {
+        let corners = [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.1, 1.0),
+            (0.1, 9.0),
+            (0.0, 9.0),
+        ];
+        let outline =
+            corners.map(|(u, z): (f64, f64)| Point3::new(10.0 * u.cos(), 10.0 * u.sin(), z));
+        let wall = vcad_kernel_geom::CylinderSurface::new(10.0);
+        let (solid, face) = round_face(Box::new(wall), &outline);
+        let at = face_sample_point(&solid, face);
+        let u = at.y.atan2(at.x);
+        assert!((0.0..1.0).contains(&u) && (0.0..9.0).contains(&at.z));
+        assert!(u < 0.1 || at.z < 1.0, "{at:?} is in the notch");
     }
 }

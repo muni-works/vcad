@@ -1,0 +1,9 @@
+{
+  "id": "2026-12-27-small-round-pieces",
+  "version": "0.11.0",
+  "date": "2026-12-27",
+  "category": "fix",
+  "title": "Turned rims cut across rounded corners stay exact",
+  "summary": "Cutting a turned shape with a stepped rim out of a block with rounded corners could leave a tiny gap, so the exact STEP was refused. These cuts now close.",
+  "features": ["boolean", "step", "export"]
+}

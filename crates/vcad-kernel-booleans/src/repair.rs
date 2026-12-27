@@ -783,6 +783,11 @@ fn cleanup_loop_spikes(topo: &mut Topology, tolerance: f64) {
                 if are_close(&p_prev, &p_next, tolerance) {
                     topo.half_edges[he_next].origin = v_prev;
                     unlink_half_edge(topo, he_mid);
+                    // The other leg now runs from a corner to itself. A
+                    // neighbour it already had belongs to the face beyond.
+                    if hes.len() > 3 && topo.half_edges[he_prev].twin.is_some() {
+                        unlink_half_edge(topo, he_prev);
+                    }
                     changed = true;
                     break;
                 }
@@ -1039,5 +1044,42 @@ mod tests {
         assert_eq!(left.len(), 3);
         assert!(!far, "the spike is still in the outline");
         assert!(left.iter().all(|&he| topo.half_edges[he].twin.is_none()));
+    }
+
+    #[test]
+    fn a_removed_spike_gives_its_neighbour_back() {
+        // A square with a spike along the edge that two triangles share. The
+        // way out is paired with one of them already.
+        let mut topo = Topology::new();
+        let v: Vec<_> = [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, -1.0),
+            (0.0, -2.0),
+            (-2.0, 0.0),
+        ]
+        .iter()
+        .map(|&(x, y)| topo.add_vertex(Point3::new(x, y, 0.0)))
+        .collect();
+        let mut face = |corners: &[usize]| {
+            let hes: Vec<_> = corners.iter().map(|&c| topo.add_half_edge(v[c])).collect();
+            let lp = topo.add_loop(&hes);
+            topo.add_face(lp, 0, vcad_kernel_topo::Orientation::Forward);
+            hes
+        };
+        let square = face(&[0, 4, 0, 1, 2, 3]);
+        let below = face(&[4, 0, 5]);
+        let above = face(&[0, 4, 6]);
+        topo.add_edge(square[0], below[0]);
+
+        cleanup_loop_spikes(&mut topo, 1e-6);
+        collapse_degenerate_half_edges(&mut topo, 1e-6);
+        pair_half_edges(&mut topo, 1e-6);
+
+        let outline = topo.half_edges[square[3]].loop_id.unwrap();
+        assert_eq!(topo.loop_len(outline), 4);
+        assert_eq!(topo.half_edges[below[0]].twin, Some(above[0]));
     }
 }
