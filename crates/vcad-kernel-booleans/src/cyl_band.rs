@@ -518,7 +518,43 @@ pub(crate) fn parse_band(brep: &BRepSolid, face_id: FaceId) -> Option<(Wall, Cyl
     // vcad-kernel-tessellate — the parser and the renderer must accept
     // the same loop family or split faces silently degrade to
     // full-rectangle geometry.
-    let uvs = raw_uvs;
+    two_chain_band(&raw_uvs)
+        .or_else(|| two_chain_band(&without_spurs(&raw_uvs)?))
+        .map(|band| (cyl, band))
+        .or_else(|| {
+            if crate::split::split_debug_enabled() {
+                eprintln!(
+                    "parse_band: {face_id:?} rejected — two-chain parse failed on {} verts",
+                    raw_uvs.len()
+                );
+            }
+            None
+        })
+}
+
+/// A loop without the places where it runs out to a point and straight back.
+/// Both ways are the same edge, so nothing lies between them. `None` for a
+/// loop that has none.
+fn without_spurs(uvs: &[(f64, f64)]) -> Option<Vec<(f64, f64)>> {
+    let mut out = uvs.to_vec();
+    let spur = |loop_: &[(f64, f64)]| {
+        let n = loop_.len();
+        (0..n).find(|&i| {
+            let (before, after) = (loop_[(i + n - 1) % n], loop_[(i + 1) % n]);
+            angle_close(before.0, after.0, 1e-9) && (before.1 - after.1).abs() < 1e-7
+        })
+    };
+    while out.len() > 5 {
+        let Some(tip) = spur(&out) else { break };
+        let back = (tip + 1) % out.len();
+        out.remove(tip.max(back));
+        out.remove(tip.min(back));
+    }
+    (out.len() < uvs.len()).then_some(out)
+}
+
+/// The two chains of a loop, whatever vertex it starts at.
+fn two_chain_band(uvs: &[(f64, f64)]) -> Option<CylBand> {
     let n = uvs.len();
     if n < 4 {
         return None;
@@ -535,8 +571,8 @@ pub(crate) fn parse_band(brep: &BRepSolid, face_id: FaceId) -> Option<(Wall, Cyl
         TiePolicy::FlipAtConnector(1.0),
         TiePolicy::FlipAtConnector(-1.0),
     ] {
-        if let Some(band) = try_parse_two_chain(&uvs, policy) {
-            return Some((cyl, band));
+        if let Some(band) = try_parse_two_chain(uvs, policy) {
+            return Some(band);
         }
     }
 
@@ -548,7 +584,7 @@ pub(crate) fn parse_band(brep: &BRepSolid, face_id: FaceId) -> Option<(Wall, Cyl
     // bails ("short chains N 1"). The loop is cyclic and its parse must be
     // start-phase-independent the same way `reversed_winding` below already
     // is, so re-anchor at each true cyclic turning point and retry.
-    for start in cyclic_turning_points(&uvs) {
+    for start in cyclic_turning_points(uvs) {
         // Anchoring at vertex 0 is the identity rotation, which the linear
         // pass above just tried and failed; retrying it would only spend
         // four more parses per face in a hot path.
@@ -564,15 +600,9 @@ pub(crate) fn parse_band(brep: &BRepSolid, face_id: FaceId) -> Option<(Wall, Cyl
         ] {
             if let Some(band) = try_parse_two_chain(&rotated, policy) {
                 band_dbg!("parse_band: parsed after rotating to turning point {start}");
-                return Some((cyl, band));
+                return Some(band);
             }
         }
-    }
-    if crate::split::split_debug_enabled() {
-        eprintln!(
-            "parse_band: {face_id:?} rejected — two-chain parse failed on {} verts",
-            uvs.len()
-        );
     }
     None
 }

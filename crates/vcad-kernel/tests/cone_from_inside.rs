@@ -156,3 +156,54 @@ fn a_cut_through_the_wide_end_is_never_left_out() {
         }
     }
 }
+
+/// Four countersinks in one row down a tube: each one's straight side meets the
+/// wall at the same angle as the others' outlines. Two corners a millionth apart
+/// made an edge that other programs drop, with the whole cone.
+#[test]
+fn a_row_of_countersinks_has_no_edge_without_a_length() {
+    let mut part = Solid::cylinder(33.5, 120.0, 64)
+        .difference(&Solid::cylinder(30.0, 122.0, 64).translate(0.0, 0.0, -1.0));
+    for z in [18.0, 46.0, 74.0, 102.0] {
+        let cone = Solid::cone(WIDE, 2.28, WIDE - 2.28, 64)
+            .rotate(0.0, 90.0, 0.0)
+            .translate(29.2, 0.0, z)
+            .rotate(0.0, 0.0, 40.0);
+        part = part.difference(&cone);
+    }
+    assert!(part.degradations().is_empty(), "{:?}", part.degradations());
+    let topo = &part.as_brep().unwrap().topology;
+    let place = |he| topo.vertices[topo.half_edges[he].origin].point;
+    let shortest = topo
+        .half_edges
+        .iter()
+        .filter_map(|(id, edge)| {
+            let next = edge.next?;
+            let ring = edge.origin == topo.half_edges[next].origin;
+            (!ring).then(|| (place(next) - place(id)).norm())
+        })
+        .fold(f64::MAX, f64::min);
+    assert!(shortest > 1e-4, "an edge of {shortest:.2e} mm");
+}
+
+/// Rows side by side: a strip of the bore's wall between them had an outline
+/// that ran out to a point and back, and the next countersink didn't cut it.
+#[test]
+fn rows_of_countersinks_side_by_side_stay_exact() {
+    let long = 160.0;
+    let start = Solid::cylinder(OUTER, long, 64)
+        .difference(&Solid::cylinder(INNER, long + 2.0, 64).translate(0.0, 0.0, -1.0));
+    let whole = volume(&start);
+    let mut part = start;
+    for turn in [-60.0, -20.0, 20.0, 60.0] {
+        for z in [15.0, 43.0] {
+            part = part.difference(&sink(19.2, turn).translate(0.0, 0.0, z - LONG / 2.0));
+        }
+    }
+    assert!(part.degradations().is_empty(), "{:?}", part.degradations());
+    let (got, gone) = (whole - volume(&part), 8.0 * taken(19.2, false));
+    assert!(
+        (got - gone).abs() < 0.02 * gone,
+        "{got:.2} instead of {gone:.2} mm³ gone"
+    );
+}

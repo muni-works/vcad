@@ -523,25 +523,23 @@ fn through_round_wall(
             let t = from + (t - from).rem_euclid(2.0 * PI);
             (t < to).then_some(t)
         };
-        let mut corners: Vec<f64> = stops.iter().filter_map(lift).collect();
+        // The cone's own straight sides come first in `stops`. Whatever hits
+        // the same spot again, a hair beside it, would leave an edge too short
+        // to read back, also across the start of a closed line.
+        let mut corners: Vec<(f64, Point3)> = Vec::new();
         if ends {
-            corners.extend([from, to]);
+            corners.extend([from, to].map(|t| (t, at(t))));
         }
-        corners.sort_by(f64::total_cmp);
-        let mut points: Vec<(f64, Point3)> = Vec::new();
-        for t in corners {
+        for t in stops.iter().filter_map(lift) {
             let p = at(t);
-            if points.last().is_none_or(|c| (p - c.1).norm() > SAME) {
-                points.push((t, p));
+            if corners.iter().all(|c| (c.1 - p).norm() > SNAP) {
+                corners.push((t, p));
             }
         }
-        let corners = points.clone();
+        let mut points = corners.clone();
         for t in samples.iter().filter_map(lift) {
             let p = at(t);
-            let next = corners.partition_point(|c| c.0 < t);
-            let crowded = corners[next.saturating_sub(1)..(next + 1).min(corners.len())]
-                .iter()
-                .any(|c| (c.1 - p).norm() < CROWDED);
+            let crowded = corners.iter().any(|c| (c.1 - p).norm() < CROWDED);
             if !crowded {
                 points.push((t, p));
             }
