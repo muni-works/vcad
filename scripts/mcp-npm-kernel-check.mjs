@@ -263,7 +263,8 @@ async function main() {
   const { start, end } = findTrack(JSON.parse(doc.text));
   const { files } = JSON.parse(poured.text);
   const front = files.find((f) => /F_Cu/.test(f.name)).content;
-  const [x, y] = [(start.x + end.x) / 2, (start.y + end.y) / 2];
+  // The imported board counts y down, like KiCad; the Gerber counts it up.
+  const [x, y] = [(start.x + end.x) / 2, -(start.y + end.y) / 2];
   const copper = (off) => copperAt(front, x, y + off);
   // The track is 0.25 mm wide and the pour stays 0.2 mm away: bare from 0.125
   // to 0.325 mm on both sides.
