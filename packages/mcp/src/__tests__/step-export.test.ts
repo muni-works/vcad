@@ -38,6 +38,7 @@ describe("export_cad STEP for boolean documents", () => {
     const res = exportCad({ document: annulusDoc(), filename: "annulus.step" }, engine);
     const payload = JSON.parse(res.content[0].text) as Record<string, unknown>;
     expect(payload.format).toBe("step");
+    expect(payload.note).toContain("4 faces: 2 flat, 2 cylindrical.");
 
     const content = readFileSync(String(payload.path), "utf8");
     expect(content).toContain("ISO-10303-21");
@@ -51,6 +52,20 @@ describe("export_cad STEP for boolean documents", () => {
     );
     expect(meshes.length).toBe(1);
     expect(meshes[0].indices.length).toBeGreaterThan(0);
+  });
+
+  it("says so when a part is written as flat faces", () => {
+    // The kernel can't cut a ball by a square bar exactly yet.
+    const doc = engine.evalVcadSource(
+      '[root [union [sphere 10.0] [translate -3.0 -3.0 0.0 [cube 6.0 6.0 30.0]]] "steel"]',
+    );
+    const res = exportCad({ document: doc as Document, filename: "knob.step" }, engine);
+    const { note, path } = JSON.parse(res.content[0].text) as { note: string; path: string };
+    const written = readFileSync(path, "utf8").match(/ADVANCED_FACE/g)!.length;
+    expect(written).toBeGreaterThan(100);
+    const [, total, flat] = note.match(/(\d+) faces: .*?(\d+) flat/)!.map(Number);
+    expect(total).toBe(written);
+    expect(flat).toBeGreaterThan(100);
   });
 
   it("refuses mesh-only parts by name instead of dropping them silently", () => {

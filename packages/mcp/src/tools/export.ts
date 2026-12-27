@@ -96,8 +96,9 @@ export const exportCadSchema = {
       description:
         "Output filename with extension (.stl, .glb, or .step/.stp), " +
         "relative to the server working directory (or VCAD_MCP_EXPORT_DIR if set). " +
-        "STEP is a BRep AP214 export: booleans, transforms, fillets, and sweeps keep true " +
-        "analytic faces (the format CNC vendors quote from). Sheet-metal documents export the " +
+        "STEP is a BRep AP214 export (the format CNC vendors quote from): round faces stay true " +
+        "cylinders, cones, spheres and tori wherever vcad can make the cuts and joins exactly; otherwise " +
+        "the part is written as many small flat faces, and the result's face counts show it. Sheet-metal documents export the " +
         "FOLDED body with cylindrical bend faces auto-detected by 3D fab pipelines (e.g. " +
         "SendCutSend). Parts built from imported meshes have no BRep and are refused by name — " +
         "export those as STL.",
@@ -127,6 +128,32 @@ function notInStep(ir: Document, engine: Engine): number {
     return def !== undefined && roots.has(def.root) && staysPut(i.transform);
   });
   return ir.instances.length - right.length;
+}
+
+const FACE_KINDS: Record<string, string> = {
+  PLANE: "flat",
+  CYLINDRICAL_SURFACE: "cylindrical",
+  CONICAL_SURFACE: "conical",
+  SPHERICAL_SURFACE: "spherical",
+  TOROIDAL_SURFACE: "toroidal",
+};
+
+/** The faces of a STEP file by kind, such as "7 faces: 6 flat, 1 cylindrical". */
+function countStepFaces(step: Uint8Array): string {
+  const text = Buffer.from(step.buffer, step.byteOffset, step.byteLength).toString("latin1");
+  const kinds = new Map<string, string>();
+  for (const [, id, type] of text.matchAll(/^#(\d+)\s*=\s*(PLANE|\w+_SURFACE)\(/gm)) {
+    kinds.set(id, FACE_KINDS[type] ?? "free-form");
+  }
+  const counts = new Map<string, number>();
+  let total = 0;
+  for (const [, surface] of text.matchAll(/^#\d+\s*=\s*ADVANCED_FACE\(.*#(\d+),\s*\.[TF]\.\)/gm)) {
+    const kind = kinds.get(surface) ?? "free-form";
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    total += 1;
+  }
+  const listed = [...Object.values(FACE_KINDS), "free-form"].filter((kind) => counts.has(kind));
+  return `${total} faces: ${listed.map((kind) => `${counts.get(kind)} ${kind}`).join(", ")}`;
 }
 
 function staysPut(t?: Transform3D): boolean {
@@ -187,7 +214,9 @@ export function exportCad(
     if (!allowOpen) refuseOpenStep(bytes);
     return deliver(filename, bytes, {
       format: stepExt,
-      note: "BRep AP214 export — analytic faces (planes/cylinders/spheres/cones/tori/NURBS) preserved through booleans; ready for CNC quoting.",
+      note:
+        `STEP AP214 with ${countStepFaces(bytes)}. Where vcad can't make a cut or join exactly, it writes the ` +
+        "part as many small flat faces instead of true round ones. Compare with the faces the part should have.",
     });
   }
 
@@ -248,7 +277,7 @@ export const toolDefs: ToolDef[] = [
     name: "export_cad",
     pack: null,
     description:
-      "Export a CAD document to a file. Supports STL (3D printing), GLB (visualization), and STEP AP214 (CNC quoting: BRep with true analytic faces, preserved through booleans/transforms/fillets/sweeps; sheet-metal documents export the FOLDED body with cylindrical bend faces that 3D fab pipelines like SendCutSend auto-detect). Mesh-only parts (imported meshes) can't go to STEP and are refused by name — use STL for those. Format is determined by file extension. Pass `joint_state` to export a jointed assembly at a real pose (joint id or name → degrees, or mm for sliders) instead of its zero pose.",
+      "Export a CAD document to a file. Supports STL (3D printing), GLB (visualization), and STEP AP214 (CNC quoting: BRep with true round faces wherever the cuts and joins can be made exactly, else many small flat ones, and the result says how many faces of each kind; sheet-metal documents export the FOLDED body with cylindrical bend faces that 3D fab pipelines like SendCutSend auto-detect). Mesh-only parts (imported meshes) can't go to STEP and are refused by name — use STL for those. Format is determined by file extension. Pass `joint_state` to export a jointed assembly at a real pose (joint id or name → degrees, or mm for sliders) instead of its zero pose.",
     inputSchema: exportCadSchema,
     handler: (a, c) => exportCad(a, c.engine),
     behavior: behavior({}),
