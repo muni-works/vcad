@@ -172,6 +172,110 @@ pub(crate) fn section(
     )
 }
 
+/// Give the line a flat face cuts into a round wall a corner exactly where the
+/// wall goes over into a cone.
+///
+/// The cone's own section has a corner there. Where the two meet at a few
+/// degrees, their chords would otherwise cross some microns beside it, and the
+/// flat face would get a corner that neither round face has.
+pub(crate) fn corners_at_cones(
+    a: (&BRepSolid, FaceId),
+    b: (&BRepSolid, FaceId),
+    curve: IntersectionCurve,
+) -> IntersectionCurve {
+    /// Farthest a corner can lie off the chord it goes into.
+    const RISE: f64 = 5e-3;
+    let IntersectionCurve::Sampled(mut points) = curve else {
+        return curve;
+    };
+    for (round, flat) in [(a, b), (b, a)] {
+        let (Some(wall), Some(plane)) = (
+            surface_of::<CylinderSurface>(round.0, round.1),
+            surface_of::<Plane>(flat.0, flat.1),
+        ) else {
+            continue;
+        };
+        for p in rim_points(&wall, &rims_at_cones(round, &wall), &plane) {
+            let nearest = points
+                .windows(2)
+                .map(|w| {
+                    let side = w[1] - w[0];
+                    let t = ((p - w[0]).dot(side) / side.norm_squared().max(1e-30)).clamp(0.0, 1.0);
+                    (p - (w[0] + t * side)).norm()
+                })
+                .enumerate()
+                .min_by(|x, y| x.1.total_cmp(&y.1));
+            let Some((i, _)) = nearest.filter(|(_, off)| *off < RISE) else {
+                continue;
+            };
+            let last = points.len() - 1;
+            // A sample right beside the corner becomes the corner.
+            match [i, i + 1]
+                .into_iter()
+                .find(|&k| (points[k] - p).norm() < CROWDED)
+            {
+                Some(k) => {
+                    let closed = (points[0] - points[last]).norm() < 1e-9;
+                    points[k] = p;
+                    if closed && (k == 0 || k == last) {
+                        (points[0], points[last]) = (p, p);
+                    }
+                }
+                None => points.insert(i + 1, p),
+            }
+        }
+    }
+    IntersectionCurve::Sampled(points)
+}
+
+/// The heights along a round wall's axis where its face ends at a cone.
+fn rims_at_cones((solid, face): (&BRepSolid, FaceId), wall: &CylinderSurface) -> Vec<f64> {
+    let axis = wall.axis.into_inner();
+    let heights = edges_of(solid, face)
+        .into_iter()
+        .map(|(p, _)| (p - wall.center).dot(axis));
+    let (lo, hi) = heights.fold((f64::MAX, f64::MIN), |(l, h), x| (l.min(x), h.max(x)));
+    let mut ends = vec![lo, hi];
+    ends.retain(|h| {
+        solid.geometry.surfaces.iter().any(|surface| {
+            let Some(cone) = surface.as_any().downcast_ref::<ConeSurface>() else {
+                return false;
+            };
+            let from_tip = wall.center + axis * *h - cone.apex;
+            let up = cone.axis.into_inner();
+            up.cross(axis).norm() < 1e-9
+                && from_tip.cross(up).norm() < SAME
+                && (from_tip.dot(up) * cone.half_angle.tan() - wall.radius).abs() < SAME
+        })
+    });
+    ends
+}
+
+/// Where a plane meets a round wall at these heights.
+fn rim_points(wall: &CylinderSurface, heights: &[f64], plane: &Plane) -> Vec<Point3> {
+    let n = plane.normal_dir.into_inner();
+    let (axis, x) = (wall.axis.into_inner(), wall.ref_dir.into_inner());
+    let y = axis.cross(x);
+    let (nx, ny) = (n.dot(x), n.dot(y));
+    let swing = wall.radius * nx.hypot(ny);
+    if swing < SAME {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for h in heights {
+        let middle = wall.center + axis * *h;
+        let k = (plane.origin - middle).dot(n) / swing;
+        if k.abs() >= 1.0 {
+            continue;
+        }
+        for turn in [-k.acos(), k.acos()] {
+            let (sin, cos) = (ny.atan2(nx) + turn).sin_cos();
+            out.push(middle + wall.radius * (cos * x + sin * y));
+        }
+    }
+    out
+}
+
 /// Whether a cylinder wall ends before the plane of a circle around it.
 fn ends_short_of((solid, face): (&BRepSolid, FaceId), circle: &Circle3d) -> bool {
     let Some(wall) = surface_of::<CylinderSurface>(solid, face) else {
@@ -958,5 +1062,41 @@ mod tests {
         }
         let z = (34.0f64.sqrt() - 4.0) / 0.4;
         assert!(has(0.0, z), "edge at {z}");
+    }
+
+    /// The flat face x = 0 cuts a round wall whose bottom rim is also the wide
+    /// end of a cone, with a line that passes 2 microns beside the rim's point.
+    #[test]
+    fn a_line_on_a_round_wall_has_a_corner_where_a_cone_begins() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let (flat, _) = pair(Vec3::new(1.0, 0.0, 0.0));
+        let mut round = vcad_kernel_primitives::make_cylinder(5.0, 10.0, 32);
+        for v in round.topology.vertices.values_mut() {
+            v.point.x += 3.0;
+        }
+        for s in &mut round.geometry.surfaces {
+            *s = s.transform(&vcad_kernel_math::Transform::translation(3.0, 0.0, 0.0));
+        }
+        let wall = face(&round, |f| {
+            surface_of::<CylinderSurface>(&round, f).is_some()
+        });
+        let line = |round: &BRepSolid| {
+            let beside = [-1.0, 1.0, 9.0].map(|z| Point3::new(0.0, 4.000_002, z));
+            let line = IntersectionCurve::Sampled(beside.to_vec());
+            match corners_at_cones((&flat.0, flat.1), (round, wall), line) {
+                IntersectionCurve::Sampled(points) => points,
+                _ => panic!("still a line"),
+            }
+        };
+        assert_eq!(line(&round).len(), 3, "no cone, no corner");
+
+        let mut cone = ConeSurface::new(std::f64::consts::FRAC_PI_4);
+        cone.apex = Point3::new(3.0, 0.0, -5.0);
+        assert_eq!(cone.axis.into_inner(), up);
+        round.geometry.add_surface(Box::new(cone));
+        let points = line(&round);
+        assert_eq!(points.len(), 4);
+        let rim = Point3::new(0.0, 4.0, 0.0);
+        assert!((points[1] - rim).norm() < 1e-9, "{:?}", points[1]);
     }
 }

@@ -3748,6 +3748,7 @@ pub(crate) fn brep_boolean(
             let curve = ssi::intersect_surfaces(surf_a.as_ref(), surf_b.as_ref())?;
             let curve =
                 crate::cone_section::section((&a, face_a), (&b, face_b), &curve).unwrap_or(curve);
+            let curve = crate::cone_section::corners_at_cones((&a, face_a), (&b, face_b), curve);
 
             if matches!(curve, ssi::IntersectionCurve::Empty) {
                 return Ok(None);

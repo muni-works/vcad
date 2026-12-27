@@ -442,3 +442,42 @@ fn a_bar_in_the_slope_of_a_cone() {
     exact(&format!("[difference {bar} {cone}]"), 1947.93, 2.0);
     exact(&format!("[union {bar} {cone}]"), 4304.13, 3.0);
 }
+
+/// Cut a round knob, 30 long along X with this outline (radius, height), out
+/// of a bar 30 high with that one (x, y).
+fn knob_out_of_a_bar(knob: &str, bar: &str) -> String {
+    let outline = |at: &str, up: &str, points: &str| {
+        format!("[sketch 0 0 {at} 1 0 0 {up} #[[polygon #[{points}]]]]")
+    };
+    let knob = outline("0", "0 0 1", knob);
+    let bar = outline("3", "0 1 0", bar);
+    format!(
+        "[difference [rotate 0 -90 0 [revolve 0 0 0 0 0 1 360 {knob}]] \
+         [extrude 0 0 30 {bar}]]"
+    )
+}
+
+/// The knob's rim is rounded in steps, each a cone, and the bar's corner in
+/// flat faces. Where they meet, pieces of the cones are a few hundredths of a
+/// millimetre wide, and flat faces cross the round wall just beside its rim.
+/// The volumes are what the bar holds outside the knob's circles, summed.
+#[test]
+fn a_knob_with_a_stepped_rim_beside_a_rounded_corner() {
+    let four_steps = "0 -30 20 -30 20 0 19.7716 1.1481 19.1213 2.1213 18.1481 2.7716 17 3 0 3";
+    let six_steps = "0 -30 20 -30 20 0 19.9319 0.5176 19.7321 1 19.4142 1.4142 19 1.7321 \
+         18.5176 1.9319 18 2 0 2";
+    // An inner corner of 10 mm and one of 6 mm.
+    let bar = "-1.5 4 -1.3982 5.4231 -1.0949 6.8173 -0.5963 8.1542 0.0875 9.4064 0.9425 \
+         10.5486 1.9514 11.5575 3.0936 12.4125 4.3458 13.0963 5.6827 13.5949 7.0769 \
+         13.8982 8.5 14 10.5 14 10.5 19 -6 19 -6 4";
+    exact(&knob_out_of_a_bar(six_steps, bar), 3640.86, 1.0);
+    let bar = "-1.5 14 -1.4389 14.8539 -1.257 15.6904 -0.9578 16.4925 -0.5475 17.2438 \
+         -0.0345 17.9292 0.5708 18.5345 1.2562 19.0475 2.0075 19.4578 2.8096 19.757 \
+         3.6461 19.9389 4.5 20 6.5 20 6.5 25 -6 25 -6 14";
+    exact(&knob_out_of_a_bar(four_steps, bar), 2853.07, 1.0);
+    // An outer corner of 8 mm.
+    let bar = "-3.5 13 -3.3785 14.3892 -3.0175 15.7362 -2.4282 17 -1.6284 18.1423 -0.6423 \
+         19.1284 0.5 19.9282 1.7638 20.5175 3.1108 20.8785 4.5 21 25 21 25 -1 -3.5 \
+         -1";
+    exact(&knob_out_of_a_bar(four_steps, bar), 10858.49, 2.0);
+}
