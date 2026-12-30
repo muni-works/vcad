@@ -434,3 +434,111 @@ fn parameters_and_datums_round_trip_through_json() {
         315.0
     );
 }
+
+// ============================================================================
+// Sketch points
+// ============================================================================
+
+/// A 40 x 20 plate, two holes drawn in its sketch. `hole` makes one hole loop
+/// from its center x.
+fn sketch_plate(hole_d: &str, hole: impl Fn(f64) -> String) -> String {
+    format!(
+        "[defparam hole_d {hole_d}]\n[root [extrude 0.0 0.0 5.0 \
+         [sketch 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 #[[polygon \
+         #[0.0 0.0 40.0 0.0 40.0 20.0 0.0 20.0] #[{} {}]]]]] \"steel\"]",
+        hole(10.0),
+        hole(30.0)
+    )
+}
+
+fn circle(cx: f64) -> String {
+    format!("#[{cx:?} 10.0 [/ hole_d 2.0]]")
+}
+
+/// The same hole drawn as a 32-sided polygon.
+fn ring(cx: f64) -> String {
+    let pts: Vec<String> = (0..32)
+        .map(|k| {
+            let (s, c) = (std::f64::consts::TAU * k as f64 / 32.0).sin_cos();
+            format!(
+                "[+ {cx:?} [* hole_d {:.6}]] [+ 10.0 [* hole_d {:.6}]]",
+                c / 2.0,
+                s / 2.0
+            )
+        })
+        .collect();
+    format!("#[{}]", pts.join(" "))
+}
+
+/// Every sketch coordinate in the document, outline first, then holes.
+fn sketch_points(doc: &Document) -> Vec<f64> {
+    let CsgOp::Sketch2D {
+        segments, holes, ..
+    } = doc
+        .nodes
+        .values()
+        .map(|n| &n.op)
+        .find(|op| matches!(op, CsgOp::Sketch2D { .. }))
+        .expect("a sketch")
+    else {
+        unreachable!()
+    };
+    segments
+        .iter()
+        .chain(holes.iter().flatten().flatten())
+        .flat_map(|s| match s {
+            vcad_ir::SketchSegment2D::Line { start, end } => vec![start.x, start.y, end.x, end.y],
+            vcad_ir::SketchSegment2D::Arc {
+                start, end, center, ..
+            } => vec![start.x, start.y, end.x, end.y, center.x, center.y],
+        })
+        .collect()
+}
+
+fn assert_close(a: &[f64], b: &[f64]) {
+    assert_eq!(a.len(), b.len());
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        assert!((x - y).abs() < 1e-9, "point {i}: {x} vs {y}");
+    }
+}
+
+#[test]
+fn holes_drawn_in_a_sketch_follow_their_parameter() {
+    for hole in [circle as fn(f64) -> String, ring] {
+        let (doc, warnings) = eval_vcad_parametric(&sketch_plate("3.2", hole), None, None).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let driven = with_params(&doc, &[("hole_d", 4.0)]);
+        let reauthored = eval_vcad(&sketch_plate("4.0", hole), None).unwrap();
+        assert_close(&sketch_points(&driven), &sketch_points(&reauthored));
+        assert_ne!(sketch_points(&doc), sketch_points(&driven));
+    }
+}
+
+#[test]
+fn a_sketch_outline_follows_its_parameter_and_stays_closed() {
+    let src = "[defparam w 30.0]\n[root [extrude 0.0 0.0 5.0 \
+               [sketch 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 #[[polygon \
+               #[0.0 0.0 w 0.0 w 10.0 0.0 10.0]]]]] \"steel\"]";
+    let (doc, warnings) = eval_vcad_parametric(src, None, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let p = sketch_points(&with_params(&doc, &[("w", 47.3)]));
+    // Each segment ends exactly where the next one starts.
+    for i in 0..4 {
+        let next = (i + 1) % 4 * 4;
+        assert_eq!(p[i * 4 + 2..i * 4 + 4], p[next..next + 2]);
+    }
+    assert_eq!(p.iter().filter(|v| **v == 47.3).count(), 4);
+}
+
+#[test]
+fn a_nonlinear_sketch_point_keeps_its_literal_and_says_so() {
+    let hole = |cx: f64| format!("#[{cx:?} 10.0 [* hole_d hole_d]]");
+    let (doc, warnings) = eval_vcad_parametric(&sketch_plate("1.5", hole), None, None).unwrap();
+    assert!(doc.bindings.is_empty());
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("'hole_d' drives no geometry")),
+        "{warnings:?}"
+    );
+}

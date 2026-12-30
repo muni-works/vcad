@@ -30,6 +30,8 @@ pub enum NodeRole {
     Rotate,
     /// The translation wrapper (the feature's root node).
     Translate,
+    /// A sketch the feature is built from. A loft has several, in order.
+    Sketch,
 }
 
 /// One old-node → (feature, role) correspondence produced by migration.
@@ -211,6 +213,58 @@ fn role_for_field(field_path: &str) -> NodeRole {
     }
 }
 
+/// The names `PartInfo` variants give their leaf node. `textNodeId` comes
+/// before `extrudeNodeId`: a text feature has both, and its leaf is the text.
+const LEAF_NODE_KEYS: &[&str] = &[
+    "primitiveNodeId",
+    "textNodeId",
+    "extrudeNodeId",
+    "revolveNodeId",
+    "sweepNodeId",
+    "loftNodeId",
+    "booleanNodeId",
+    "filletNodeId",
+    "chamferNodeId",
+    "shellNodeId",
+    "patternNodeId",
+    "mirrorNodeId",
+    "hullNodeId",
+];
+
+/// Node id of a feature's `index`-th sketch.
+fn sketch_node_id(part: &serde_json::Value, index: usize) -> Option<NodeId> {
+    match part.get("sketchNodeIds") {
+        Some(ids) => ids.get(index)?.as_u64(),
+        None if index == 0 => role_node_id(part, NodeRole::Sketch),
+        None => None,
+    }
+}
+
+/// Where bindings on an old node go: a feature, and which of its sketches
+/// when the node was one.
+type BindingTarget<'a> = (&'a str, Option<usize>);
+
+/// Binding targets per old node. A sketch shared by several features has one
+/// target in each, since every feature gets its own copy.
+fn binding_targets(map: &MigrationMap) -> HashMap<NodeId, Vec<BindingTarget<'_>>> {
+    let mut sketches: HashMap<&str, usize> = HashMap::new();
+    let mut out: HashMap<NodeId, Vec<BindingTarget<'_>>> = HashMap::new();
+    for m in &map.mappings {
+        let feature = m.feature_id.as_str();
+        if m.role != NodeRole::Sketch {
+            // A node appears once; later wins, harmless.
+            out.insert(m.old_node_id, vec![(feature, None)]);
+            continue;
+        }
+        let next = sketches.entry(feature).or_default();
+        out.entry(m.old_node_id)
+            .or_default()
+            .push((feature, Some(*next)));
+        *next += 1;
+    }
+    out
+}
+
 /// Read one role's node id out of a serialized `PartInfo`.
 ///
 /// Goes through JSON rather than a 20-variant match per role: every variant
@@ -219,7 +273,10 @@ fn role_for_field(field_path: &str) -> NodeRole {
 /// This runs once per document load, not per frame.
 fn role_node_id(part: &serde_json::Value, role: NodeRole) -> Option<NodeId> {
     let key = match role {
-        NodeRole::Primitive => "primitiveNodeId",
+        NodeRole::Primitive => {
+            return LEAF_NODE_KEYS.iter().find_map(|k| part.get(k)?.as_u64());
+        }
+        NodeRole::Sketch => "sketchNodeId",
         NodeRole::Scale => "scaleNodeId",
         NodeRole::Rotate => "rotateNodeId",
         NodeRole::Translate => "translateNodeId",
@@ -252,11 +309,7 @@ pub fn remap_bindings(
             }
         }
     }
-    // old node id -> feature id (a node appears once; later wins, harmless)
-    let mut old_to_feature: HashMap<NodeId, &str> = HashMap::new();
-    for m in &map.mappings {
-        old_to_feature.insert(m.old_node_id, m.feature_id.as_str());
-    }
+    let targets = binding_targets(map);
 
     let mut out = RemappedBindings::default();
     for (key, expr) in bindings {
@@ -268,26 +321,34 @@ pub fn remap_bindings(
             out.dropped.push(format!("{key}: node id is not a number"));
             continue;
         };
-        let Some(fid) = old_to_feature.get(&old_id) else {
+        let Some(targets) = targets.get(&old_id) else {
             out.dropped.push(format!(
                 "{key}: node {old_id} did not survive migration (its op has no feature)"
             ));
             continue;
         };
-        let Some(part) = by_feature.get(fid) else {
-            out.dropped
-                .push(format!("{key}: feature {fid} was not materialized"));
-            continue;
-        };
-        let role = role_for_field(field);
-        let Some(new_id) = role_node_id(part, role) else {
-            out.dropped.push(format!(
-                "{key}: feature {fid} has no {role:?} node to carry field {field:?}"
-            ));
-            continue;
-        };
-        out.bindings
-            .insert(format!("{new_id}:{field}"), expr.clone());
+        for (fid, sketch) in targets {
+            let Some(part) = by_feature.get(fid) else {
+                out.dropped
+                    .push(format!("{key}: feature {fid} was not materialized"));
+                continue;
+            };
+            let (role, new_id) = match sketch {
+                Some(i) => (NodeRole::Sketch, sketch_node_id(part, *i)),
+                None => {
+                    let role = role_for_field(field);
+                    (role, role_node_id(part, role))
+                }
+            };
+            let Some(new_id) = new_id else {
+                out.dropped.push(format!(
+                    "{key}: feature {fid} has no {role:?} node to carry field {field:?}"
+                ));
+                continue;
+            };
+            out.bindings
+                .insert(format!("{new_id}:{field}"), expr.clone());
+        }
     }
     out
 }
@@ -755,6 +816,16 @@ fn migrate_node(
         for (old, role) in chain {
             ctx.record_role(old, id, role);
         }
+        let sketches: &[NodeId] = match &leaf.op {
+            CsgOp::Extrude { sketch, .. }
+            | CsgOp::Revolve { sketch, .. }
+            | CsgOp::Sweep { sketch, .. } => std::slice::from_ref(sketch),
+            CsgOp::Loft { sketches, .. } => sketches,
+            _ => &[],
+        };
+        for sketch in sketches {
+            ctx.record_role(*sketch, id, NodeRole::Sketch);
+        }
     }
     fid
 }
@@ -834,6 +905,23 @@ fn migrate_doc_extras(crdt: &mut CrdtDocument, ctx: &mut MigrationCtx, doc: &Doc
 /// Key on the `doc-extras` blob holding bindings addressed by feature.
 pub(crate) const FEATURE_BINDINGS: &str = "feature_bindings";
 
+/// Numeric op fields by dotted binding path, serializing each op once.
+#[derive(Default)]
+struct OpJson(HashMap<NodeId, serde_json::Value>);
+
+impl OpJson {
+    fn field(&mut self, doc: &Document, node: NodeId, path: &str) -> Option<f64> {
+        let op = self.0.entry(node).or_insert_with(|| {
+            doc.nodes
+                .get(&node)
+                .and_then(|n| serde_json::to_value(&n.op).ok())
+                .unwrap_or_default()
+        });
+        op.pointer(&format!("/{}", path.replace('.', "/")))?
+            .as_f64()
+    }
+}
+
 /// Persist `doc.bindings` against features instead of v1 node ids. Node ids
 /// are reassigned on every materialize, so a stored id would go stale at the
 /// first edit; the feature id and field path don't.
@@ -844,19 +932,29 @@ fn store_feature_bindings(crdt: &mut CrdtDocument, doc: &Document, map: &Migrati
     if bindings.is_empty() {
         return;
     }
-    let features: HashMap<NodeId, &str> = map
-        .mappings
-        .iter()
-        .map(|m| (m.old_node_id, m.feature_id.as_str()))
-        .collect();
-    let records: Vec<serde_json::Value> = bindings
-        .iter()
-        .filter_map(|(key, expr)| {
-            let (node, field) = key.split_once(':')?;
-            let feature = features.get(&node.parse::<NodeId>().ok()?)?;
-            Some(serde_json::json!({ "feature": feature, "field": field, "expr": expr }))
-        })
-        .collect();
+    let targets = binding_targets(map);
+    let mut ops = OpJson::default();
+    let mut records: Vec<serde_json::Value> = Vec::new();
+    for (key, expr) in &bindings {
+        let Some((node, field)) = key.split_once(':') else {
+            continue;
+        };
+        let Ok(node) = node.parse::<NodeId>() else {
+            continue;
+        };
+        for (feature, sketch) in targets.get(&node).into_iter().flatten() {
+            let mut record =
+                serde_json::json!({ "feature": feature, "field": field, "expr": expr });
+            if let Some(i) = sketch {
+                // Sketch points are addressed by position, so remember the
+                // value: a redrawn sketch must not be pulled back to the old
+                // shape by bindings meant for other points.
+                record["sketch"] = (*i).into();
+                record["was"] = ops.field(doc, node, field).into();
+            }
+            records.push(record);
+        }
+    }
     let Some(fid) = crdt
         .ordered_features()
         .into_iter()
@@ -879,13 +977,15 @@ fn store_feature_bindings(crdt: &mut CrdtDocument, doc: &Document, map: &Migrati
 
 /// Turn feature-addressed bindings back into `"<nodeId>:<field>"` keys for
 /// this materialize. Returns the bindings plus one warning per record whose
-/// feature or node is gone.
+/// feature or node is gone, or whose sketch has been redrawn since.
 pub(crate) fn resolve_feature_bindings(
+    doc: &Document,
     records: &[serde_json::Value],
     parts_json: &serde_json::Value,
 ) -> (serde_json::Map<String, serde_json::Value>, Vec<String>) {
     let mut out = serde_json::Map::new();
     let mut warnings = Vec::new();
+    let mut ops = OpJson::default();
     for record in records {
         let (Some(feature), Some(field), Some(expr)) = (
             record.get("feature").and_then(|v| v.as_str()),
@@ -898,8 +998,26 @@ pub(crate) fn resolve_feature_bindings(
             let part = parts
                 .iter()
                 .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(feature))?;
-            role_node_id(part, role_for_field(field))
+            match record.get("sketch").and_then(|v| v.as_u64()) {
+                Some(i) => sketch_node_id(part, i as usize),
+                None => role_node_id(part, role_for_field(field)),
+            }
         });
+        // A feature that can't build yet (no profile, no input) is `Empty`
+        // and carries no fields; a binding on it would fail the document.
+        let node =
+            node.filter(|id| !matches!(doc.nodes.get(id).map(|n| &n.op), Some(CsgOp::Empty)));
+        if let (Some(id), Some(was)) = (node, record.get("was").and_then(|v| v.as_f64())) {
+            let same = ops
+                .field(doc, id, field)
+                .is_some_and(|now| (now - was).abs() <= 1e-9 * (1.0 + was.abs()));
+            if !same {
+                warnings.push(format!(
+                    "binding on {feature}.{field} dropped: the sketch was changed"
+                ));
+                continue;
+            }
+        }
         match node {
             Some(id) => {
                 out.insert(format!("{id}:{field}"), expr.clone());
@@ -1531,6 +1649,113 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two extrusions of one sketch, whose hole and both heights follow
+    /// parameters.
+    fn sketch_plate() -> Document {
+        let arc = |a: f64, b: f64| {
+            serde_json::json!({"type": "Arc", "start": {"x": a, "y": 10.0},
+                "end": {"x": b, "y": 10.0}, "center": {"x": 10.0, "y": 10.0}, "ccw": true})
+        };
+        let line = |a: [f64; 2], b: [f64; 2]| {
+            serde_json::json!({"type": "Line", "start": {"x": a[0], "y": a[1]},
+                "end": {"x": b[0], "y": b[1]}})
+        };
+        let p = [[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]];
+        let extrude = |z: f64| {
+            serde_json::json!({"type": "Extrude", "sketch": 1,
+                "direction": {"x": 0.0, "y": 0.0, "z": z}})
+        };
+        let mut doc = Document::default();
+        let ops = [
+            serde_json::json!({"type": "Sketch2D",
+                "origin": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "x_dir": {"x": 1.0, "y": 0.0, "z": 0.0},
+                "y_dir": {"x": 0.0, "y": 1.0, "z": 0.0},
+                "segments": (0..4).map(|i| line(p[i], p[(i + 1) % 4])).collect::<Vec<_>>(),
+                "holes": [[arc(11.6, 8.4), arc(8.4, 11.6)]]}),
+            extrude(5.0),
+            extrude(-5.0),
+        ];
+        for (i, op) in ops.into_iter().enumerate() {
+            let id = i as NodeId + 1;
+            let op = serde_json::from_value(op).expect("op parses");
+            doc.nodes.insert(id, Node { id, name: None, op });
+        }
+        doc.roots = [2, 3]
+            .map(|root| {
+                serde_json::from_value(serde_json::json!({"root": root, "material": "steel"}))
+                    .expect("entry parses")
+            })
+            .to_vec();
+        doc.parameters = serde_json::from_value(serde_json::json!({
+            "d": {"value": 3.2}, "t": {"value": 5.0}
+        }))
+        .expect("parameters parse");
+        doc.bindings = serde_json::from_value(serde_json::json!({
+            "1:holes.0.0.start.x": "10 + 0.5 * d", "1:holes.0.0.end.x": "10 - 0.5 * d",
+            "1:holes.0.1.start.x": "10 - 0.5 * d", "1:holes.0.1.end.x": "10 + 0.5 * d",
+            "2:direction.z": "t", "3:direction.z": "-t"
+        }))
+        .expect("bindings parse");
+        doc
+    }
+
+    #[test]
+    fn sketch_bindings_survive_a_reload_in_every_feature() {
+        let once = crate::materializer::materialize(&migrate_v1(&sketch_plate())).document;
+        let mut twice = crate::materializer::materialize(&migrate_v1(&once)).document;
+        assert_eq!(twice.bindings.iter().count(), 10, "{:?}", twice.bindings);
+        twice.parameters.get_mut("d").unwrap().value = vcad_ir::Expr::Number(4.0);
+        twice.parameters.get_mut("t").unwrap().value = vcad_ir::Expr::Number(7.0);
+        vcad_ir::resolve_document(&mut twice).expect("every binding fits its node");
+        let mut heights = Vec::new();
+        let mut holes = 0;
+        for n in twice.nodes.values() {
+            match &n.op {
+                CsgOp::Extrude { direction, .. } => heights.push(direction.z),
+                CsgOp::Sketch2D { holes: Some(h), .. } => {
+                    holes += 1;
+                    let vcad_ir::SketchSegment2D::Arc { start, end, .. } = &h[0][0] else {
+                        panic!("arc")
+                    };
+                    assert_eq!((start.x, end.x), (12.0, 8.0));
+                }
+                _ => {}
+            }
+        }
+        heights.sort_by(f64::total_cmp);
+        assert_eq!((holes, heights), (2, vec![-7.0, 7.0]));
+    }
+
+    /// Points are addressed by position. Once a sketch is redrawn, its old
+    /// bindings would pull the new outline apart or fail the document.
+    #[test]
+    fn redrawing_a_sketch_drops_its_bindings() {
+        let mut crdt = migrate_v1(&sketch_plate());
+        let extrudes: Vec<FeatureId> = crdt
+            .ordered_features()
+            .into_iter()
+            .filter(|(_, f)| f.kind == "extrude")
+            .map(|(id, _)| id)
+            .collect();
+        let mut sketch = serde_json::to_value(&sketch_plate().nodes[&1].op).unwrap();
+        sketch["holes"] = serde_json::json!([]);
+        for id in &extrudes {
+            crdt.set_param(*id, "sketch", Value::String(sketch.to_string()));
+        }
+        let out = crate::materializer::materialize(&crdt);
+        let mut doc = out.document;
+        assert_eq!(doc.bindings.iter().count(), 2, "only the heights stay");
+        assert_eq!(
+            out.warnings
+                .iter()
+                .filter(|w| w.contains("sketch was changed"))
+                .count(),
+            8
+        );
+        vcad_ir::resolve_document(&mut doc).expect("the document still resolves");
     }
 
     #[test]

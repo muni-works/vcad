@@ -894,3 +894,74 @@ fn a_panicking_tool_is_a_tool_error() {
         json!({"source": "[pub let a [cube 10.0 10.0 10.0]]"}),
     );
 }
+
+/// A 40 x 20 x 5 plate, two holes in its sketch with this radius expression.
+fn sketch_plate(hole_d: f64, r: &str) -> String {
+    format!(
+        "[defparam hole_d {hole_d:?}] [root [extrude 0.0 0.0 5.0 \
+         [sketch 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 #[[polygon \
+         #[0.0 0.0 40.0 0.0 40.0 20.0 0.0 20.0] \
+         #[#[10.0 10.0 {r}] #[30.0 10.0 {r}]]]]]] \"steel\"]"
+    )
+}
+
+#[test]
+fn set_parameters_resizes_holes_drawn_in_a_sketch() {
+    let (hl, _d) = headless();
+    let volume = |args: Value| {
+        hl.ok("inspect_cad", args)["structuredContent"]["volume"]
+            .as_f64()
+            .unwrap()
+    };
+    let r = "[/ hole_d 2.0]";
+    let made = hl.ok("create_cad_loon", json!({"source": sketch_plate(3.2, r)}));
+    let id = made["structuredContent"]["document_id"].clone();
+    let before = volume(json!({"document_id": id}));
+    let set = hl.ok(
+        "set_parameters",
+        json!({"document_id": id, "parameters": {"hole_d": 4.0}}),
+    );
+    assert_eq!(set["structuredContent"]["applied"]["hole_d"], 4.0);
+    let after = volume(json!({"document_id": id}));
+
+    let made = hl.ok("create_cad_loon", json!({"source": sketch_plate(4.0, r)}));
+    let want = volume(json!({"document_id": made["structuredContent"]["document_id"]}));
+    assert!((after - want).abs() < 1e-6, "{after} vs {want}");
+    assert!(before - after > 40.0, "{before} -> {after}");
+}
+
+#[test]
+fn a_parameter_that_drives_nothing_is_reported_and_refused() {
+    let (ap, fake) = app();
+    let made = ap.ok(
+        "create_cad_loon",
+        json!({"source": sketch_plate(1.5, "[* hole_d hole_d]")}),
+    );
+    let notes = made["content"].to_string();
+    assert!(notes.contains("'hole_d' drives no geometry"), "{notes}");
+
+    let steps = fake.applied.lock().unwrap().len();
+    let set = ap.call("set_parameters", json!({"parameters": {"hole_d": 2.0}}));
+    let set = &set["result"];
+    assert_eq!(set["isError"], true, "{set}");
+    assert!(set["content"].to_string().contains("Nothing changed"));
+    assert_eq!(fake.applied.lock().unwrap().len(), steps, "no undo step");
+}
+
+#[test]
+fn set_parameters_takes_inputs_of_derived_parameters() {
+    let (hl, _d) = headless();
+    let made = hl.ok(
+        "create_cad_loon",
+        json!({"source": "[defparam bore 10.0] [defparam spare 1.0] \
+                          [defparam wall \"bore * 0.2\"] [root [cube wall 1.0 1.0] \"steel\"]"}),
+    );
+    let id = made["structuredContent"]["document_id"].clone();
+    let set = hl.ok(
+        "set_parameters",
+        json!({"document_id": id, "parameters": {"bore": 20.0, "spare": 2.0}}),
+    );
+    let out = &set["structuredContent"];
+    assert_eq!(out["applied"], json!({"bore": 20.0}));
+    assert!(out["refused"][0].as_str().unwrap().starts_with("spare"));
+}

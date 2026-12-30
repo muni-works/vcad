@@ -170,10 +170,12 @@ describe("assembly parts are visible to document tools", () => {
 });
 
 describe("set_parameters on a loon assembly", () => {
-  // Sketch points have no binding path, so link_w gets no binding at all.
+  // The width is link_w * link_w / 30, which no linear formula captures, so
+  // link_w gets no binding at all.
   const SKETCH_LINK = `[defparam link_w 30.0]
+[let width [/ [* link_w link_w] 30.0]]
 [defparam unused 7.0]
-[let link [extrude 0 0 5 [sketch 0 0 0 1 0 0 0 1 0 #[[polygon #[0 0 link_w 0 link_w 10 0 10]]]]]]
+[let link [extrude 0 0 5 [sketch 0 0 0 1 0 0 0 1 0 #[[polygon #[0 0 width 0 width 10 0 10]]]]]]
 [assembly #[[part "link" link "steel"]] #[[instance "l1" "link" 0 0 0]] #[] "l1"]`;
 
   async function session(): Promise<string> {
@@ -190,12 +192,12 @@ describe("set_parameters on a loon assembly", () => {
     const first = out(await setParameters({ document_id: id, parameters: { link_w: 40 } }, engine));
     expect(first.no_effect).toBeUndefined();
     expect(first.reevaluated_from_source).toEqual(["link_w"]);
-    expect(volume(id)).toBeCloseTo(2000, 0);
+    expect(volume(id)).toBeCloseTo(2666.67, 0);
 
     // The dispatcher marks set_parameters as divergence; that must not lock out the next call.
     markSourceDiverged(id, "set_parameters");
     await setParameters({ document_id: id, parameters: { link_w: 50 } }, engine);
-    expect(volume(id)).toBeCloseTo(2500, 0);
+    expect(volume(id)).toBeCloseTo(4166.67, 0);
   });
 
   it("says why when a declared parameter really drives nothing", async () => {

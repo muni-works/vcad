@@ -265,7 +265,7 @@ pub(crate) fn read_doc_file(path: &str) -> Result<Document, ToolError> {
     if p.extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("loon"))
     {
-        eval_loon(&raw, p.parent().and_then(Path::to_str))
+        eval_loon(&raw, p.parent().and_then(Path::to_str)).map(|(doc, _)| doc)
     } else {
         let v: Value = serde_json::from_str(&raw)
             .map_err(|e| ToolError::InvalidArgs(format!("{path}: {e}")))?;
@@ -546,8 +546,13 @@ pub(crate) fn export_path(filename: &str) -> PathBuf {
     base.join(p)
 }
 
-pub(crate) fn eval_loon(source: &str, base_dir: Option<&str>) -> Result<Document, ToolError> {
-    vcad_loon::eval_vcad(source, base_dir.map(Path::new))
+/// Evaluate loon source, with loon's notes on parameters that will not move
+/// the geometry they look like they should.
+pub(crate) fn eval_loon(
+    source: &str,
+    base_dir: Option<&str>,
+) -> Result<(Document, Vec<String>), ToolError> {
+    vcad_loon::eval_vcad_parametric(source, base_dir.map(Path::new), None)
         .map_err(|e| ToolError::InvalidArgs(format!("loon error: {e}")))
 }
 
@@ -723,7 +728,7 @@ pub fn core_tools(info: InfoSource) -> Vec<ToolDef> {
                 }
                 let source = arg_str(&args, "source")
                     .ok_or_else(|| ToolError::InvalidArgs("source required".into()))?;
-                let doc = eval_loon(source, arg_str(&args, "base_dir"))?;
+                let (doc, warnings) = eval_loon(source, arg_str(&args, "base_dir"))?;
                 let label = arg_str(&args, "name")
                     .filter(|n| !n.is_empty())
                     .map_or_else(|| "create_cad_loon".to_string(), str::to_string);
@@ -779,9 +784,11 @@ pub fn core_tools(info: InfoSource) -> Vec<ToolDef> {
                     None => ctx.store.create(doc, None).map_err(store_err)?,
                 };
                 let mut out = handle(ctx, id)?;
-                if let Some(n) = note {
-                    out.content.push(json!({"type": "text", "text": n}));
-                }
+                out.content.extend(
+                    note.into_iter()
+                        .chain(warnings)
+                        .map(|text| json!({"type": "text", "text": text})),
+                );
                 Ok(out)
             },
         ),

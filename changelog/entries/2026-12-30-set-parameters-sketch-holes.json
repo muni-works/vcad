@@ -1,0 +1,17 @@
+{
+  "id": "2026-12-30-set-parameters-sketch-holes",
+  "version": "0.11.0",
+  "date": "2026-12-30",
+  "category": "fix",
+  "title": "set_parameters moves holes drawn in a sketch",
+  "summary": "A parameter used for sketch points or hole sizes now changes the part, also after saving and reopening. create_cad_loon says when a parameter drives nothing, and set_parameters refuses it instead of reporting success.",
+  "features": [
+    "parameters",
+    "mcp",
+    "sketch"
+  ],
+  "mcpTools": [
+    "set_parameters",
+    "create_cad_loon"
+  ]
+}

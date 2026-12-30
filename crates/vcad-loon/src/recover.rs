@@ -24,9 +24,11 @@
 //! binding is therefore a checked claim: the document reproduces the loon
 //! program's own answer, or the binding is not there.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use vcad_ir::{BindingKey, Bindings, Document, Expr as IrExpr, Parameter};
+use vcad_ir::{
+    BindingKey, Bindings, CsgOp, Document, Expr as IrExpr, Parameter, ResolvePatchError,
+};
 
 use crate::params::Decls;
 
@@ -83,7 +85,7 @@ where
     let mut slopes: BTreeMap<BindingKey, BTreeMap<String, f64>> = BTreeMap::new();
     // Fields that visibly moved with a parameter but not affinely — they keep
     // their literals, and the author should hear about it by name.
-    let mut non_affine: std::collections::BTreeSet<BindingKey> = Default::default();
+    let mut non_affine: BTreeSet<BindingKey> = Default::default();
 
     for name in &decls.base {
         let v = env0[name];
@@ -175,44 +177,47 @@ where
 
     // Dropping one binding cannot affect another — each patches its own field
     // — so a single verification pass is enough to separate good from bad.
-    let mut probe = nominal.clone();
-    probe.parameters = overridden(&decls.params, &test);
-    probe.bindings = Bindings(candidates.iter().cloned().collect());
-    let mut rejected: Vec<BindingKey> = Vec::new();
-    match vcad_ir::resolve_document(&mut probe) {
-        Ok(_) => {
-            let got = extract(&probe);
-            for (key, _) in &candidates {
-                if !agrees(truth.get(key), got.get(key)) {
-                    rejected.push(key.clone());
+    let mut rejected: BTreeSet<BindingKey> = BTreeSet::new();
+    loop {
+        let mut probe = nominal.clone();
+        probe.parameters = overridden(&decls.params, &test);
+        probe.bindings = Bindings(
+            candidates
+                .iter()
+                .filter(|(k, _)| !rejected.contains(k))
+                .cloned()
+                .collect(),
+        );
+        match vcad_ir::resolve_document(&mut probe) {
+            Ok(_) => {
+                let got = extract(&probe);
+                for (key, _) in &candidates {
+                    if !agrees(truth.get(key), got.get(key)) {
+                        rejected.insert(key.clone());
+                    }
                 }
+                break;
             }
-        }
-        Err(e) => {
-            // One unsupported field path aborts the whole resolve, so fall
-            // back to checking each candidate on its own.
-            out.warnings.push(format!(
-                "verifying parameter bindings one at a time after: {e}"
-            ));
-            for (key, expr) in &candidates {
-                let mut one = nominal.clone();
-                one.parameters = overridden(&decls.params, &test);
-                one.bindings = Bindings([(key.clone(), expr.clone())].into_iter().collect());
-                let ok = vcad_ir::resolve_document(&mut one).is_ok()
-                    && agrees(truth.get(key), extract(&one).get(key));
-                if !ok {
-                    rejected.push(key.clone());
-                }
+            // One unsupported field path aborts the whole resolve: take that
+            // field out and check the rest.
+            Err(
+                ResolvePatchError::UnknownField { key, .. } | ResolvePatchError::MissingNode(key),
+            ) if rejected.insert(key.clone()) => {}
+            Err(e) => {
+                out.warnings
+                    .push(format!("no parameter could be bound: {e}"));
+                rejected.extend(candidates.iter().map(|(k, _)| k.clone()));
+                break;
             }
         }
     }
 
-    if !rejected.is_empty() {
+    if let Some(first) = rejected.first() {
         out.warnings.push(format!(
             "{} field(s) depend on parameters in a way that could not be expressed as a \
              checked formula and stay literal (first: {})",
             rejected.len(),
-            rejected[0]
+            first
         ));
     }
     out.bindings = Bindings(
@@ -230,7 +235,7 @@ where
 /// rounded count. They keep their literals: an affine formula would be a
 /// linear approximation of something that is not linear, and silently wrong
 /// away from the authored point.
-fn report_non_affine(fields: &std::collections::BTreeSet<BindingKey>, out: &mut Recovery) {
+fn report_non_affine(fields: &BTreeSet<BindingKey>, out: &mut Recovery) {
     if fields.is_empty() {
         return;
     }
@@ -334,9 +339,17 @@ fn extract(doc: &Document) -> BTreeMap<BindingKey, f64> {
         let Ok(json) = serde_json::to_value(&node.op) else {
             continue;
         };
-        walk(&json, &mut String::new(), &mut |path, v| {
+        let mut sink = |path: &str, v: f64| {
             out.insert(BindingKey::new(*id, path), v);
-        });
+        };
+        walk(&json, &mut String::new(), &mut sink);
+        if matches!(node.op, CsgOp::Sketch2D { .. }) {
+            for loops in ["segments", "holes"] {
+                if let Some(v) = json.get(loops) {
+                    walk_points(v, &mut loops.to_string(), &mut sink);
+                }
+            }
+        }
     }
     // Assembly instance placements and PCB footprint positions live outside
     // the node graph but are bindable through the same sidecar.
@@ -392,16 +405,30 @@ fn walk(value: &serde_json::Value, path: &mut String, sink: &mut impl FnMut(&str
                 }
             }
         }
-        // Arrays (sketch segment lists, loft profiles) have no binding path
-        // grammar, so their contents are not candidates.
+        // Arrays have no binding path grammar, except the point lists of a
+        // sketch, which `walk_points` handles.
         _ => {}
+    }
+}
+
+/// Collect every coordinate of a sketch's segment or hole list, with list
+/// positions as path parts: `segments.3.start.x`, `holes.0.1.center.y`.
+fn walk_points(value: &serde_json::Value, path: &mut String, sink: &mut impl FnMut(&str, f64)) {
+    let serde_json::Value::Array(items) = value else {
+        return walk(value, path, sink);
+    };
+    for (i, item) in items.iter().enumerate() {
+        let mark = path.len();
+        path.push_str(&format!(".{i}"));
+        walk_points(item, path, sink);
+        path.truncate(mark);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vcad_ir::{CsgOp, Node, Vec3};
+    use vcad_ir::{Node, Vec3};
 
     fn doc_with(op: CsgOp) -> Document {
         let mut d = Document::new();

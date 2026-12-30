@@ -9,6 +9,8 @@
 //! The binding `field_path` grammar is dotted:
 //! - scalar field: `"radius"`, `"height"`, `"thickness"`, `"angle_deg"`, ...
 //! - vector component: `"size.x"`, `"offset.z"`, `"direction.y"`, ...
+//! - sketch point: `"segments.<i>.<start|end|center>.<x|y>"` on the outline,
+//!   `"holes.<h>.<i>.<start|end|center>.<x|y>"` on an interior hole loop
 //! - optional scalar: `"twist_angle"`, `"scale_end"` (sets `Some(..)` if
 //!   previously `None`)
 //!
@@ -17,7 +19,7 @@
 
 use std::collections::HashMap;
 
-use crate::{BindingKey, CsgOp, Document, Vec2, Vec3};
+use crate::{BindingKey, CsgOp, Document, SketchSegment2D, Vec2, Vec3};
 
 /// Error applying a binding to a concrete field.
 #[derive(Debug, Clone, PartialEq)]
@@ -442,7 +444,8 @@ fn apply_to_op(op: &mut CsgOp, key: &BindingKey, value: f64) -> Result<(), Resol
             origin,
             x_dir,
             y_dir,
-            ..
+            segments,
+            holes,
         } => {
             let o = path.strip_prefix("origin.");
             let xd = path.strip_prefix("x_dir.");
@@ -453,6 +456,10 @@ fn apply_to_op(op: &mut CsgOp, key: &BindingKey, value: f64) -> Result<(), Resol
                 apply_vec3(x_dir, s, value).is_some()
             } else if let Some(s) = yd {
                 apply_vec3(y_dir, s, value).is_some()
+            } else if let Some(s) = path.strip_prefix("segments.") {
+                apply_sketch_point(segments, s, value).is_some()
+            } else if let Some(s) = path.strip_prefix("holes.") {
+                apply_hole_point(holes.as_deref_mut(), s, value).is_some()
             } else {
                 false
             };
@@ -544,7 +551,32 @@ fn apply_vec3(v: &mut Vec3, component: &str, value: f64) -> Option<()> {
     Some(())
 }
 
-#[allow(dead_code)]
+/// Set one coordinate of a sketch loop: `"<i>.<start|end|center>.<x|y>"`.
+fn apply_sketch_point(segments: &mut [SketchSegment2D], path: &str, value: f64) -> Option<()> {
+    let (index, rest) = path.split_once('.')?;
+    let (point, axis) = rest.split_once('.')?;
+    let target = match (segments.get_mut(index.parse::<usize>().ok()?)?, point) {
+        (SketchSegment2D::Line { start, .. } | SketchSegment2D::Arc { start, .. }, "start") => {
+            start
+        }
+        (SketchSegment2D::Line { end, .. } | SketchSegment2D::Arc { end, .. }, "end") => end,
+        (SketchSegment2D::Arc { center, .. }, "center") => center,
+        _ => return None,
+    };
+    apply_vec2(target, axis, value)
+}
+
+/// Set one coordinate of a hole loop: `"<h>.<i>.<start|end|center>.<x|y>"`.
+fn apply_hole_point(
+    holes: Option<&mut [Vec<SketchSegment2D>]>,
+    path: &str,
+    value: f64,
+) -> Option<()> {
+    let (hole, rest) = path.split_once('.')?;
+    let segments = holes?.get_mut(hole.parse::<usize>().ok()?)?;
+    apply_sketch_point(segments, rest, value)
+}
+
 fn apply_vec2(v: &mut Vec2, component: &str, value: f64) -> Option<()> {
     match component {
         "x" => v.x = value,

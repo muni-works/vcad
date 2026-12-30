@@ -187,7 +187,7 @@ function sourceWithValues(text: string, values: Record<string, number>): string 
 /**
  * Re-run the document's loon source at given parameter values, or null when
  * that isn't possible. Binding recovery can only express affine dependence on
- * addressable fields, so a parameter reaching sketch points or non-linear
+ * addressable fields, so a parameter reaching geometry through non-linear
  * arithmetic gets no binding; the source still knows how it drives geometry.
  *
  * Direct edits don't round-trip to loon, so a diverged source is off limits —
@@ -315,7 +315,7 @@ export async function setParameters(input: unknown, engine: Engine): Promise<Too
     if (doc.source) {
       return (
         "no field is bound to it: the loon expression reaching geometry can't be captured as a " +
-        "formula (sketch points or non-linear arithmetic), and the source can't be re-run here " +
+        "formula (non-linear arithmetic, for example), and the source can't be re-run here " +
         "(the session was edited directly, or the parameter isn't a literal defparam in the " +
         "source). Change it in the source and re-run create_cad_loon."
       );

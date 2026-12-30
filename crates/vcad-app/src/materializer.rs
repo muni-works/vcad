@@ -419,7 +419,8 @@ pub fn materialize(crdt: &CrdtDocument) -> MaterializeResult {
         .collect();
     if !records.is_empty() {
         let parts_json = serde_json::to_value(&parts).unwrap_or_default();
-        let (bindings, warnings) = crate::migrate::resolve_feature_bindings(&records, &parts_json);
+        let (bindings, warnings) =
+            crate::migrate::resolve_feature_bindings(&doc, &records, &parts_json);
         ctx.warnings.extend(warnings);
         match serde_json::from_value(serde_json::Value::Object(bindings)) {
             Ok(b) => doc.bindings = b,
