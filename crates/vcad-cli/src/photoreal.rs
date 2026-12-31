@@ -22,6 +22,10 @@ pub struct PhotorealRequest {
     pub height: u32,
     /// Camera direction.
     pub view: View,
+    /// Eye-to-target distance in mm (`--distance`); `None` auto-fits.
+    pub distance: Option<f64>,
+    /// Look-at point in mm (`--target`); `None` uses the framed subject.
+    pub target: Option<[f64; 3]>,
     /// Samples per pixel.
     pub samples: u32,
     /// Maximum bounces.
@@ -71,8 +75,25 @@ pub fn parse_size(s: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-/// Resolve the camera: `--preset` wins, then `--camera az,el`, then iso.
-pub fn resolve_view(preset: Option<&str>, camera: Option<&str>) -> Result<View> {
+/// Resolve the camera: `--preset` wins, then `--camera az,el`, then
+/// `--azimuth`/`--elevation` (either one alone takes the other from the
+/// raster path's 45°/30° defaults), then iso.
+pub fn resolve_view(
+    preset: Option<&str>,
+    camera: Option<&str>,
+    azimuth: Option<f64>,
+    elevation: Option<f64>,
+) -> Result<View> {
+    if azimuth.is_some() || elevation.is_some() {
+        if preset.is_some() || camera.is_some() {
+            bail!("--azimuth/--elevation conflict with --preset/--camera");
+        }
+        let (azimuth, elevation) = (azimuth.unwrap_or(45.0), elevation.unwrap_or(30.0));
+        if !(azimuth.is_finite() && elevation.is_finite()) {
+            bail!("--azimuth/--elevation must be finite degrees");
+        }
+        return Ok(View::Orbit { azimuth, elevation });
+    }
     if let Some(p) = preset {
         return p.parse::<View>().map_err(|e| anyhow!("--preset: {e}"));
     }
@@ -82,6 +103,19 @@ pub fn resolve_view(preset: Option<&str>, camera: Option<&str>) -> Result<View> 
         });
     }
     Ok(View::Isometric)
+}
+
+/// Parse `--target X,Y,Z` (mm).
+pub fn parse_target(s: &str) -> Result<[f64; 3]> {
+    let bad = || anyhow!("bad --target '{s}' (expected X,Y,Z in mm, e.g. 0,0,50)");
+    let v: Vec<f64> = s
+        .split(',')
+        .map(|p| p.trim().parse::<f64>().map_err(|_| bad()))
+        .collect::<Result<_>>()?;
+    match v[..] {
+        [x, y, z] if v.iter().all(|c| c.is_finite()) => Ok([x, y, z]),
+        _ => Err(bad()),
+    }
 }
 
 fn options(req: &PhotorealRequest) -> (RasterOptions, PhotorealOptions) {
@@ -103,6 +137,8 @@ fn options(req: &PhotorealRequest) -> (RasterOptions, PhotorealOptions) {
         orthographic: false,
         aperture_frac: req.aperture,
         focus_dist: req.focus_dist,
+        camera_distance: req.distance,
+        camera_target: req.target,
         backdrop: if req.cyclorama {
             Backdrop::Cyclorama
         } else {
@@ -219,17 +255,69 @@ mod tests {
         assert_eq!(parse_size("640x480").unwrap(), (640, 480));
         assert!(parse_size("640").is_err());
         assert_eq!(
-            resolve_view(Some("front"), Some("10,20")).unwrap(),
+            resolve_view(Some("front"), Some("10,20"), None, None).unwrap(),
             View::Front
         );
         assert_eq!(
-            resolve_view(None, Some("10,20")).unwrap(),
+            resolve_view(None, Some("10,20"), None, None).unwrap(),
             View::Orbit {
                 azimuth: 10.0,
                 elevation: 20.0
             }
         );
-        assert_eq!(resolve_view(None, None).unwrap(), View::Isometric);
+        assert_eq!(
+            resolve_view(None, None, None, None).unwrap(),
+            View::Isometric
+        );
+    }
+
+    /// rose#37 L1: `--azimuth/--elevation/--distance/--target` used to be
+    /// dropped on the photoreal path (md5-identical output). They must reach
+    /// the view and the photoreal camera options.
+    #[test]
+    fn camera_flags_reach_photoreal_options() {
+        assert_eq!(
+            resolve_view(None, None, Some(10.0), Some(20.0)).unwrap(),
+            View::Orbit {
+                azimuth: 10.0,
+                elevation: 20.0
+            }
+        );
+        assert_eq!(
+            resolve_view(None, None, None, Some(5.0)).unwrap(),
+            View::Orbit {
+                azimuth: 45.0,
+                elevation: 5.0
+            }
+        );
+        assert!(resolve_view(Some("iso"), None, Some(1.0), None).is_err());
+        assert_eq!(parse_target("1,-2,3.5").unwrap(), [1.0, -2.0, 3.5]);
+        assert!(parse_target("1,2").is_err());
+        assert!(parse_target("1,2,nan").is_err());
+
+        let req = PhotorealRequest {
+            distance: Some(300.0),
+            target: Some([1.0, 2.0, 3.0]),
+            ..tiny_req(true)
+        };
+        let (_, pr) = options(&req);
+        assert_eq!(pr.camera_distance, Some(300.0));
+        assert_eq!(pr.camera_target, Some([1.0, 2.0, 3.0]));
+        let (_, plain) = options(&tiny_req(true));
+        assert_eq!(plain.camera_distance, None);
+        assert_eq!(plain.camera_target, None);
+    }
+
+    /// End to end on the CPU integrator: `--distance` must change the image.
+    #[test]
+    fn distance_changes_the_photoreal_image() {
+        let auto = render_bytes(TINY, &tiny_req(true), false).expect("render");
+        let far = PhotorealRequest {
+            distance: Some(400.0),
+            ..tiny_req(true)
+        };
+        let far = render_bytes(TINY, &far, false).expect("render");
+        assert_ne!(auto, far, "--distance must not be ignored");
     }
 
     const TINY: &str = r#"{"version":"0.1","nodes":{"1":{"id":1,"name":null,"op":{"type":"Cube","size":{"x":10,"y":10,"z":10}}}},"materials":{"red":{"name":"red","color":[0.8,0.1,0.1],"metallic":0.0,"roughness":0.5}},"part_materials":{},"roots":[{"root":1,"material":"red"}]}"#;
@@ -239,6 +327,8 @@ mod tests {
             width: 48,
             height: 32,
             view: View::Isometric,
+            distance: None,
+            target: None,
             samples: 4,
             max_depth: 3,
             exposure: 1.0,
