@@ -355,7 +355,21 @@ final class PrintStore {
             guard let url = FabFFI.savePanel("\(name).3mf", ext: "3mf") else { return }
             req["op"] = "export_3mf"; req["path"] = url.path
         }
-        if let r = await run(doc, req) { lastExport = (r["gcodePath"] ?? r["path"]) as? String }
+        await write(doc, req)
+    }
+
+    /// Write a file; one with a part whose surface isn't closed only after "Export Anyway".
+    private func write(_ doc: Data, _ req: [String: Any]) async {
+        guard let r = await run(doc, req) else { return }
+        if let open = r["open"] as? String {
+            presentExportError(open, anyway: {
+                var again = req
+                again["allowOpen"] = true
+                Task { await self.write(doc, again) }
+            })
+            return
+        }
+        lastExport = (r["gcodePath"] ?? r["path"]) as? String
     }
 
     // MARK: printer

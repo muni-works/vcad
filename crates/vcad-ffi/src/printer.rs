@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use vcad_eval::closed::OpenPart;
 use vcad_ir::Document;
 use vcad_kernel_tessellate::TriangleMesh;
 use vcad_slicer::orient;
@@ -28,7 +29,7 @@ use vcad_slicer_bambu::link::{self, Control, FakePrinter, PrinterLink};
 use vcad_slicer_bambu::{AmsSlot, AmsStatus, AmsUnit, BambuError, PrintState, PrinterStatus};
 use vcad_slicer_gcode::GcodeSettings;
 
-use crate::print::{bed_mesh, printer, settings_of, Settings};
+use crate::print::{bed_mesh, bed_mesh_checked, printer, refused_open, settings_of, Settings};
 
 /// Name of the simulated printer.
 pub(crate) const DRY_RUN: &str = "dry-run";
@@ -424,12 +425,12 @@ fn spec(settings: &Settings, name: &str) -> JobSpec {
     }
 }
 
-fn posed_mesh(doc: &Document, req: &Value) -> Result<TriangleMesh, String> {
-    let mut mesh = bed_mesh(doc, None)?;
+fn posed_mesh(doc: &Document, req: &Value) -> Result<(TriangleMesh, Vec<OpenPart>), String> {
+    let (mut mesh, open) = bed_mesh_checked(doc, None)?;
     if let Some(r) = rotation_of(req)? {
         orient::rotate_mesh(&mut mesh, &r);
     }
-    Ok(mesh)
+    Ok((mesh, open))
 }
 
 fn job_name(req: &Value) -> String {
@@ -515,7 +516,10 @@ fn orient_op(doc: &Document, req: &Value) -> Result<Value, String> {
 /// Prepare (and optionally write) the exact archive a print would send.
 fn prepare(doc: &Document, req: &Value) -> Result<Value, String> {
     let settings = settings_of(req)?;
-    let mesh = posed_mesh(doc, req)?;
+    let (mesh, open) = posed_mesh(doc, req)?;
+    if let Some(refusal) = refused_open(&open, req, &["gcodePath", "path"]) {
+        return Ok(refusal);
+    }
     let spec = spec(&settings, &job_name(req));
     let job = job::prepare(mesh.vertices, mesh.indices, &spec)?;
     let mut out = json!({
@@ -563,7 +567,7 @@ fn tray_filament(st: &PrinterStatus, tray: u32) -> Option<String> {
 fn print(doc: &Document, req: &Value) -> Result<Value, String> {
     let confirm = req.get("confirm") == Some(&json!(true));
     let settings = settings_of(req)?;
-    let mesh = posed_mesh(doc, req)?;
+    let (mesh, _) = posed_mesh(doc, req)?;
     let name = job_name(req);
     let job = job::prepare(mesh.vertices, mesh.indices, &spec(&settings, &name))?;
     if !job.printcheck.ok {

@@ -40,6 +40,24 @@ final class DocumentExportTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
+    /// A mesh with one triangle missing: refused, and written when allowed.
+    func testAnOpenPartNeedsPermission() throws {
+        let open = Data("""
+        {"version":"0.1","materials":{},"part_materials":{},
+         "nodes":{"1":{"id":1,"name":"Lid","op":{"type":"ImportedMesh",
+           "positions":[0,0,0, 3,0,0, 0,4,0, 0,0,1],"indices":[0,1,3, 1,2,3, 2,0,3]}}},
+         "roots":[{"root":1,"material":"default"}]}
+        """.utf8)
+        let url = tempURL("stl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard case let .failure(error) = KernelExport.export(json: open, baseDir: nil, to: url, format: .stl)
+        else { return XCTFail("expected a refusal") }
+        XCTAssertTrue(error.isOpen)
+        XCTAssertTrue(error.message.contains("'Lid' has 3 open edges"), error.message)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(try KernelExport.export(json: open, baseDir: nil, to: url, format: .stl, allowOpen: true).get(), 1)
+    }
+
     func testPhotorealCPURendersPNGWithProgress() throws {
         final class Box: @unchecked Sendable { var calls = 0 }
         let box = Box()
